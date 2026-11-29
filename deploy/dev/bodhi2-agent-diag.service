@@ -1,0 +1,20 @@
+[Unit]
+Description=bodhi2 agent_diag read-only SQL MCP (8771, WSL dev)
+After=docker.service
+Wants=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/mnt/c/Users/PHJY/source/bodhi2
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/bodhi-venv/bin/python3 tools/agent-diag/server.py --host 0.0.0.0 --port 8771
+Restart=always
+RestartSec=3
+StandardOutput=append:/var/log/bodhi2-agent-diag.log
+StandardError=append:/var/log/bodhi2-agent-diag.err.log
+
+[Install]
+WantedBy=multi-user.target
