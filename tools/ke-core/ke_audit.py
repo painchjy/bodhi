@@ -388,7 +388,7 @@ def check_coupling(ctx: dict, rep: Report) -> None:
     E4 键一致性：keyRole=FK 无 referencesAttribute；引用目标非 PK/UNIQUE；PK 未被函数依赖覆盖。
 
     数据来源与 `server.crud_model` 同一口径：**wiki 页的关系行 + 关系限定小节 + 数据属性**，
-    所以这里不 import server（ke-core 不依赖 ontology-mcp），自己走一遍页面解析。
+    所以这里不 import server（ke-core 不依赖 bodhi-mcp），自己走一遍页面解析。
     """
     pages = ctx["by_slug"]
     contracts, ops_by_service, attr_users = {}, {}, {}

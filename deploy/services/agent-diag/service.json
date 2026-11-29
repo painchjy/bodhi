@@ -1,0 +1,10 @@
+{
+    "id":  "agent-diag",
+    "port":  8771,
+    "kind":  "shared-core",
+    "source":  "tools/agent-diag",
+    "deploy":  "deploy/services/agent-diag",
+    "entrypoint":  "server.py",
+    "unit":  "bodhi2-agent-diag.service",
+    "package":  "02-mcp-server"
+}

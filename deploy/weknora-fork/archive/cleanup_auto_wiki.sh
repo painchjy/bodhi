@@ -67,7 +67,7 @@ Q "SELECT coalesce(last_edit_source,'(null)') AS src, count(*) FROM wiki_pages W
 
 echo
 echo "== 4) 重建目录树（复用既有目录，逻辑幂等） =="
-cd "$BODHI/tools/ontology-mcp" || exit 1
+cd "$BODHI/tools/bodhi-mcp" || exit 1
 python3 sync_folders.py --kb-id "$KB_ID" --link-pages 2>&1 | tail -4
 
 echo

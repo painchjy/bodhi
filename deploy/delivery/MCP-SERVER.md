@@ -1,4 +1,4 @@
-# MCP 服务部署（bodhi2 ontology-mcp）
+# MCP 服务部署（bodhi2 bodhi-mcp）
 
 > 交付物：`bodhi2-02-mcp-server.tar.gz`（**包内就是「仓库根」**：`tools/ artifacts/ skills/ logs/` —— 不再套内层 tar，
 > 解包到 `/opt/bodhi2` 后用 systemd 启动；**零第三方 Python 依赖**：只用标准库 + `psql` 客户端）
@@ -122,7 +122,7 @@ WeKnora-app ──(MCP over HTTP, POST /mcp)──► bodhi2-mcp (:8765)
 
 ```
 /opt/bodhi2/                   ← systemd 的"仓库根"
-├── tools/ontology-mcp/        ← server.py / refresh_design.py / mdview.py / graph_page.py
+├── tools/bodhi-mcp/        ← server.py / refresh_design.py / mdview.py / graph_page.py
 ├── tools/ke-core/             ← ke_db / ke_pages / ke_ontology / ke_audit / ke_docs / ke_admin / ke_neo4j
 ├── tools/ontology-extract/    ← ontology_wiki.py（本体知识库投影；server 会 import）
 ├── skills/<id>/SKILL.md       ← active 技能包源（沙箱 bundle 的源）
@@ -230,7 +230,7 @@ sudo bash install.sh --components mcp,diag,admin --init-db
 ```
 
 安装器会：
-- 检查 `tools/ke-core/ke_db.py`、`tools/analytics-admin/server.py`、`tools/domain-mcp/analytics_sql/server.py`、51 个工具定义；
+- 检查 `tools/ke-core/ke_db.py`、`tools/analytics-admin/server.py`、`tools/agent-diag/server.py`、51 个工具定义；
 - 生成 `config/*.env`；改好 `config/common.env` 的 `BODHI_DB_HOST`（宿主机可达地址）后重跑；
 - 安装 `bodhi2-*.service` 到 `/etc/systemd/system` 并 `enable --now`；
 - 检查 8765/8771/8781 端口，避免旧容器/旧进程继续占用；
@@ -258,7 +258,7 @@ bodhi2-analytics-admin.log / bodhi2-analytics-admin.err.log
 
 ```text
 /opt/bodhi2/
-├── tools/              # 三服务共享（ontology-mcp / ke-core / analytics-admin / domain-mcp/analytics_sql）
+├── tools/              # 三服务共享（bodhi-mcp / ke-core / analytics-admin / agent-diag）
 ├── sql/                # diag + analytics 初始化
 ├── config/             # common.env + 每服务 env（systemd EnvironmentFile）
 ├── artifacts/          # 本体编译产物（运行时读）

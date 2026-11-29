@@ -8,7 +8,7 @@
 > 现状：**确定性内核已实现并沙箱跑通**（`tools/ke-core/ke_design.py`），LLM 侧的智能体提示词/MCP 暴露是下一步。
 >
 > **2026-09-22 变更（重要）**：整篇异步抽取工具（`extract_and_save` / `extract_status`）已从 MCP 服务**移除**
-> （不是「兼容保留」；原文留痕 `tools/ontology-mcp/archive/async_extract_retired_2026-09-22.py.txt`），
+> （不是「兼容保留」；原文留痕 `tools/bodhi-mcp/archive/async_extract_retired_2026-09-22.py.txt`），
 > 状态查询工具改名为 **`job_status`**（只服务 `service_overview` 异步刷新）。
 > 下文历史表格/章节里出现的 `extract_and_save` 一律按「**分批建模**」理解：
 > `doc_outline` 取本批上下文 → 智能体比对 → `save_knowledge(stage="graph", session={...})` → `extract_state`。
@@ -207,7 +207,7 @@ $P tools/ke-core/ke_audit.py apply "$SB" --plan-id <id> --confirm
 **自检命令**（真库，含 dry_run → apply → 还原）：
 ```bash
 /opt/bodhi-venv/bin/python3 - <<'PY'
-import sys; sys.path.insert(0, '/mnt/c/Users/PHJY/source/bodhi2/tools/ontology-mcp')
+import sys; sys.path.insert(0, '/mnt/c/Users/PHJY/source/bodhi2/tools/bodhi-mcp')
 import server
 KB = 'dbc2528f-611b-48da-9a71-d7c93975adb4'
 r = {"title": "手机银行注册、实名验证、签约流程 — IT 服务概要设计报告",
@@ -265,7 +265,7 @@ OWL 表达不了的（FK 配引用、写操作非幂等需说明、同属性被 
 落库后自动刷新（`server.refresh_crud_matrix`；跨页聚合：服务 → 操作 → 属性 + `crudKind` + `keyRole`）。
 历史页/手工改过关系行的页用 CLI 重刷：
 ```bash
-/opt/bodhi-venv/bin/python3 tools/ontology-mcp/refresh_design.py --kb 企业知识 --all-services [--dry-run]
+/opt/bodhi-venv/bin/python3 tools/bodhi-mcp/refresh_design.py --kb 企业知识 --all-services [--dry-run]
 ```
 只读视图（前端/运维）：`GET /bodhi/crud?kb_id=&slug=` → `{service, operations[], attributes{}, matrix_md}`。
 
@@ -444,7 +444,7 @@ UPDATE custom_agents SET deleted_at = now() WHERE id IN
 候选关联：登记 → 重复登记被 skip → 驳回 → 再登记**复活** → 确认后页面出边出现真实关系（版本 +1）→ 删除还原。
 
 > **退役 → 移除（2026-09-22）**：`extract_and_save` / `extract_status` 已**从服务端删掉**（含 `run_extraction` /
-> 任务池里的抽取键等死角代码），原文留痕 `tools/ontology-mcp/archive/async_extract_retired_2026-09-22.py.txt`；
+> 任务池里的抽取键等死角代码），原文留痕 `tools/bodhi-mcp/archive/async_extract_retired_2026-09-22.py.txt`；
 > `tools/ontology-extract/extract.py` 里的 LLM 调用链与 CLI 入口同样回收（见该包 `archive/`）。
 > 服务端工具面因此从 15 → **14**（`extract_status` 改名为 `job_status`）；智能体 `bodhi-ea-modeler` 仍为 18 个工具。
 > 详见技能 `skills/domain_modeling/SKILL.md`（v0.2.0）与 `docs/handoff-domain-modeling-v2.md`。

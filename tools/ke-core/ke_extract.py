@@ -107,7 +107,7 @@ def extract(kb_id: str, knowledge_id: str, domain_kb: str = "", task: str = "",
 
     kb = ke_db.resolve_kb_id(kb_id)[0]
     dkb = ke_db.resolve_kb_id(domain_kb)[0] if domain_kb else kb
-    _sys.path.insert(0, "/mnt/c/Users/PHJY/source/bodhi2/tools/ontology-mcp")
+    _sys.path.insert(0, "/mnt/c/Users/PHJY/source/bodhi2/tools/bodhi-mcp")
     import server as _srv  # noqa: PLC0415
 
     doc = _srv.doc_outline(kb, knowledge_id) or {}

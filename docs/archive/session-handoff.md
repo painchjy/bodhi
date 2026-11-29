@@ -62,7 +62,7 @@
 | # | 任务 | 入口 | 规模 |
 |---|---|---|---|
 | 1 | **知识推理引擎**（需求主线下一步）：把本体自带 SHACL 编译成规则 JSON（`--emit-rules`）→ `tools/ke-core/reason.py` 判定内核 → `derive` 幂等落库 → MCP 工具 `reason_validate`/`reason_derive`。**前置条件本轮已备齐**：Neo4j 投影已灌库、`ke_ontology` 可按类筛属性/闭包、关系维护能造出规则需要的实例 | 规格：`docs/bodhi-reasoning.md`（S1–S9 / O1–O5 已抽好）；规则源：`artifacts/shacl/*`、`ontology/shapes/*` | **大**（单独开一轮） |
-| 2 | `server.py` **继续拆分**（需求 3 的下一步）：落库合并流水线（`build_new_page` / `merge_content` / `save_knowledge` / 相似度）整体搬到 `ke-core/extract_pipeline.py`，`server.py` 只留 MCP 壳；`graph_page.py` 的内嵌 HTML/JS 抽成模板文件 | `tools/ontology-mcp/server.py`（本轮已把 DB/本体/页面维护拆到 `tools/ke-core/`） | 中 |
+| 2 | `server.py` **继续拆分**（需求 3 的下一步）：落库合并流水线（`build_new_page` / `merge_content` / `save_knowledge` / 相似度）整体搬到 `ke-core/extract_pipeline.py`，`server.py` 只留 MCP 壳；`graph_page.py` 的内嵌 HTML/JS 抽成模板文件 | `tools/bodhi-mcp/server.py`（本轮已把 DB/本体/页面维护拆到 `tools/ke-core/`） | 中 |
 | 3 | index 索引页与 wiki 同步（上游 `pipeline` 维护的 105 字短文，版本在涨但**不覆盖我们的 SQL 写入**） | 方案 A/B/C 见上轮讨论；若走 B 需先查 app 触发 wiki ingest 的接口/队列键 | 中 |
 | 4 | 前端 v5/v6 视觉复核（用户侧看一眼：圆点颜色、开关位置、多选删除、类型下拉、关系面板） | — | 微 |
 | 5 | **本体文件加载功能**（用户 2026-09-19 提出的待办）：在「企业本体模型」知识库里**选择本体文件 → 加载**；除了更新 Neo4j 图谱，还要**把每个 class 生成/更新 wiki 页写进 PG**，这样点图谱节点就能直接看到该类的 wiki（当前模型图的节点 slug 是 `bmm:Goal` 这类类型名，取不到 wiki 页） | 后端：`POST /api/ontology/load`（`src/api/ontology.py`）+ `ontology_wiki.py`；前端：模型图右侧详情面板 | 中 |
@@ -153,7 +153,7 @@ curl -s -X POST -H 'Content-Type: application/json' -d '{"compile":false}' \
 
 ```bash
 # 体检（容器 / 服务 / 前端补丁 / 图数据 / 库内计数）
-bash /mnt/c/Users/PHJY/source/bodhi2/deploy/wsl-up.sh status
+bash /mnt/c/Users/PHJY/source/bodhi2/deploy/dev/wsl-up.sh status
 
 # 前端镜像重建（改过 Vue 才需要）
 bash /mnt/c/Users/PHJY/source/bodhi2/deploy/weknora-fork/build_frontend.sh /root/fe-build
@@ -165,7 +165,7 @@ cd /root/fe-build && NODE_OPTIONS=--max-old-space-size=4096 npm run build && doc
 bash /mnt/c/Users/PHJY/source/bodhi2/deploy/weknora-fork/deploy_frontend.sh deploy
 
 # 离线复放（不烧 token、不受 60s 超时影响；验证写入路径）
-cd /mnt/c/Users/PHJY/source/bodhi2/tools/ontology-mcp && python3 replay_extraction.py --dry-run
+cd /mnt/c/Users/PHJY/source/bodhi2/tools/bodhi-mcp && python3 replay_extraction.py --dry-run
 
 # 清理上游自动页 + 兜底重建目录
 bash /mnt/c/Users/PHJY/source/bodhi2/deploy/weknora-fork/cleanup_auto_wiki.sh --apply

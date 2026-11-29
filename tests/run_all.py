@@ -18,7 +18,8 @@ REPO = os.path.dirname(HERE)
 
 
 def main() -> int:
-    files = sorted(glob.glob(os.path.join(HERE, "test_*.py")))
+    files = sorted(glob.glob(os.path.join(HERE, "**", "test_*.py"), recursive=True))
+    files = [f for f in files if "agent_e2e" not in f.replace("\\", "/")]
     if "--list" in sys.argv:
         for f in files:
             print(os.path.basename(f))

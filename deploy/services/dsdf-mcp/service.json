@@ -1,0 +1,10 @@
+{
+    "id":  "dsdf-mcp",
+    "port":  8772,
+    "kind":  "standalone",
+    "source":  "tools/dsdf-mcp",
+    "deploy":  "deploy/services/dsdf-mcp",
+    "entrypoint":  "server.py",
+    "unit":  "dsdf-mcp.service",
+    "package":  "dsdf-mcp"
+}

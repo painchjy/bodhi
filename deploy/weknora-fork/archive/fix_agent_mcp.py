@@ -32,7 +32,7 @@ import pathlib
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "tools" / "ontology-mcp"))
+sys.path.insert(0, str(REPO / "tools" / "bodhi-mcp"))
 import server  # noqa: E402
 
 for _stream in (sys.stdout, sys.stderr):

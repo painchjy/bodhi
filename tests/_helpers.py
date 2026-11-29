@@ -14,9 +14,9 @@ import sys
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TESTS = os.path.join(REPO, "tests")
 GOLDEN = os.path.join(TESTS, "golden")
-SERVER = os.path.join(REPO, "tools", "ontology-mcp", "server.py")
+SERVER = os.path.join(REPO, "tools", "bodhi-mcp", "server.py")
 # 2026-10-22（P2 切片 S8a）：工具 schema 的**单一来源**已搬到 `srv/schemas.py`（纯声明数据 ✓）
-SCHEMAS = os.path.join(REPO, "tools", "ontology-mcp", "srv", "schemas.py")
+SCHEMAS = os.path.join(REPO, "tools", "bodhi-mcp", "srv", "schemas.py")
 
 
 def ensure_golden_dir() -> str:
@@ -93,7 +93,7 @@ def dispatcher_names() -> set:
     会相应减少 —— 只解析 server.py 会**误判"没人处理"** ✗，所以两边都读。
     """
     out = set(re.findall(r'if name == "([a-z_0-9]+)":', read(SERVER)))
-    hdir = os.path.join(REPO, "tools", "ontology-mcp", "srv", "handlers")
+    hdir = os.path.join(REPO, "tools", "bodhi-mcp", "srv", "handlers")
     if os.path.isdir(hdir):
         for fn in sorted(os.listdir(hdir)):
             if fn.endswith(".py"):

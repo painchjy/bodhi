@@ -188,7 +188,7 @@
  * `GET /bodhi/ontology/kb?kb_id=…`（按 env / wiki_config 标记 / 库名 / ontology:* 页数认库），
  * 所以**换本体库 uuid 不需要重建前端**；上传目标库始终由服务端决定（见下方"不传 kb_id"）。
  *
- * 后端（tools/ontology-mcp/server.py，经 nginx `/bodhi/` 反代到 8765）：
+ * 后端（tools/bodhi-mcp/server.py，经 nginx `/bodhi/` 反代到 8765）：
  *   GET  /bodhi/ontology/deps?model_id=<key>  → {model_id, dependent_modules[], purge_order[]}
  *                                                （只读：先看会连带删谁）
  *   POST /bodhi/ontology/upload               → 200 报告 / 400 {error}（依赖未就绪等校验错误）

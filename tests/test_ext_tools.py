@@ -14,7 +14,7 @@ import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tools", "ke-core"))
-sys.path.insert(0, os.path.join(REPO, "tools", "domain-mcp", "lib"))
+sys.path.insert(0, os.path.join(REPO, "tools", "it-platform", "lib"))
 
 import ke_audit as A  # noqa: E402
 import ke_domain_catalog as C  # noqa: E402

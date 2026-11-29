@@ -5,7 +5,7 @@
 `archive/llm_cli_retired_2026-09-22.py.txt`）：抽取改由智能体按 `domain_modeling` 技能
 分批完成，MCP 侧不再持有 LLM 凭据、不再需要 `openai` 依赖。
 
-本模块现役职责（供 `ontology-mcp/server.py` 使用）
+本模块现役职责（供 `bodhi-mcp/server.py` 使用）
 -------------------------------------------
 - `load_index()` / `pick_model()` / `load_light()`：读 `artifacts/weknora/` 里的
   模型索引与轻量版本体提示词；

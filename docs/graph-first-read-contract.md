@@ -1,6 +1,6 @@
 # 取数口径：**图本优先（graph-first）** — 读知识走 Neo4j，PG 只作降级
 
-> 2026-10-16 定稿。适用于 `tools/ke-core/*` 与 `tools/ontology-mcp/server.py` 的所有**读**路径。
+> 2026-10-16 定稿。适用于 `tools/ke-core/*` 与 `tools/bodhi-mcp/server.py` 的所有**读**路径。
 > 写路径不受影响（写仍是"PG + 图"双写，见 `docs/knowledge-write-contract.md`）。
 
 ## 1. 为什么（实测，不是推测）

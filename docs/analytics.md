@@ -449,7 +449,7 @@ python tools/ontology-compiler/compile.py validate --summary
 
 ## 10. 只读 analytics-sql MCP（agent_diag，8771）
 
-服务：`tools/domain-mcp/analytics_sql/server.py`，在 **02 包**，端口 **8771**；
+服务：`tools/agent-diag/server.py`，在 **02 包**，端口 **8771**；
 容器名 `bodhi-agent-diag`（URL `http://bodhi-agent-diag:8771/mcp`）。工具固定为：
 
 - `list_tables`

@@ -1,9 +1,9 @@
 # ke-core —— 自研能力内核（小模块，零第三方依赖）
 
 > 2026-09-19 建立。目的是满足用户要求：**把占用大量上下文的巨型文件拆开**
-> （`tools/ontology-mcp/server.py` 曾 2600+ 行、70KB，改一行要整段读进来）。
+> （`tools/bodhi-mcp/server.py` 曾 2600+ 行、70KB，改一行要整段读进来）。
 >
-> 规矩：本目录只用 **Python 标准库**；不 import `tools/ontology-mcp/server.py`
+> 规矩：本目录只用 **Python 标准库**；不 import `tools/bodhi-mcp/server.py`
 > （方向是单向的：`server.py` → `ke-core`，避免循环依赖）。
 
 ## 1. 模块清单（每个都能单独跑、单独读）
@@ -22,7 +22,7 @@
 | `ke_semantic.py` | **标准取数场景 → 语义层**：只读 plan（差异/问题/动作）+ 确认后 apply（写 analytics 配置并同步页面/图）；场景 `semantic_json.answers` 自动合并，调用方 answers 优先 | `scenario_semantic_validate` / `scenario_semantic_plan` / `scenario_semantic_apply`（见 `docs/analytics.md` §11） |
 | `reason.py` | **（下一轮）** SHACL 规则判定与推导 —— 规格见 `docs/bodhi-reasoning.md`，规则源 `artifacts/rules/rules.json` | 待实现 |
 
-`tools/ontology-mcp/server.py` 现在只负责：**MCP 传输 + 抽取合并流水线 + 只读图谱接口
+`tools/bodhi-mcp/server.py` 现在只负责：**MCP 传输 + 抽取合并流水线 + 只读图谱接口
 + `/bodhi/*` HTTP 路由**（路由实现全部委托给上面这些模块）。
 
 ## 2. 数据来源与降级
@@ -65,7 +65,7 @@ python3 ke_pages.py relations dbc2528f-611b-48da-9a71-d7c93975adb4 'bmm/business
 ## 5. 后续拆分建议（未做，已记入交接单）
 
 - `server.py` 的**落库合并流水线**（`build_new_page` / `merge_content` / `save_knowledge`；
-  原整篇抽取 `extract_and_save` 已于 2026-09-22 移除，见 `tools/ontology-mcp/archive/`）
+  原整篇抽取 `extract_and_save` 已于 2026-09-22 移除，见 `tools/bodhi-mcp/archive/`）
   / 相似度）体积最大，可整体搬成 `ke-core/extract_pipeline.py`，`server.py` 只留 MCP 壳；
 - `graph_page.py` 的 HTML/JS（内嵌字符串）可拆成模板文件，便于单独改图；
 - `reason.py` 落地时把 S1–S9 / O1–O5 判定写成纯函数（无 IO，便于 CI 断言）。

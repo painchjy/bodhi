@@ -243,7 +243,7 @@ GET  /bodhi/context/lookup?kb_ids=&slug=|q=  # 只读：检索前查"同义/异�
 | 核心 | `tools/ke-core/ke_similarity.py`（新，可选） | 把 `server.py` 的 lexical 3-gram 相似度抽出复用（避免复制） | ~80 行 |
 | 核心 | `tools/ke-core/ke_pages.py` | 加 `set_page_metadata_keys(kb, slug, patch)`（**只改 jsonb 指定键**） | ~40 行，低 |
 | 巡检 | `tools/ke-core/ke_audit.py` | 新增 `check_context_map()`（G1–G6）+ 进 `SCOPES`/summary | ~150 行，低 |
-| HTTP/MCP | `tools/ontology-mcp/server.py` | 8 个 `/bodhi/context*` 端点 + 3 个工具（`context_scan`/`context_decide`/`context_lookup`）**17→20** | ~250 行，中（同步 selfcheck） |
+| HTTP/MCP | `tools/bodhi-mcp/server.py` | 8 个 `/bodhi/context*` 端点 + 3 个工具（`context_scan`/`context_decide`/`context_lookup`）**17→20** | ~250 行，中（同步 selfcheck） |
 | CLI | `tools/ke-core/ke_admin.py` | `ctx-scan` / `ctx-link` / `ctx-map` / `ctx-rollback` / `ctx-contexts` | ~60 行 |
 | 智能体 | `deploy/weknora-fork/gen_agents.py` | `MODELER_TOOLS` +3、`OPS_TOOLS` +2（只读） | 小 |
 | 提示词/技能 | `config/agent_system_prompt.yaml`、`skills/*/SKILL.md`×3 | 跨库引用纪律 + `cross_kb_same_name` 处置 | 中（文案） |
@@ -471,7 +471,7 @@ draft（自动摘取/智能体起草，默认）
 |---|---|---|
 | `/etc/systemd/system/bodhi-mcp.service.d/env.conf`（systemd drop-in） | **本机服务的运行时 env**（MCP 进程真正读到的） | `BODHI_ONTOLOGY_KB_ID/NAME`、`BODHI_CONCEPT_KB_ID/NAME`、`BODHI_TENANT_ID` |
 | 仓库 **`.env`**（无 `tools/*/.env`） | 脚本/容器/交付用（`ke_db` 只从它读 DB 口令） | 同样 5 个变量（已补） |
-| 交付模板 `deploy/delivery/payload/mcp/.env.example` | 客户环境填写 | 同上（已取消注释并补概念库） |
+| 交付模板 `deploy/packages/02-mcp-server/.env.example` | 客户环境填写 | 同上（已取消注释并补概念库） |
 
 - **唯一权威 = env**；`wiki_config.bodhi_ontology_kb / bodhi_concept_kb` 标记降级为"未配 env 时的兜底"，
   由 `ke_context.ensure_marks()`（MCP 启动自愈 / CLI / HTTP）**自动维护**，不需要人维护。

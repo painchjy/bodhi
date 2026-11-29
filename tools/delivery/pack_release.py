@@ -16,9 +16,9 @@
 | 内容 | 归属 | 理由 |
 |---|---|---|
 | `deploy/weknora-fork/frontend/**`、UI 镜像、`FRONTEND.md` | 01 | 只跟 UI 有关 |
-| `tools/**`（除 delivery/domain-mcp/dsdf-mcp）、`sql/**`、`artifacts/**`、`skills/**` | 02 | bodhi 运行时 + diag/analytics 初始化 |
+| `tools/**`（除 delivery/it-platform/dsdf-mcp）、`sql/**`、`artifacts/**`、`skills/**` | 02 | bodhi 运行时 + diag/analytics 初始化 |
 | `docs/**`、`ontology/**`、`tools/delivery/**`、其余手册 | 03 | 文档 + 本体真源 + 维护工具（**不含 seed/SQL**） |
-| `tools/domain-mcp/it_platform/**` | 04 | 外部 it_platform 服务 |
+| `tools/it-platform/**` | 04 | 外部 it_platform 服务 |
 | `tools/dsdf-mcp/**` | 05 | 外部 DSDF JDBC MCP（pack_dsdf.py） |
 
 两处容易踩的重复（已用代码去掉，并有断言兜底）
@@ -54,10 +54,14 @@ import tarfile
 import tempfile
 import time
 
+from release_catalog import validate_services
+
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 DELIVERY = REPO / "deploy" / "delivery"
-PAYLOAD = DELIVERY / "payload"
+SERVICES_DIR = REPO / "deploy" / "services"
+PACKAGES_DIR = REPO / "deploy" / "packages"
+PAYLOAD = PACKAGES_DIR / "02-mcp-server"
 ONTOLOGY_KB = "08810cbd-af86-48d1-bd25-3b2c338e3d68"   # 企业本体模型
 UI_IMAGE = "weknora-ui:bodhi2"
 # 根目录只放 MANUAL.md；FRONTEND.md → 01，MCP-SERVER.md → 02，其余 4 份 → 03
@@ -75,10 +79,10 @@ PACKAGES = (("01-frontend", "bodhi2-01-frontend.tar.gz"),
             ("03-manual", "bodhi2-03-manual.tar.gz"),
             ("04-it-platform-mcp", "bodhi2-04-it-platform-mcp.tar.gz"))
 # 04 独立服务包口径（2026-10-26 用户裁定）：
-#   - `tools/domain-mcp/**` **只进 04**（02 排除，两个服务互不牵连）；
+#   - `tools/it-platform/**` **只进 04**（02 排除，两个服务互不牵连）；
 #   - 只带文本种子（allowlist/denylist/issues/flows），**不带** docs/files/images 二进制；
 #   - `ke-core` 是 02/04 共用的运行时库 ⇒ **不复制**（重复内容会被去重断言拦），由 install.sh 指向 02 的 tools/ke-core。
-EXT_TOOL_DIR = "domain-mcp"
+EXT_TOOL_DIR = "it-platform"
 TOOLS_02_SKIP = TOOLS_MANUAL_PKG + (EXT_TOOL_DIR, "dsdf-mcp")
 EXT_SEED_SKIP = ("docs", "files", "images", "state")
 
@@ -171,7 +175,7 @@ def check_no_duplicates(stage: pathlib.Path) -> dict:
 
     **唯一例外（2026-10-26 用户裁定）**：`it-platform/schema.json`（数据契约）必须同时随
     02 与 04 发布 —— 02 的 `x-ext`/快照回写要读标签，04 的服务本身要用它；
-    两处内容一致由 `deploy/delivery/04-it-platform-mcp/selfcheck.py` 断言（改了忘同步会红）。
+    两处内容一致由 `deploy/services/it-platform/selfcheck.py` 断言（改了忘同步会红）。
     """
     seen: dict[str, tuple[str, str]] = {}
     dups: list[tuple[str, str, str]] = []
@@ -317,9 +321,6 @@ def pkg_mcp(stage: pathlib.Path, version: str, seed_dir: pathlib.Path) -> dict:
     # 02 不含外部服务：tools/delivery 属于 03；it_platform 与 dsdf-mcp 独立交付。
     copy_tree(REPO / "tools", d / "tools",
               skip_top=TOOLS_02_SKIP)
-    # agent_diag 是 bodhi 的伴随服务（依赖 tools/ke-core），只进 02，不进 04。
-    copy_tree(REPO / "tools" / EXT_TOOL_DIR / "analytics_sql",
-              d / "tools" / EXT_TOOL_DIR / "analytics_sql")
     # active 技能源 + 沙箱 bundle；退役技能不进运行时包
     copy_tree(REPO / "skills", d / "skills", skip_names=("uploads", "_deprecated"))
     copy_tree(REPO / "artifacts", d / "artifacts", skip_top=MCP_ARTIFACT_SKIP)
@@ -331,13 +332,15 @@ def pkg_mcp(stage: pathlib.Path, version: str, seed_dir: pathlib.Path) -> dict:
     write(d / "ontology" / "uploads" / ".gitkeep",
           "# TTL 上传暂存目录（/bodhi/ontology/upload 写入这里）\n"
           "# 注意：本体**真源** TTL 在 03-manual 包的 ontology/ 里，本目录只作运行时暂存。\n")
-    for name in (".env.example", "logrotate.bodhi2",
-                 "bodhi2-mcp.service", "bodhi2-agent-diag.service",
-                 "bodhi2-analytics-admin.service", "selfcheck.py", "install.sh",
+    for name in (".env.example", "logrotate.bodhi2", "selfcheck.py", "install.sh",
                  "start.sh", "stop.sh", "status.sh", "init-db.sh"):
-        shutil.copy2(PAYLOAD / "mcp" / name, d / name)
-    for sub in ("config",):
-        copy_tree(PAYLOAD / "mcp" / sub, d / sub)
+        shutil.copy2(PAYLOAD / name, d / name)
+    copy_tree(PAYLOAD / "config", d / "config")
+    for service, unit, env in (("bodhi-mcp", "bodhi2-mcp.service", "mcp.env.example"),
+                               ("agent-diag", "bodhi2-agent-diag.service", "agent-diag.env.example"),
+                               ("analytics-admin", "bodhi2-analytics-admin.service", "analytics-admin.env.example")):
+        shutil.copy2(SERVICES_DIR / service / unit, d / unit)
+        shutil.copy2(SERVICES_DIR / service / "config" / env, d / "config" / env)
     for name in ("install.sh", "start.sh", "stop.sh", "status.sh", "init-db.sh"):
         (d / name).chmod(0o755)
     for name in ("bodhi2-mcp.service", "bodhi2-agent-diag.service", "bodhi2-analytics-admin.service", "logrotate.bodhi2"):
@@ -378,11 +381,11 @@ def check_mcp_runtime(stage: pathlib.Path) -> dict:
     """02 包必须是 systemd-only，且三个服务共享同一份 ke-core / admin / diag 代码。"""
     d = stage / "02-mcp-server"
     required = (
-        "tools/ontology-mcp/server.py",
-        "tools/ontology-mcp/srv/schemas.py",
+        "tools/bodhi-mcp/server.py",
+        "tools/bodhi-mcp/srv/schemas.py",
         "tools/ke-core/ke_db.py",
         "tools/analytics-admin/server.py",
-        "tools/domain-mcp/analytics_sql/server.py",
+        "tools/agent-diag/server.py",
         "bodhi2-mcp.service",
         "bodhi2-agent-diag.service",
         "bodhi2-analytics-admin.service",
@@ -391,7 +394,7 @@ def check_mcp_runtime(stage: pathlib.Path) -> dict:
     missing = [name for name in required if not (d / name).is_file()]
     if missing:
         raise SystemExit("!! 02 包缺少运行时文件：%s" % "、".join(missing))
-    schemas = d / "tools/ontology-mcp/srv/schemas.py"
+    schemas = d / "tools/bodhi-mcp/srv/schemas.py"
     count = schemas.read_text(encoding="utf-8").count('"name"')
     if count != 51:
         raise SystemExit("!! 02 包工具定义应为 51，实际 %d；请检查是否打进了旧代码" % count)
@@ -484,7 +487,7 @@ def pkg_ext(stage: pathlib.Path) -> dict:
     """04 ext 服务包：**it-platform MCP 独立服务**（文件存取 + 流程 + 台账）+ 自带运行库 + 安装/自检。
 
     口径（2026-10-28 用户裁定：**完全独立**）：
-      - `tools/domain-mcp/it_platform/**` 只在本包（02 已排除）；
+      - `tools/it-platform/**` 只在本包（02 已排除）；
       - **自带 ext 运行库**：`ke_ext_{store,docs,flow,issues,catalog}.py` 随包走
         ⇒ 不依赖 02 的 `tools/ke-core`，也不依赖 WeKnora/PG/docker；
       - 文档正文**不解析**（PDF/DOCX 由 bodhi-mcp 的 `ext_doc_parse` 拉原件再解析）；
@@ -493,7 +496,7 @@ def pkg_ext(stage: pathlib.Path) -> dict:
     """
     d = stage / "04-it-platform-mcp"
     d.mkdir(parents=True, exist_ok=True)
-    # 整目录搬：`tools/domain-mcp/{it_platform,lib}`（lib 自带，不指向 02）；
+    # 整目录搬：`tools/it-platform/{it_platform,lib}`（lib 自带，不指向 02）；
     # `analytics_sql` 属于 02 的 agent_diag 伴随服务，不在本包。
     copy_tree(REPO / "tools" / EXT_TOOL_DIR, d / "tools" / EXT_TOOL_DIR,
               skip_top=("analytics_sql",))
@@ -501,27 +504,27 @@ def pkg_ext(stage: pathlib.Path) -> dict:
             "ke_domain_flow.py", "ke_domain_catalog.py", "ke_fs.py")
     missing = [n for n in need if not (d / "tools" / EXT_TOOL_DIR / "lib" / n).is_file()]
     if missing:
-        raise SystemExit("!! 04 包缺少运行库：tools/domain-mcp/lib/%s" % "、".join(missing))
+        raise SystemExit("!! 04 包缺少运行库：tools/it-platform/lib/%s" % "、".join(missing))
     copy_tree(REPO / "deploy" / "mock-ext" / "it-platform",
               d / "deploy" / "mock-ext" / "it-platform", skip_names=EXT_SEED_SKIP)
     for name in ("upload_doc.sh", "README.md"):
         src = REPO / "deploy" / "mock-ext" / name
         if src.is_file():
             shutil.copy2(src, d / "deploy" / "mock-ext" / name)
-    copy_tree(DELIVERY / "04-it-platform-mcp", d / "deploy" / "delivery" / "04-it-platform-mcp")
+    copy_tree(SERVICES_DIR / "it-platform", d / "deploy" / "services" / "it-platform")
     if (DELIVERY / "CONFIG-MATRIX.md").is_file():
         shutil.copy2(DELIVERY / "CONFIG-MATRIX.md", d / "CONFIG-MATRIX.md")
     write(d / "README.txt",
           "bodhi2 ext 服务包（04）：it-platform MCP（**完全独立**）\n"
           "=================================================\n\n"
-          "先读 **deploy/delivery/04-it-platform-mcp/README.md**（能力边界、安装、自检），\n"
+          "先读 **deploy/services/it-platform/README.md**（能力边界、安装、自检），\n"
           "配置口径见 **CONFIG-MATRIX.md**。\n\n"
-          "  tools/domain-mcp/it_platform/ 服务代码 + schema.json（**契约真源**，随服务版本走）\n"
-          "  tools/domain-mcp/lib/        自带运行库（ke_domain_* + ke_fs，6 个文件）\n"
+          "  tools/it-platform/ 服务代码 + schema.json（**契约真源**，随服务版本走）\n"
+          "  tools/it-platform/lib/        自带运行库（ke_domain_* + ke_fs，6 个文件）\n"
           "  deploy/mock-ext/it-platform/ 文本种子（allowlist / denylist / issues / flows）\n"
-          "  deploy/delivery/04-it-platform-mcp/  install.sh / selfcheck.py / .env.sample / systemd unit\n\n"
-          "安装：sudo bash deploy/delivery/04-it-platform-mcp/install.sh --prefix /opt/bodhi-ext\n"
-          "自检：python3 deploy/delivery/04-it-platform-mcp/selfcheck.py --base /opt/bodhi-ext\n\n"
+          "  deploy/services/it-platform/  install.sh / selfcheck.py / .env.sample / systemd unit\n\n"
+          "安装：sudo bash deploy/services/it-platform/install.sh --prefix /opt/bodhi-ext\n"
+          "自检：python3 deploy/services/it-platform/selfcheck.py --base /opt/bodhi-ext\n\n"
           "依赖：**零第三方 Python 依赖、零数据库、零 docker**（只用标准库 + 本包内的 5 个运行库文件）。\n"
           "      不需要 02 包、不需要 WeKnora；文档正文由 bodhi-mcp 侧的 `ext_doc_parse` 解析。\n"
           "本包**不含**：知识库页面/种子、二进制附件（docs/files/images 现场生成）。\n")
@@ -583,6 +586,8 @@ def main() -> int:
              "--agents", "--out", str(seed_dir)])
 
     print("== 2/6 暂存四个包")
+    catalog = validate_services()
+    print("   service catalog: %s" % ", ".join(sorted(catalog)))
     stage = pathlib.Path(tempfile.mkdtemp(prefix="bodhi-stage-"))
     fe = pkg_frontend(stage, not args.no_image)
     mcp = pkg_mcp(stage, args.version, seed_dir)
@@ -656,7 +661,7 @@ def main() -> int:
                                  "02": ("bodhi 运行时完整包：bodhi-mcp 8765 + agent_diag 8771 + analytics-admin 8781 + "
                                         "diag/analytics SQL/初始化/启动脚本 + config/systemd + tools/ke-core（systemd-only，不含 Dockerfile/compose）"),
                                  "03": "文档 + 本体真源 ontology/** + tools/delivery/** + 其余手册（**知识库页面/seed 不出包**）",
-                                 "04": "it_platform 外部服务（8770）：tools/domain-mcp/it_platform + lib + mock-ext 文本种子 + 安装/自检",
+                                 "04": "it_platform 外部服务（8770）：tools/it-platform + lib + mock-ext 文本种子 + 安装/自检",
                                  "05": "dsdf-mcp DWS JDBC 服务（8772）：tools/dsdf-mcp 独立包"},
                 "runtime_deps": {"mcp_server": "零第三方 Python 依赖（标准库 + psql）",
                                  "ontology_compile": "rdflib + PyYAML（仅 tools/ontology-compiler）",

@@ -9,7 +9,7 @@
   "extraPaths": [
     "tools/ke-core",
     "tools/ontology-extract",
-    "tools/ontology-mcp",
+    "tools/bodhi-mcp",
     "tools/delivery",
     "tools/ontology-compiler"
   ],

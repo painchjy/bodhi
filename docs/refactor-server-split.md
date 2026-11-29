@@ -12,7 +12,7 @@
 ## 1. 现状
 | 项 | 数值 |
 |---|---|
-| `tools/ontology-mcp/server.py` | **5645 行**（拆分前） |
+| `tools/bodhi-mcp/server.py` | **5645 行**（拆分前） |
 | 顶层函数 | 100+ 个（协议、工具实现、解析、渲染混在一起） |
 | 已有可复用内核 | `tools/ke-core/*`（写库/查库/图谱/巡检/报告…），`server.py` 只应做**协议 + 编排** |
 
@@ -106,7 +106,7 @@
 #### A1-6（2026-10-24，✅ 完成）「退役工具的**死代码**清理」
 - `server.py` 删 3 个**只剩死引用**的函数：`service_overview_tool` / `start_overview_job` /
   `rebuild_wiki_from_graph`（工具已退役 ⇒ 无入口；冗余的 P3-0i3 段头一并去掉）
-- **保留**：`refresh_service_overview`（`tools/ontology-mcp/refresh_design.py --overview` 仍在用）、
+- **保留**：`refresh_service_overview`（`tools/bodhi-mcp/refresh_design.py --overview` 仍在用）、
   `service_overview_lines` / `service_design_summary`（`/bodhi/overview` 路由在用）、
   `link_source_session`（`save_knowledge` 内部 + `/bodhi/source-session` 路由在用）
 - 效果：`server.py` **2566 → 2454 行**；`tools=37` / `dispatchers=38`（schema ∪ 分发入口）
@@ -138,7 +138,7 @@
   =8/`job_status`=0/`image_extract`=2 图/3 个 context 写返回**业务错误而非 NameError**）✓ →
   REST `/bodhi/context/concept/rollback` **200** ✓ → 回归 `coverage_gaps`+`agent_tool_lists`+`mcp_tools_read`+
   `no_business_semantics`+`skills_manifest`+`page_attributes_*` **24 项全绿** ✓
-- **新增静态自检** `tools/ontology-mcp/check_undefined.py`（零依赖，等价 pyflakes F821）：逐文件核对
+- **新增静态自检** `tools/bodhi-mcp/check_undefined.py`（零依赖，等价 pyflakes F821）：逐文件核对
   "引用了但没定义/导入"的名字 —— `srv/http.py` 的 34 个 `bind()` 注入名走**显式白名单**，其余必须 **0**
   （当前全树 **0** ✓）。搬家后**先跑它再重启服务**，可避免 S9 那种"服务 active 但每请求 NameError"。
 
@@ -178,7 +178,7 @@
 ## 3. 完成判据
 - `server.py` ≤ **800 行**（协议 + 注册 + 分发三段）✓
 - 所有切片有对应**单测或回归用例**（`tests/` 现有 126 项即为验收基线 ✓）
-- `tools/ontology-mcp/srv/` 内**没有** `import server`（无环）✓
+- `tools/bodhi-mcp/srv/` 内**没有** `import server`（无环）✓
 - 域词扫描（`tests/test_no_business_semantics.py`）命中数**不增加** ✓
 
 ## 4. S1 记录（已完成）
@@ -242,7 +242,7 @@
 - 顺带把 `squash` 收进 `srv/text.py`（S1 漏了它；`outline` 依赖它）
 - **⚠️ 事故**：首版 `srv/outline.py` 写了 `from srv.text import squash`，但 `squash` 当时还在 `server.py`
   ⇒ **`yaml` 无关的纯 ImportError** ⇒ 服务 `exit status=1` **崩溃循环 ~35s**（`activating (auto-restart)`）
-- **教训（已写入流程）**：切片后**先做导入冒烟** `cd tools/ontology-mcp && python3 -c 'import server'`，
+- **教训（已写入流程）**：切片后**先做导入冒烟** `cd tools/bodhi-mcp && python3 -c 'import server'`，
   再执行 `systemctl restart`；冒烟失败就**不要重启**（否则把服务打进重启风暴 ✗）
 - 恢复：修 import → 冒烟通过 → `reset-failed` + `restart` → `active` / 端口 8765 LISTEN / **tools=31** ✓
 - 新增验收：`tests/test_mcp_tools_read.py::test_doc_outline_smoke`（**取库里真实文档**，不写死库名/slug ✓）

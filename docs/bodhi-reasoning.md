@@ -82,7 +82,7 @@
 
 - **确定性 slug**：`reason/<rule-id>/<subject-slug>`（例如 `reason/o2/某控股方`）。
   重跑同一批数据 ⇒ 命中同一 slug ⇒ 走「更新 + 版本快照」而非新建页面。
-  与 `tools/ontology-mcp/server.py` 的合并语义一致（`version+1` + `wiki_page_revisions` 快照，可回退）。
+  与 `tools/bodhi-mcp/server.py` 的合并语义一致（`version+1` + `wiki_page_revisions` 快照，可回退）。
 - **`page_type`** 用 `reason:Finding`（写入侧不校验 `page_type`，实测见 `docs/weknora-fork.md` §10.11），
   与 `ontology:Class` / `ontology:Relation` 并列，前端「本体」tab 会按 `category_path` 自动归类。
 - **`category_path`**：`[规则模块, 规则编号+名称, 级别]`，例如
@@ -104,9 +104,9 @@
 |---|---|---|
 | `reason.py validate --kb <id> [--model easvc]` | CLI（stdlib argparse） | 出 findings，**不写库**；本地/CI 用 |
 | `reason.py derive --kb <id> --apply` | CLI | 推导并**幂等**写结论页；加 `--dry-run` 只打印将写什么 |
-| `reason_validate` / `reason_derive` | MCP 工具（并入 `tools/ontology-mcp/server.py`，与 `extract_and_save` 并列） | 供 agent（agent scope / deepseek flash，**多轮交互**）选范围、选规则后触发 |
+| `reason_validate` / `reason_derive` | MCP 工具（并入 `tools/bodhi-mcp/server.py`，与 `extract_and_save` 并列） | 供 agent（agent scope / deepseek flash，**多轮交互**）选范围、选规则后触发 |
 
-取数复用现有通道（`docker exec psql` 读 `wiki_pages`，见 `tools/ontology-mcp/server.py`），不引入 ORM；
+取数复用现有通道（`docker exec psql` 读 `wiki_pages`，见 `tools/bodhi-mcp/server.py`），不引入 ORM；
 规则读 `artifacts/shacl/index.json` + 编译产物 `artifacts/rules/rules.json`（JSON，stdlib 可解析）。
 
 ## 6. 实施步骤（每步可单独验收）

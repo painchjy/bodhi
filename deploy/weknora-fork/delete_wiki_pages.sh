@@ -91,7 +91,7 @@ Q "SELECT '剩余页数（按来源）：' AS x, coalesce(last_edit_source,'?') 
 
 echo
 echo "== 同步目录树（清掉空目录、复用既有目录） =="
-cd "$BODHI/tools/ontology-mcp" || exit 1
+cd "$BODHI/tools/bodhi-mcp" || exit 1
 python3 sync_folders.py --kb-id "$KB_ID" --link-pages 2>&1 | tail -4
 
 echo

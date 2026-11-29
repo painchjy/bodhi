@@ -71,7 +71,7 @@
  * 为什么单独成一个组件：上游 WikiBrowser.vue 有 5600+ 行，把关系维护塞进去会
  * 让补丁脚本越来越脆。本组件自包含（只依赖 tdesign + fetch），补丁只需插入一行标签。
  *
- * 后端（tools/ontology-mcp/server.py，经 nginx 的 /bodhi/ 反代）：
+ * 后端（tools/bodhi-mcp/server.py，经 nginx 的 /bodhi/ 反代）：
  *   GET  /bodhi/relations?kb_id=&slug=                  出边 + 入边
  *   GET  /bodhi/ontology/relation-types?page_type=      该类的对象属性（含父类继承）
  *   GET  /bodhi/ontology/targets?kb_id=&slug=&rel_type= range 闭包内的目标页
