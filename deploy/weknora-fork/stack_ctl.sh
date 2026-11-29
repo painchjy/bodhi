@@ -27,7 +27,7 @@ OVL="$BODHI/deploy/docker-compose.weknora.yml"
 export BODHI_DEPLOY_DIR="$BODHI/deploy"
 export BODHI_NEO4J_CYPHER_DIR="$BODHI/artifacts/neo4j"
 KB_BIZ=dbc2528f-611b-48da-9a71-d7c93975adb4
-SELFCHECK="$BODHI/deploy/delivery/payload/mcp/selfcheck.py"
+SELFCHECK="$BODHI/deploy/packages/02-mcp-server/selfcheck.py"
 PY=${BODHI_PY:-/opt/bodhi-venv/bin/python3}
 [ -x "$PY" ] || PY=python3
 

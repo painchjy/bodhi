@@ -277,7 +277,7 @@ connect() failed (111: Connection refused) while connecting to upstream:
 
 **若 `skills()` 回执是 `{"error": "No module named 'yaml'"}`**：这是 MCP 在**没有 PyYAML** 的环境里跑
 （干净容器/精简宿主机）。代码已带零依赖兜底（`tools/ke-core/ke_yamlmini.py`），只要源码是最新版即可；
-升级方式：把 02 包里的 `tools/ke-core/ke_yamlmini.py` 与 `tools/ontology-mcp/server.py` 一起替换后重启 MCP。
+升级方式：把 02 包里的 `tools/ke-core/ke_yamlmini.py` 与 `tools/bodhi-mcp/server.py` 一起替换后重启 MCP。
 我们实测：在只有 Python + psql 的镜像里 `skills()` 正常返回 5 个技能。
 
 ## 11b. 【2026-09-30】批量导入成功，但**前端目录里看不到这批页**
@@ -397,7 +397,7 @@ bash deploy/weknora-fork/deploy_frontend.sh                          # ★ 关�
 **现象**：接口少字段（例如 `/bodhi/context/page` 回执里没有 `state`）→ 前端「跨库上下文」面板的**治理状态徽标不显示**；或改了 `config/*.env` 但认库/租户行为没变。
 
 **根因**：`bodhi2-mcp` 是**长驻进程**：
-- 改**代码**（`tools/ke-core/*.py`、`tools/ontology-mcp/server.py`）→ 进程里还是旧模块；
+- 改**代码**（`tools/ke-core/*.py`、`tools/bodhi-mcp/server.py`）→ 进程里还是旧模块；
 - 改 **`config/*.env`** → systemd 只在**启动时**读 `EnvironmentFile`（`daemon-reload` 只重载 unit 定义，不改已运行进程的环境）。
 
 **修法**：
@@ -671,7 +671,7 @@ curl -s -X POST http://127.0.0.1:8765/bodhi/ext/sync-report -H 'Content-Type: ap
 **处置（改完 ke-core / srv 后固定三步）**：
 
 ```bash
-rm -rf tools/ke-core/__pycache__ tools/ontology-mcp/srv/__pycache__
+rm -rf tools/ke-core/__pycache__ tools/bodhi-mcp/srv/__pycache__
 systemctl restart bodhi2-mcp
 # 复验：knowledge_lookup(mode="page") 的 telemetry.retrieval_kind 应为 "page"
 ```
@@ -815,7 +815,7 @@ SELECT slug, version,
 ```bash
 # 在 .env 里（可选）：BODHI_REF_HOST=techdoc.sdc.bocomm.com
 #                    BODHI_REF_HOST_IP=<内网IP>      # 留空表示走 DNS
-bash deploy/wsl-up.sh up        # 启动时会自动补 /etc/hosts（已存在则不动 ✓）
+bash deploy/dev/wsl-up.sh up        # 启动时会自动补 /etc/hosts（已存在则不动 ✓）
 getent hosts techdoc.sdc.bocomm.com     # 应能解析
 curl -sI "http://techdoc.sdc.bocomm.com/<path>"   # 应 200
 ```
@@ -862,7 +862,7 @@ SELECT name, url, enabled FROM mcp_services WHERE deleted_at IS NULL ORDER BY na
 | 现象 | 修法 |
 |---|---|
 | `iface` 为空 | 在该页「数据属性」面板写 4 个属性并**确认写入**（或 `page_attributes_set`）；本模板口径见 `docs/ext-binding-design.md` §5 |
-| 本体库页数为 0 | 恢复投影（**从 Neo4j 实况生成 PG 页**，幂等）：<br>`python3 -c "import sys;sys.path.insert(0,'tools/ke-core');import ke_admin;print(ke_admin.regen_wiki(''))"`<br>或 `python3 tools/ontology-extract/ontology_wiki.py project --kb-id <uuid>` + `python3 tools/ontology-mcp/sync_folders.py --kb-id <uuid>` |
+| 本体库页数为 0 | 恢复投影（**从 Neo4j 实况生成 PG 页**，幂等）：<br>`python3 -c "import sys;sys.path.insert(0,'tools/ke-core');import ke_admin;print(ke_admin.regen_wiki(''))"`<br>或 `python3 tools/ontology-extract/ontology_wiki.py project --kb-id <uuid>` + `python3 tools/bodhi-mcp/sync_folders.py --kb-id <uuid>` |
 | 没有 `it_platform` 行 | 补 `mcp_services` 登记（url=`http://127.0.0.1:8770/mcp`），或设 `BODHI_EXT_SERVICE_URLS={"it_platform":"http://127.0.0.1:8770/mcp"}` |
 | 写属性被拒（`unknown_keys`） | 该模块 TTL 没声明 `dataObjectInterface` 等 4 个属性 ⇒ 换用**含声明**的 `BPMN完整版.ttl`（1020 那版没有），重新编译 |
 

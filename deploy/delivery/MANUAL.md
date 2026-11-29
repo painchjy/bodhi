@@ -18,7 +18,7 @@
 | `bodhi2-02-mcp-server.tar.gz` | **bodhi 运行时完整包（systemd-only）**：`bodhi-mcp` 8765 + `agent_diag` 8771 + `analytics-admin` 8781 + `diag-init`（diag/analytics 建表/视图/种子）+ systemd 安装/启停（不含 Docker） | `MCP-SERVER.md` / `DIAG-CONFIG.md` / `ANALYTICS-CONFIG.md` / `ANALYTICS-ADMIN.md` |
 | `bodhi2-03-manual.tar.gz` | **文档 + 本体真源**：`docs/` + `ontology/`（TTL/词表/shapes）+ 维护工具；**不含 SQL/seed**（运行 SQL 在 02） | 本文件 + `ONTOLOGY-KB.md` + `KB-CONFIG.md` + `TROUBLESHOOTING.md` |
 | `bodhi2-04-it-platform-mcp.tar.gz` | **it_platform 外部服务**（8770，独立包） | `04-it-platform-mcp/README.md` |
-| `bodhi2-dsdf-mcp-<ver>.tar.gz` | **DWS JDBC 只读分析 MCP**（8772，独立服务包） | `deploy/delivery/dsdf-mcp/README.md` |
+| `bodhi2-dsdf-mcp-<ver>.tar.gz` | **DWS JDBC 只读分析 MCP**（8772，独立服务包） | `deploy/services/dsdf-mcp/README.md` |
 | `MANIFEST.json` / `SHA256SUMS` | 版本、文件清单、校验和 | — |
 
 **一张图看懂彼此关系**

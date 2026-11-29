@@ -160,7 +160,7 @@ KNOWLEDGE_BASES = [
     "dbc2528f-611b-48da-9a71-d7c93975adb4",
     "08810cbd-af86-48d1-bd25-3b2c338e3d68",
 ]
-# 本体知识保存工具（MCP 服务）的 id：tools/ontology-mcp/server.py
+# 本体知识保存工具（MCP 服务）的 id：tools/bodhi-mcp/server.py
 MCPSERVICE_IDS = ["a7c1f0d2-1b2e-4f3a-9c4d-b0d100000001"]
 DB_CONTAINER, DB_USER, DB_NAME = "WeKnora-postgres", "postgres", "WeKnora"
 # 口令不内置：env `BODHI_DB_PASSWORD` → WeKnora `.env` 的 `DB_PASSWORD`/`POSTGRES_PASSWORD`

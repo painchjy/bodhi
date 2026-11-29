@@ -7,7 +7,7 @@
 服务已经有了。」
 
 为什么可以精简：本体定义、类型白名单、domain/range 校验、向量相似度合并、幂等与目录同步，
-全部在 MCP 服务（tools/ontology-mcp/server.py）里完成；智能体只需要：**只处理用户指定的那一篇**
+全部在 MCP 服务（tools/bodhi-mcp/server.py）里完成；智能体只需要：**只处理用户指定的那一篇**
 → 调一次 extract_and_save（传模型名 + 知识库名 + 文档名）→ 用 extract_status 轮询 → 据实汇报。
 
 用法：
@@ -22,7 +22,7 @@ import pathlib
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "tools" / "ontology-mcp"))
+sys.path.insert(0, str(REPO / "tools" / "bodhi-mcp"))
 import server  # noqa: E402
 
 for _s in (sys.stdout, sys.stderr):

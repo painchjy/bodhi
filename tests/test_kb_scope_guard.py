@@ -9,7 +9,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
-sys.path.insert(0, os.path.join(REPO, "tools", "ontology-mcp"))
+sys.path.insert(0, os.path.join(REPO, "tools", "bodhi-mcp"))
 sys.path.insert(0, os.path.join(REPO, "tools", "ke-core"))
 
 import ke_db  # noqa: E402

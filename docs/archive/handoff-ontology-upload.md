@@ -16,7 +16,7 @@
 |---|---|
 | 仓库 | `c:\Users\PHJY\source\bodhi2` ↔ WSL `/mnt/c/Users/PHJY/source/bodhi2` |
 | venv | `/opt/bodhi-venv`（rdflib 7.6 / PyYAML / openai） |
-| MCP 服务 | `bodhi-mcp.service` → `/usr/local/bin/bodhi-mcp` → `exec /opt/bodhi-venv/bin/python3 …/tools/ontology-mcp/server.py --host 0.0.0.0 --port 8765`（原件备份 `bodhi-mcp.bak-<ts>`） |
+| MCP 服务 | `bodhi-mcp.service` → `/usr/local/bin/bodhi-mcp` → `exec /opt/bodhi-venv/bin/python3 …/tools/bodhi-mcp/server.py --host 0.0.0.0 --port 8765`（原件备份 `bodhi-mcp.bak-<ts>`） |
 | 端口 | 8765 直连；前端反代 `http://localhost/bodhi/*`（nginx **60s 超时会掐长任务** → 长任务走 8765） |
 | 本体知识库 | `08810cbd-af86-48d1-bd25-3b2c338e3d68`（`ONTOLOGY_KB_ID` 可覆盖） |
 | Neo4j / PG | 容器 `WeKnora-neo4j`（HTTP 7474、bolt 7687、neo4j/password）；PG 走 `docker exec psql`（`ke_db.py`） |
@@ -153,7 +153,7 @@ CLI（服务不可用时等价，必须 venv python）：
 > 该命名空间的节点属性 `module` 改成新名字（原模块名被「掏空」）。所以改名只在确实要改时做。
 
 
-**6.2 文档与 git 收尾** —— `docs/session-handoff.md` §3.4bis 补 upload/deps 契约与三条纪律；`docs/ontology-service-neo4j.md` 加头注（"本文是 2026-09-19 迁移记录；`src/` 已于 2026-09-20 删除，现役见 `tools/ke-core/`"）；`docs/weknora-fork.md` §3 加同注；`git add docs/handoff-ontology-upload.md ontology/uploads/.gitignore tools/ke-core tools/ontology-mcp/server.py tools/ontology-extract/ontology_wiki.py`。
+**6.2 文档与 git 收尾** —— `docs/session-handoff.md` §3.4bis 补 upload/deps 契约与三条纪律；`docs/ontology-service-neo4j.md` 加头注（"本文是 2026-09-19 迁移记录；`src/` 已于 2026-09-20 删除，现役见 `tools/ke-core/`"）；`docs/weknora-fork.md` §3 加同注；`git add docs/handoff-ontology-upload.md ontology/uploads/.gitignore tools/ke-core tools/bodhi-mcp/server.py tools/ontology-extract/ontology_wiki.py`。
 
 **6.3 可选加固（非阻塞）** —— emitter 外部占位语句改 `MERGE … ON CREATE SET`（只对"模块集与库不一致的 apply"有意义）；编译器加 `--emit` 白名单（仅导出外部契约时产 `artifacts/**`）。
 
@@ -248,7 +248,7 @@ tools/ke-core/ke_admin.py     + inspect_ttl/_cypher_statements/import_ttl/upload
 tools/ke-core/ke_ontology.py  + invalidate_cache/index_stamp + class_meta() 的 Neo4j 补录
 tools/ontology-extract/ontology_wiki.py  + _neo4j_live_sets()/_prune_against_neo4j()（先减后加，§6.4②③）
                               + _supplement_from_neo4j()；load_index() = 按 Neo4j 实况剔除 json 过期项 + 补录
-tools/ontology-mcp/server.py  + /bodhi/ontology/{load,purge,apply,wiki,upload} + GET /bodhi/ontology/deps
+tools/bodhi-mcp/server.py  + /bodhi/ontology/{load,purge,apply,wiki,upload} + GET /bodhi/ontology/deps
 ontology/uploads/.gitignore   上传目录不进版本库
 deploy/weknora-fork/frontend/BodhiOntologyUpload.vue  【新】「上传本体文件」按钮（自包含组件）
 deploy/weknora-fork/frontend/patch_frontend.py        + patch_knowledgebase_v6 / BODHI_ONTOLOGY_KB / 拷贝组件

@@ -119,7 +119,7 @@ bash deploy/weknora-fork/build_frontend.sh /root/fe-build && bash deploy/weknora
 >   新类页 4 个 + 新关系页 2 个 + 新数据属性页 6 个，旧类页已消失；
 > ⑥ 连带文字：`config/agent_system_prompt.yaml`（ea 段 11→5 类、关系去重并更新 range；BMM 段 26→30 类、33→35 关系）、
 >   `frontend/ontologyTypes.ts`（57→**55** 类型）、`frontend/patch_frontend.py`、`docs/agent-design-flow.md`、
->   `skills/ea_overview_design/SKILL.md`、`tools/ontology-mcp/server.py`（`app_types` 加新类并兼容存量）；
+>   `skills/ea_overview_design/SKILL.md`、`tools/bodhi-mcp/server.py`（`app_types` 加新类并兼容存量）；
 >   交付文档页数口径 248 → 254、类型数 57 → 55（MANUAL/KB-CONFIG/ONTOLOGY-KB/FRONTEND/export_db.py）；
 > ⑦ 前端镜像已重建（`ontologyTypes.ts` 生成 → 构建树 → vite build 1m58s → docker build → 切换）；
 > **未做**（你选择 C 明确排除）：交付包重打、那 9 个存量实例页的处理（6 个 `ea:Application` + 3 个 `ea:Customer`）。

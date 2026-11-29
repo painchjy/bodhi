@@ -1,0 +1,10 @@
+{
+    "id":  "it-platform",
+    "port":  8770,
+    "kind":  "standalone",
+    "source":  "tools/it-platform",
+    "deploy":  "deploy/services/it-platform",
+    "entrypoint":  "server.py",
+    "unit":  "it-platform-mcp.service",
+    "package":  "04-it-platform-mcp"
+}

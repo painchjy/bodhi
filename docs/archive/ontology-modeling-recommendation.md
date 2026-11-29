@@ -13,7 +13,7 @@
 
 | 事实 | 证据 |
 |---|---|
-| **技能真源 = `skills/<id>/SKILL.md`**（front-matter：`id/name/when/models/stages/tools/version` + 正文）；**加目录+文件、MCP 重启后 `skills()` 自动列出，无需改代码** | `skills/README.md`；`tools/ontology-mcp/server.py` `SKILLS_DIR.glob("*/SKILL.md")` |
+| **技能真源 = `skills/<id>/SKILL.md`**（front-matter：`id/name/when/models/stages/tools/version` + 正文）；**加目录+文件、MCP 重启后 `skills()` 自动列出，无需改代码** | `skills/README.md`；`tools/bodhi-mcp/server.py` `SKILLS_DIR.glob("*/SKILL.md")` |
 | 真实技能 **3 个**：`domain_modeling`(v0.2.0, models ea/bmm, default bmm)｜`structured_modeling`(v2, models bmm/ea)｜`document_review`(v2, **models: [bmm]**) | 各 `SKILL.md` front-matter |
 | **设计类技能 `ea_overview_design` / `service_detailed_design` 已移除待重构**（2026-09-30）；`service_overview` 工具仍在 | `skills/README.md` §"已移除待重构" |
 | **`document_review` 已实现需求 block 90-92 的流程**：取规则清单 → 按 `ruleImplementation` 分流（LLM软规则 / 图检索生成只读 Cypher）→ 参考规范 `reference_lookup` → `review_apply` 落"结论页"（版本化）→ `audit_scan` | `skills/document_review/SKILL.md` |

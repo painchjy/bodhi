@@ -1,0 +1,10 @@
+{
+    "id":  "bodhi-mcp",
+    "port":  8765,
+    "kind":  "shared-core",
+    "source":  "tools/bodhi-mcp",
+    "deploy":  "deploy/services/bodhi-mcp",
+    "entrypoint":  "server.py",
+    "unit":  "bodhi2-mcp.service",
+    "package":  "02-mcp-server"
+}

@@ -1488,7 +1488,7 @@ def _sync_folders(kb: str, prune: bool = False) -> dict:
     """
     import importlib
 
-    mcp = str(REPO / "tools" / "ontology-mcp")
+    mcp = str(REPO / "tools" / "bodhi-mcp")
     if mcp not in sys.path:
         sys.path.insert(0, mcp)
     try:

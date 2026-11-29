@@ -1,6 +1,6 @@
 """ke-core · Postgres 访问（零第三方依赖，走容器里的 psql）。
 
-为什么单独成模块（2026-09-19 用户要求：拆小 `tools/ontology-mcp/server.py`）
+为什么单独成模块（2026-09-19 用户要求：拆小 `tools/bodhi-mcp/server.py`）
 --------------------------------------------------------------------------
 `server.py` 一度把「MCP 传输 / 抽取合并流水线 / 图谱只读接口 / 本体投影查询 /
 页面维护」全塞在一个 2600+ 行的文件里，任何一次改动都要整段读进来（上下文杀手）。
@@ -15,7 +15,7 @@
     ke_design.py     —— 设计流水线：设计页落库（页面级溯源）+ FD × 服务详设交叉验证
     reason.py        —— （下一轮）SHACL 规则判定与推导，规格见 docs/bodhi-reasoning.md
 
-约定与 `tools/ontology-mcp/server.py` 完全一致：`docker exec psql -t -A`，
+约定与 `tools/bodhi-mcp/server.py` 完全一致：`docker exec psql -t -A`，
 容器名/库名/口令与既有实现保持同一份默认值（可用环境变量覆盖）。
 """
 

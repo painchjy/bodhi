@@ -671,8 +671,8 @@ Agent 应先确认模型/文档/片段，再调用工具；随后 wiki 里应出
 | 向量存储 / 检索 | 上游 app + postgres | ✗ | 否 |
 | 图谱存储（页面级关系图） | 上游 app（wiki 页面 + 关系） | ✗ | 否 |
 | 会话（含知识库问答、agent） | 上游 app（chat_pipeline） | ✗ | 否 |
-| 知识提取 / 本体合规 | **`tools/ontology-mcp/server.py`** | ✓ | 否（Python） |
-| 语义图谱页 + 只读接口 | **`tools/ontology-mcp/graph_page.py` + server** | ✓ | 否（Python） |
+| 知识提取 / 本体合规 | **`tools/bodhi-mcp/server.py`** | ✓ | 否（Python） |
+| 语义图谱页 + 只读接口 | **`tools/bodhi-mcp/graph_page.py` + server** | ✓ | 否（Python） |
 | 本体类型前端（tab / 三级折叠 / 裁决） | 上游前端**打补丁后自建一次** | 半 | **仅此一次** |
 | 知识推理（内聚 / 幂等 / 穿透） | **`tools/ke-core/`（规划）** | ✓ | 否（Python） |
 
@@ -731,7 +731,7 @@ const editingFolderId = ref('')                             // WikiBrowser.vue:2
 而该表**是空的** → `item.folderId === ''` → `'' === ''` **恒成立** → 每个目录行都渲染成重命名
 输入框，`v-else` 里的目录名被顶掉且无法展开。表现就是「名称空白 + 要求填目录名称」。
 
-修法：新增 `tools/ontology-mcp/sync_folders.py`，把 `wiki_pages.category_path` 的全部前缀
+修法：新增 `tools/bodhi-mcp/sync_folders.py`，把 `wiki_pages.category_path` 的全部前缀
 （模型 → 大类 → 类）写成 `wiki_folders` 行；**目录 id 用 UUIDv5 确定性生成**（同名同父 ⇒ 同 id），
 重跑是 upsert，天然幂等。实测写入 50 行：企业知识 23 行（= 1 模型 + 8 大类 + 14 类）、
 企业本体模型 27 行；复跑两次行数不变（幂等已验证）。
@@ -739,7 +739,7 @@ const editingFolderId = ref('')                             // WikiBrowser.vue:2
 **② 本体图谱右栏显示的是 md 源码**
 
 根因：`graph_page.py` 右栏是 `'<pre>' + esc(d.content) + '</pre>'`。
-修法：新增零依赖渲染器 `tools/ontology-mcp/mdview.py`（标题 / 段落 / 列表 / 引用 / 代码块 /
+修法：新增零依赖渲染器 `tools/bodhi-mcp/mdview.py`（标题 / 段落 / 列表 / 引用 / 代码块 /
 行内代码 / 粗斜体 / 分隔线 / 管道表格 / 站内链接→可点击 chip），`/bodhi/page` 增加
 `content_html` 字段（服务端渲染），右栏优先用它。自检 7/7 通过；实测某页 727B md → 1197B HTML，
 且 `data-goto="bmm/resource/数据副本"` 可直接跳到图上对应节点。

@@ -67,7 +67,7 @@
 | `render_mode` 的判定**就是**"类或祖先声明了带 `rdfs:domain` 的 `wikiContent` → `document`，否则 `entity`" | `tools/ke-core/ke_ontology.py:302 render_mode()`（2026-10-09 口径，注释写明"不引入任何新注解"） |
 | **现有文档类（报告类）恰好 5 个**：`bmm:Assessment`、`agent:Advice`、`agent:DesignSpec`、`agent:Evaluation`、`agent:InstallGuide` | live 实测：`bmm:wikiContent domains = ['agent:InstallGuide','agent:DesignSpec','agent:Advice','agent:Evaluation','bmm:Assessment']`，且这 5 个 `render_mode=document`、其余（`ToolContract/Agent/Skill/BusinessProcess`）`=entity` |
 | 这 5 个是怎么来的：`bmm.ttl` 里 `wikiContent` 的 domain 写了 `Assessment`；`agent.ttl` 用**"domain 追加"**（不许跨模块同名属性）把 `Advice/DesignSpec/Evaluation/InstallGuide` 加进来 | `ontology/sources/bmm.ttl:656-658`、`ontology/sources/agent.ttl:94-99` |
-| 报告分支 `save_knowledge(stage="report")` 对**非本体类型**（如 WeKnora 内建 `summary`）会**改写为 `bmm:Assessment`** | `tools/ontology-mcp/server.py:2073-2092`（回执 `page_type_adjusted`） |
+| 报告分支 `save_knowledge(stage="report")` 对**非本体类型**（如 WeKnora 内建 `summary`）会**改写为 `bmm:Assessment`** | `tools/bodhi-mcp/server.py:2073-2092`（回执 `page_type_adjusted`） |
 | ⚠️ `render_mode` 的 domain 判定**只读 Neo4j 投影**：`data_properties()` 明确"JSON 产物只有计数、没有名单 → 只能空表兜底" | `ke_ontology.py:622-654`（`source="unavailable"` 时 `properties={}`） |
 | BMM 现有 **29 类** / agent **12 类** | 探查（`tools/diag/_ttl.log`） |
 

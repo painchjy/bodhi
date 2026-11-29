@@ -48,7 +48,7 @@
 
 其它实测：本体校验读搬图后 dry_run `neo4j 64 → 0`（热）；孤儿图节点清理 **186/378**（378 → 192）。
 
-## 4 开关（`deploy/delivery/payload/mcp/.env.example` 同步）
+## 4 开关（`deploy/packages/02-mcp-server/.env.example` 同步）
 
 | 变量 | 默认 | 说明 |
 |---|---|---|

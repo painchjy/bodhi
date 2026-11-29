@@ -8,7 +8,7 @@
 | 项 | 值 |
 |---|---|
 | 名称 | `agent_diag`（WeKnora `mcp_services.name`） |
-| 代码 | `tools/domain-mcp/analytics_sql/server.py` |
+| 代码 | `tools/agent-diag/server.py` |
 | 端口 | `8771` |
 | 工具 | `list_tables` / `describe_table` / `run_select` |
 | 配置 | `config/common.env` + `config/agent-diag.env` |

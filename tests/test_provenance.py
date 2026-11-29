@@ -16,7 +16,7 @@ import ke_provenance as P  # noqa: E402
 import ke_rule_expr as RX  # noqa: E402
 import ke_source_text as ST  # noqa: E402
 
-sys.path.insert(0, os.path.join(REPO, "tools", "ontology-mcp"))
+sys.path.insert(0, os.path.join(REPO, "tools", "bodhi-mcp"))
 from srv import elements as E  # noqa: E402
 
 

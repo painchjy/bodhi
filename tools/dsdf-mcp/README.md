@@ -35,7 +35,7 @@
 python3 tools/delivery/pack_dsdf.py --version 20261127
 ```
 
-安装前编辑包内 `deploy/delivery/dsdf-mcp/dsdf-mcp.env.example`，填写独立的 DWS 连接参数及 JAR 路径，然后按 `deploy/delivery/dsdf-mcp/README.md` 安装。服务的 WeKnora URL 为 `http://<host>:8772/mcp`。
+安装前编辑包内 `deploy/services/dsdf-mcp/dsdf-mcp.env.example`，填写独立的 DWS 连接参数及 JAR 路径，然后按 `deploy/services/dsdf-mcp/README.md` 安装。服务的 WeKnora URL 为 `http://<host>:8772/mcp`。
 
 本地开发启动：
 

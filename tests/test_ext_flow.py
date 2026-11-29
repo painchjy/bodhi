@@ -14,13 +14,13 @@ import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tools", "ke-core"))
-sys.path.insert(0, os.path.join(REPO, "tools", "domain-mcp", "lib"))
+sys.path.insert(0, os.path.join(REPO, "tools", "it-platform", "lib"))
 
 import ke_domain_flow as F  # noqa: E402
 import ke_domain_store as S  # noqa: E402
 
 BINDING = {"tool": "ext_review_flow", "modes": ["query", "maintain"],
-           "keys": ["review_no"], "impl": "it_platform:tools/domain-mcp/lib/ke_domain_flow.py"}
+           "keys": ["review_no"], "impl": "it_platform:tools/it-platform/lib/ke_domain_flow.py"}
 
 
 @pytest.fixture

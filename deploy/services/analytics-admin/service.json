@@ -1,0 +1,10 @@
+{
+    "id":  "analytics-admin",
+    "port":  8781,
+    "kind":  "shared-core",
+    "source":  "tools/analytics-admin",
+    "deploy":  "deploy/services/analytics-admin",
+    "entrypoint":  "server.py",
+    "unit":  "bodhi2-analytics-admin.service",
+    "package":  "02-mcp-server"
+}

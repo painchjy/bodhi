@@ -323,7 +323,7 @@ def patch_wikibrowser_v2(fe: pathlib.Path) -> None:
     1. 目录只保留 2 级（模型 → 大类），**第三层直接就是知识页**；
        本体类型改由页面行前面的**类型标签**表达，不再多分层折叠。
        （数据结构侧：`category_path` 由三级改两级，见 ke_ontology.class_category_path；
-       一次性迁移脚本 backfill_paths.py 已归档到 tools/ontology-mcp/archive/）
+       一次性迁移脚本 backfill_paths.py 已归档到 tools/bodhi-mcp/archive/）
     2. 侧栏 tab 只留「本体」与「待确认合并」——上游的「知识 / 摘要」在本知识库没有对应
        页面（DB 实测：只有 bmm:* 与 index），隐藏后不再出现「知识 9」这种后端口径的困惑数字。
        要恢复上游 tab：把 CONTENT_TABS 改回 [KNOWLEDGE_TAB, ONTOLOGY_TAB, PENDING_TAB, 'summary']。
@@ -1159,7 +1159,7 @@ def patch_wikibrowser_v9(fe: pathlib.Path) -> None:
 def patch_wikibrowser_v5(fe: pathlib.Path) -> None:
     """v5（用户 2026-09-19 §5.3）：树/列表**多选批量删除**。
 
-    后端：`POST /bodhi/delete`（tools/ontology-mcp/server.py → ke_pages.delete_pages）
+    后端：`POST /bodhi/delete`（tools/bodhi-mcp/server.py → ke_pages.delete_pages）
     —— **硬删除**（PG 记录 + 版本快照 + 目录树；用户 2026-09-20 口径）、**永不动 index**。
     """
     path = fe / "src" / "views" / "knowledge" / "wiki" / "WikiBrowser.vue"

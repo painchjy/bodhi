@@ -12,7 +12,7 @@ import os
 import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-for p in (os.path.join(REPO, "tools", "ke-core"), os.path.join(REPO, "tools", "ontology-mcp")):
+for p in (os.path.join(REPO, "tools", "ke-core"), os.path.join(REPO, "tools", "bodhi-mcp")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
