@@ -1,10 +1,18 @@
 """Independent JDBC access for the DSDF PostgreSQL service."""
 from __future__ import annotations
 
+import json
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
+
+# JayDeBeApi/JPype starts the JVM lazily inside connect(); two concurrent first
+# calls can race ("JVM is already started").  Serialise connection creation
+# only: statements still run concurrently on their own connections.
+_CONNECT_LOCK = threading.Lock()
+
 
 
 @dataclass(frozen=True)
@@ -79,11 +87,52 @@ def _text(value: Any) -> str:
     return str(value)
 
 
+def quote_identifier(name: str) -> str:
+    """Quote one search_path element; quoting keeps SET LOCAL injection-free."""
+    value = str(name if name is not None else "").strip()
+    if not value:
+        raise ValueError("search_path 中的 schema 名不能为空")
+    return '"' + value.replace('"', '""') + '"'
+
+
+def _session_statements(search_path: Sequence[str] | None,
+                        statement_timeout_ms: int | None) -> list[str]:
+    statements: list[str] = []
+    schemas = [quote_identifier(item) for item in list(search_path or ())]
+    if schemas:
+        statements.append("SET LOCAL search_path TO " + ", ".join(schemas))
+    if statement_timeout_ms is not None:
+        try:
+            timeout = int(statement_timeout_ms)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("statement_timeout_ms 必须是正整数") from exc
+        if timeout <= 0:
+            raise ValueError("statement_timeout_ms 必须是正整数")
+        statements.append("SET LOCAL statement_timeout = %d" % timeout)
+    return statements
+
+
+def sanitize(message: Any) -> str:
+    """Strip the configured DB password out of an error message."""
+    text = str(message)
+    secret = str(os.environ.get("DSDF_DB_PASSWORD", "") or "")
+    if secret:
+        text = text.replace(secret, "***")
+    return text[:300]
+
+
 def query(sql: str, params: Sequence[Any] = (),
-          connector: Callable[..., Any] | None = None) -> list[dict[str, str]]:
-    """Run one statement in a JDBC read-only transaction and return psql-like strings."""
+          connector: Callable[..., Any] | None = None,
+          search_path: Sequence[str] | None = None,
+          statement_timeout_ms: int | None = None) -> list[dict[str, str]]:
+    """Run one statement in a JDBC read-only transaction and return psql-like strings.
+
+    ``search_path`` / ``statement_timeout_ms`` are applied with ``SET LOCAL``
+    inside the read-only transaction, before ``sql`` runs.
+    """
     config = load_config()
     validate_config(config)
+    statements = _session_statements(search_path, statement_timeout_ms)
     if connector is None:
         try:
             import jaydebeapi
@@ -91,8 +140,10 @@ def query(sql: str, params: Sequence[Any] = (),
             raise RuntimeError("缺少 JayDeBeApi，请安装 requirements.txt 中的依赖") from exc
         connector = jaydebeapi.connect
 
-    conn = connector(config.driver_class, config.jdbc_url,
-                     [config.user, config.password], jars=[config.jdbc_jar])
+    conn = None
+    with _CONNECT_LOCK:
+        conn = connector(config.driver_class, config.jdbc_url,
+                         [config.user, config.password], jars=[config.jdbc_jar])
     cursor = None
     try:
         jdbc_connection = getattr(conn, "jconn", None)
@@ -101,6 +152,8 @@ def query(sql: str, params: Sequence[Any] = (),
             jdbc_connection.setAutoCommit(False)
         cursor = conn.cursor()
         cursor.execute("SET TRANSACTION READ ONLY")
+        for statement in statements:
+            cursor.execute(statement, ())
         cursor.execute(sql, tuple(params))
         description = cursor.description or ()
         names = [str(column[0]) for column in description]
@@ -115,3 +168,33 @@ def query(sql: str, params: Sequence[Any] = (),
                 conn.rollback()
             finally:
                 conn.close()
+
+
+def explain(sql: str, search_path: Sequence[str] | None = None,
+            statement_timeout_ms: int | None = None,
+            connector: Callable[..., Any] | None = None) -> Any:
+    """Return the parsed ``EXPLAIN (VERBOSE, FORMAT JSON)`` plan for ``sql``.
+
+    The plan is what scope checking trusts, so the SQL is never parsed locally.
+    Any failure surfaces as ``ValueError`` with the password scrubbed.
+    """
+    text = str(sql if sql is not None else "").strip()
+    if not text:
+        raise ValueError("sql 不能为空")
+    statement = "EXPLAIN (VERBOSE, FORMAT JSON) " + text
+    try:
+        rows = query(statement, (), connector=connector, search_path=search_path,
+                     statement_timeout_ms=statement_timeout_ms)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("EXPLAIN 执行失败：%s" % sanitize(exc)) from exc
+    if not rows:
+        raise ValueError("EXPLAIN 未返回执行计划")
+    # Some drivers add columns around the plan; take the first JSON value.
+    for payload in rows[0].values():
+        try:
+            parsed = json.loads(payload)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(parsed, (dict, list)):
+            return parsed
+    raise ValueError("EXPLAIN 返回的执行计划不是合法 JSON")

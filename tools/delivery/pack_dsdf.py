@@ -16,12 +16,15 @@ SERVICE_PREFIX = "deploy/services/dsdf-mcp/"
 FILES = (
     "tools/dsdf-mcp/server.py",
     "tools/dsdf-mcp/jdbc.py",
+    "tools/dsdf-mcp/policy.py",
+    "tools/dsdf-mcp/sql_scope.py",
     "tools/dsdf-mcp/requirements.txt",
     "tools/dsdf-mcp/VERSION",
     "tools/dsdf-mcp/README.md",
     "deploy/services/dsdf-mcp/dsdf-mcp.env.example",
     "deploy/services/dsdf-mcp/dsdf-mcp.service",
     "deploy/services/dsdf-mcp/install.sh",
+    "deploy/services/dsdf-mcp/policy.example.json",
     "deploy/services/dsdf-mcp/selfcheck.py",
     "deploy/services/dsdf-mcp/README.md",
 )

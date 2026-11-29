@@ -7,6 +7,7 @@ APP="$APP_ROOT/tools/dsdf-mcp"
 SERVICE_DIR="$HERE"
 PREFIX="/opt/dsdf-mcp"
 CONF="/etc/dsdf-mcp.env"
+POLICY="/etc/dsdf-mcp-policy.json"
 PYTHON="/opt/bodhi-venv/bin/python3"
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -28,10 +29,25 @@ install -d -m 0755 "$PREFIX"
 install -d -m 0750 -o root -g dsdf-mcp "$PREFIX/lib"
 install -d -m 0755 "$PREFIX/tools/dsdf-mcp"
 rsync -a --delete "$APP/" "$PREFIX/tools/dsdf-mcp/"
+# Keep the documented /opt/dsdf-mcp/selfcheck.py path available after install.
+install -m 0755 "$SERVICE_DIR/selfcheck.py" "$PREFIX/selfcheck.py"
 
 PIP_ARGS=()
 if [ -d "$SERVICE_DIR/wheelhouse" ]; then PIP_ARGS=(--no-index --find-links "$SERVICE_DIR/wheelhouse"); fi
 "$PYTHON" -m pip install "${PIP_ARGS[@]}" --requirement "$PREFIX/tools/dsdf-mcp/requirements.txt"
+
+# Phase I authorization lives in the policy file; it must exist before the
+# service starts, otherwise the service refuses to boot (fail closed).
+if [ ! -f "$POLICY" ]; then
+  if [ ! -f "$SERVICE_DIR/policy.example.json" ]; then
+    echo "缺少策略模板：$SERVICE_DIR/policy.example.json" >&2
+    exit 1
+  fi
+  install -m 0644 -o root -g root "$SERVICE_DIR/policy.example.json" "$POLICY"
+  echo "已生成 $POLICY（默认只读 diag.*）；按需修改后再确认服务范围。"
+fi
+chown root:root "$POLICY"
+chmod 0644 "$POLICY"
 
 if [ ! -f "$CONF" ]; then
   install -m 0600 "$SERVICE_DIR/dsdf-mcp.env.example" "$CONF"
@@ -41,19 +57,40 @@ fi
 chmod 0600 "$CONF"
 
 "$PYTHON" "$SERVICE_DIR/selfcheck.py" --env-file "$CONF" \
-  --python "$PYTHON"
+  --python "$PYTHON" --policy "$POLICY"
 install -m 0644 "$SERVICE_DIR/dsdf-mcp.service" \
   /etc/systemd/system/dsdf-mcp.service
 systemctl daemon-reload
-systemctl enable --now dsdf-mcp.service
 
+# A stale, manually started server can keep the port and make a new unit look
+# "active" while the front end still talks to old code.  Stop the unit, clear
+# the restart counter, free the port, then start exactly once.
+PORT="$(awk -F= '/^DSDF_MCP_PORT=/{gsub(/[^0-9]/, "", $2); print $2}' "$CONF" 2>/dev/null)"
+PORT="${PORT:-8772}"
+systemctl stop dsdf-mcp.service >/dev/null 2>&1 || true
+systemctl reset-failed dsdf-mcp.service >/dev/null 2>&1 || true
+if command -v fuser >/dev/null 2>&1; then
+  fuser -k -n tcp "$PORT" >/dev/null 2>&1 || true
+  sleep 1
+fi
+systemctl enable dsdf-mcp.service >/dev/null 2>&1 || true
+systemctl start dsdf-mcp.service
+
+STALE=0
 for _ in $(seq 1 20); do
-  if curl -fsS "http://127.0.0.1:$(awk -F= '/^DSDF_MCP_PORT=/{print $2}' "$CONF")/health" >/dev/null 2>&1; then
-    echo "OK: dsdf-mcp healthy"
-    exit 0
+  if BODY="$(curl -fsS -m 3 "http://127.0.0.1:$PORT/health" 2>/dev/null)"; then
+    if printf '%s' "$BODY" | grep -q '"policy_version"'; then
+      echo "OK: dsdf-mcp healthy（/health 已暴露 policy_version）"
+      exit 0
+    fi
+    STALE=1
   fi
   sleep 1
 done
 
-echo "WARN: health check failed; run journalctl -u dsdf-mcp -n 80" >&2
+if [ "$STALE" -eq 1 ]; then
+  echo "WARN: /health 缺少 policy_version：旧进程仍占用 $PORT；请用 fuser -k $PORT/tcp 清理后 systemctl start dsdf-mcp" >&2
+else
+  echo "WARN: health check failed; run journalctl -u dsdf-mcp -n 80" >&2
+fi
 exit 1

@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "default_schema": "diag",
+  "allow": [
+    "diag.*"
+  ],
+  "deny": [],
+  "row_filters": [],
+  "limits": {
+    "max_rows": 200,
+    "max_rows_hard": 1000,
+    "statement_timeout_ms": 15000
+  },
+  "sql": {
+    "deny_schemas": [
+      "pg_catalog",
+      "information_schema",
+      "public"
+    ],
+    "deny_functions": [
+      "current_setting",
+      "dblink",
+      "lo_export",
+      "lo_import",
+      "pg_cancel_backend",
+      "pg_ls_dir",
+      "pg_read_binary_file",
+      "pg_read_file",
+      "pg_reload_conf",
+      "pg_rotate_logfile",
+      "pg_sleep",
+      "pg_stat_file",
+      "pg_terminate_backend",
+      "set_config"
+    ],
+    "allow_functions": [
+      "jsonb_array_elements",
+      "jsonb_array_elements_text",
+      "jsonb_each",
+      "jsonb_each_text",
+      "jsonb_object_keys",
+      "jsonb_to_record",
+      "jsonb_to_recordset",
+      "regexp_split_to_table",
+      "string_to_table",
+      "unnest"
+    ]
+  }
+}

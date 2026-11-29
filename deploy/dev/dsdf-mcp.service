@@ -10,6 +10,8 @@ WorkingDirectory=/mnt/c/Users/PHJY/source/bodhi2
 EnvironmentFile=/etc/dsdf-mcp.env
 Environment=JAVA_HOME=/opt/temurin-21-jre
 Environment=DSDF_JDBC_JAR=/opt/dsdf-mcp/lib/postgresql-42.5.1.jar
+# 策略路径只由 EnvironmentFile=/etc/dsdf-mcp.env 的 DSDF_POLICY_FILE 提供，
+# 不要在这里硬编码，否则会覆盖 env 文件、导致内网改配置不生效。
 ExecStart=/opt/bodhi-venv/bin/python3 /mnt/c/Users/PHJY/source/bodhi2/tools/dsdf-mcp/server.py
 Restart=on-failure
 RestartSec=3
