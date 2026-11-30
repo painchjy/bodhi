@@ -86,6 +86,7 @@ Phase I 已实现“策略文件驱动的表范围校验”，不依赖 header/�
 - `table` 支持 `schema.*` / `schema.table`（与 allow/deny 同一套模式校验）；`where` 必须是单条布尔 SQL 谓词；拒绝空串、`;`、`--`、`/*`、`*/`；
 - 匹配规则：对 EXPLAIN 提取到的 relation，收集所有匹配的 row filter；多个用 `AND` 连接；没有匹配则不加；
 - **Phase I 采用结果级 WHERE guard**（不做 SQL 解析/改写）：
+  > 已被取代：自 2026-11-30（Phase II-B）起 `row_filters` 为**必需谓词校验**（sqlglot 作用域分析，`ROW_FILTER_NOT_SATISFIED` / `ROW_FILTER_INVALID`，不再包外层 `WHERE`、不再拒绝聚合/`LIMIT`）。下列结果级 guard 内容仅为本轮历史记录，现行语义见 `docs/dsdf-mcp-phase2-ticket.md` §12.2 / §14。
   - 若存在匹配的 row filter，执行前递归检查 EXPLAIN 计划节点类型；出现 `Aggregate`、`Group`、`WindowAgg`、`Unique`、`SetOp`、`Limit` 时拒绝，返回 `ROW_FILTER_UNSUPPORTED_PLAN`（防止聚合/limit 绕过结果级过滤）；
   - 执行 SQL：
     ```sql

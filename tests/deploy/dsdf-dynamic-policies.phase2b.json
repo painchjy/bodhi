@@ -1,0 +1,60 @@
+{
+  "policies": [
+    {
+      "id": "dyn_public_agents_tenant",
+      "version": 1,
+      "description": "临时只读 public.custom_agents，要求 WHERE 带固定 tenant 条件（Phase II-B 验收）",
+      "enabled": true,
+      "ttl_seconds": 600,
+      "subjects": {
+        "tenant_ids": ["10000"],
+        "user_ids": [],
+        "session_ids": [],
+        "agent_ids": [],
+        "roles": []
+      },
+      "policy": {
+        "default_schema": "public",
+        "allow": ["public.custom_agents"],
+        "deny": [],
+        "limits": {"max_rows": 50, "max_rows_hard": 200, "statement_timeout_ms": 15000},
+        "sql": {
+          "deny_schemas": ["pg_catalog", "information_schema"],
+          "deny_functions": ["pg_read_file", "pg_sleep", "set_config"],
+          "allow_functions": ["jsonb_array_elements", "jsonb_each", "unnest"]
+        },
+        "row_filters": [
+          {"table": "public.custom_agents", "where": "tenant_id = 10000"}
+        ]
+      }
+    },
+    {
+      "id": "dyn_public_agents_subject_tenant",
+      "version": 1,
+      "description": "临时只读 public.custom_agents，谓词用调用方 tenant_id 占位符（Phase II-B 验收）",
+      "enabled": true,
+      "ttl_seconds": 600,
+      "subjects": {
+        "tenant_ids": ["10000"],
+        "user_ids": [],
+        "session_ids": [],
+        "agent_ids": [],
+        "roles": []
+      },
+      "policy": {
+        "default_schema": "public",
+        "allow": ["public.custom_agents"],
+        "deny": [],
+        "limits": {"max_rows": 50, "max_rows_hard": 200, "statement_timeout_ms": 15000},
+        "sql": {
+          "deny_schemas": ["pg_catalog", "information_schema"],
+          "deny_functions": ["pg_read_file", "pg_sleep", "set_config"],
+          "allow_functions": ["jsonb_array_elements", "jsonb_each", "unnest"]
+        },
+        "row_filters": [
+          {"table": "public.custom_agents", "where": "tenant_id = :tenant_id"}
+        ]
+      }
+    }
+  ]
+}

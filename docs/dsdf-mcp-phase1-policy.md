@@ -117,10 +117,12 @@ Phase I **不是用户级授权，也不是服务认证**。它只保证：
 5. 出现 `Function Scan` 默认拒绝（避免函数内部绕过表校验）；
 6. `max_rows` 上限取策略 `max_rows_hard`；
 7. 执行时设置 `search_path`（策略 schema + `pg_catalog`）和 `statement_timeout`；
-8. 收集命中 relation 的 `row_filters`：没有匹配 → `SELECT * FROM (<sql>) AS _analytics_q LIMIT max_rows+1`（原逻辑）；有匹配 → 结果级 WHERE guard（见下）；
+8. 收集命中 relation 的 `row_filters`：没有匹配 → `SELECT * FROM (<sql>) AS _analytics_q LIMIT max_rows+1`（原逻辑）；有匹配 → 结果级 WHERE guard（见下；Phase II-B 起改为必需谓词校验）；
 9. 任一表越权 → `TABLE_OUT_OF_SCOPE`，不连库执行。
 
-### 行过滤：结果级 WHERE guard（Phase I）
+### 行过滤：结果级 WHERE guard（Phase I，已被 Phase II-B 取代）
+
+> **已被取代（2026-11-30）**：Phase II-B 起 `row_filters` 改为**必需谓词校验**——命中策略表的每个基表/别名都要在自己的 `WHERE` / `JOIN ... ON` 中满足谓词，MCP 不再包外层 `WHERE`，聚合/`GROUP BY`/`DISTINCT`/`LIMIT` 也不再被拒；错误码改为 `ROW_FILTER_NOT_SATISFIED` / `ROW_FILTER_INVALID`。下文描述仅用于理解 Phase I 的历史行为，现行语义见 `docs/dsdf-mcp-phase2-ticket.md` §12.2 / §14 与 `deploy/services/dsdf-mcp/README.md`。
 
 命中 `row_filters` 时：
 
@@ -196,7 +198,7 @@ sudo bash deploy/dev/wsl-dsdf-up.sh status  # 只读检查；无 policy_version 
 9. 策略缺失/非法时服务启动失败；
 10. `selfcheck.py --policy ...` 能解析策略；`--check-db` 校验策略表存在且有 SELECT 权限，并拒绝 superuser 账号；自检打印 row filter 条数与 pattern（不打印 where）；
 11. `row_filters` 生效：`run_select SELECT * FROM <受控表>` 行数/内容被过滤；改 `where` + 重启后结果随之变化；`row_filter_count` 出现在回执与日志；
-12. 命中 row filter 时，`GROUP BY` / 聚合 / `DISTINCT` / `UNION` / `LIMIT` 一律 `ROW_FILTER_UNSUPPORTED_PLAN`；谓词列不存在 → `ROW_FILTER_NOT_APPLICABLE` 且不返回原始结果；
+12. （Phase I 记录，Phase II-B 起不再适用）命中 row filter 时，`GROUP BY` / 聚合 / `DISTINCT` / `UNION` / `LIMIT` 一律 `ROW_FILTER_UNSUPPORTED_PLAN`；谓词列不存在 → `ROW_FILTER_NOT_APPLICABLE` 且不返回原始结果；现行语义见 `docs/dsdf-mcp-phase2-ticket.md` §14；
 13. `/health` 含 `policy_version`、`policy_file`；`/var/log/dsdf-mcp.log`（stdout）含 `policy_loaded` / `tool_call` / `policy_decision`，且不含 SQL 明文、参数或 where 常量。
 
 ### 绕过用例
@@ -230,7 +232,7 @@ sudo bash deploy/dev/wsl-dsdf-up.sh status  # 只读检查；无 policy_version 
 
 ### 8.1 策略生效、row_filters 与日志（2026-11-29 本轮）
 
-临时实例（8773）使用真实 DWS；每轮改策略都重启并确认 `/health` 的 `policy_version` / `policy_file` 变化：
+临时实例（8773）使用真实 DWS；每轮改策略都重启并确认 `/health` 的 `policy_version` / `policy_file` 变化（下表为 Phase I 历史记录；v12/v13 的 row filter 行为已被 Phase II-B 的必需谓词校验取代）：
 
 | 策略 | 行为 |
 |---|---|

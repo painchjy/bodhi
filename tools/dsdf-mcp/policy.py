@@ -113,6 +113,16 @@ def _render(pattern: tuple[str, str | None]) -> str:
     return "%s.%s" % (schema, "*" if table is None else table)
 
 
+def canonical_json(data: Any) -> str:
+    """Stable JSON used for dynamic-policy scope hashes.
+
+    ``sort_keys`` + compact separators make the digest independent of key order
+    and whitespace, so re-formatting a policy file does not invalidate tickets.
+    Phase I policy parsing/decisions do not use this helper.
+    """
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
 # Phase I row filters are a result-level guard: the predicate is appended as a
 # WHERE over the user result, so it must stay one self-contained boolean
 # expression.  Statement separators and comment markers are rejected because

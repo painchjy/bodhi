@@ -1,0 +1,30 @@
+{
+  "policies": [
+    {
+      "id": "dyn_public_agents_readonly",
+      "version": 1,
+      "description": "临时只读访问 public.custom_agents（Phase II 真实 API 验收模板）",
+      "enabled": true,
+      "ttl_seconds": 600,
+      "subjects": {
+        "tenant_ids": ["10000"],
+        "user_ids": [],
+        "session_ids": [],
+        "agent_ids": [],
+        "roles": []
+      },
+      "policy": {
+        "default_schema": "public",
+        "allow": ["public.custom_agents"],
+        "deny": [],
+        "limits": {"max_rows": 50, "max_rows_hard": 200, "statement_timeout_ms": 15000},
+        "sql": {
+          "deny_schemas": ["pg_catalog", "information_schema"],
+          "deny_functions": ["pg_read_file", "pg_sleep", "set_config"],
+          "allow_functions": ["jsonb_array_elements", "jsonb_each", "unnest"]
+        },
+        "row_filters": []
+      }
+    }
+  ]
+}

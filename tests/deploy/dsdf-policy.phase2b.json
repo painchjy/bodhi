@@ -1,0 +1,14 @@
+{
+  "_comment": "Phase II-B 验收模板：allow 同时含 diag.* 与 public.custom_agents，但 deny 显式排除 public.custom_agents；用于验证 list/describe/run 三者与 deny 同步。仅用于 8773 临时实例。",
+  "version": 91,
+  "default_schema": "diag",
+  "allow": ["diag.*", "public.custom_agents"],
+  "deny": ["public.custom_agents"],
+  "row_filters": [],
+  "limits": {"max_rows": 50, "max_rows_hard": 200, "statement_timeout_ms": 15000},
+  "sql": {
+    "deny_schemas": ["pg_catalog", "information_schema"],
+    "deny_functions": ["pg_read_file", "pg_sleep", "set_config"],
+    "allow_functions": ["jsonb_array_elements", "jsonb_each", "unnest"]
+  }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate dsdf-mcp source, policy file, independent JDBC settings, and dependencies."""
+"""Validate dsdf-mcp source, policy file, Phase II settings, and dependencies."""
 from __future__ import annotations
 
 import argparse
@@ -15,9 +15,17 @@ CANDIDATES = (HERE / "tools" / "dsdf-mcp", HERE.parents[2] / "tools" / "dsdf-mcp
 APP = next((p for p in CANDIDATES if (p / "server.py").is_file()), CANDIDATES[-1])
 sys.path.insert(0, str(APP))
 
+import dynamic_policy  # noqa: E402
 import jdbc  # noqa: E402
 import policy  # noqa: E402
 import server  # noqa: E402
+import sql_filter  # noqa: E402
+
+try:  # Phase II-B dependency: SQL scope analysis for required predicates.
+    import sqlglot  # noqa: F401
+    SQLGLOT_VERSION = getattr(sqlglot, "__version__", "")
+except ImportError:  # pragma: no cover - reported as a failed check
+    SQLGLOT_VERSION = ""
 
 
 def _read_env(path: Path) -> None:
@@ -56,6 +64,103 @@ def _row_filter_checks(active: policy.Policy) -> list[tuple[str, bool, str]]:
                           and not active.is_allowed(item.schema, item.table))})
     return [("row filters inside allowed scope", not outside,
              "" if not outside else "row filter 指向未授权表：%s" % ", ".join(outside))]
+
+
+# Static reasons only: selfcheck must never print the predicate (it can embed
+# tenant ids or other literals).
+_ROW_FILTER_REASONS = (
+    ("placeholder", "占位符不受支持（仅支持 :tenant_id / $tenant_id，且需调用参数）"),
+    ("cannot be parsed", "谓词无法解析"),
+    ("no usable predicate", "谓词为空"),
+)
+
+
+def _row_filter_reason(exc: Exception) -> str:
+    text = str(exc).lower()
+    for needle, reason in _ROW_FILTER_REASONS:
+        if needle in text:
+            return reason
+    return "仅支持 col = literal / col IN (...) / col IS NULL 与 AND 组合"
+
+
+def _predicate_checks(filters, label: str = "row filter"):
+    """Compile each predicate through sql_filter; never print the ``where``."""
+    out: list[tuple[str, bool, str]] = []
+    for item in filters:
+        title = "%s %s predicate" % (label, item.pattern)
+        try:
+            # A placeholder is only a shape check here: compile with a dummy id.
+            predicate = sql_filter.compile_where(item.where, tenant_id="0")
+        except sql_filter.RowFilterInvalid as exc:
+            out.append((title, False, _row_filter_reason(exc)))
+        else:
+            out.append((title, True, "%d 个必需条件" % len(predicate.atoms)))
+    return out
+
+
+def _row_filter_predicate_checks(
+        active: policy.Policy) -> list[tuple[str, bool, str]]:
+    """Every row filter must be a predicate the Phase II-B check can verify."""
+    return _predicate_checks(active.row_filters)
+
+
+def _security_checks() -> list[tuple[str, bool, str]]:
+    """Phase II credentials: presence only; secret values are never printed.
+
+    Since Phase II-A the caller subject arrives as tool arguments, so tickets need
+    ``DSDF_TICKET_SECRET`` only.  ``DSDF_CONTEXT_SECRET`` just enables the optional
+    signed ``X-Bodhi-Context`` header (future WeKnora patch).
+    """
+    api_key = str(os.environ.get("DSDF_API_KEY") or "").strip()
+    context_secret = str(os.environ.get("DSDF_CONTEXT_SECRET") or "").strip()
+    ticket_secret = str(os.environ.get("DSDF_TICKET_SECRET") or "").strip()
+    raw_ttl = str(os.environ.get("DSDF_TICKET_MAX_TTL") or "").strip()
+    out: list[tuple[str, bool, str]] = [
+        ("API key (X-DSDF-API-Key / api_key 参数)", True,
+         "已配置（每个请求必校验）" if api_key
+         else "未配置（Phase I 兼容，仅限可信网络）"),
+        ("caller context (X-Bodhi-Context / 调用参数)", True,
+         "已配置（header 会验签；参数路径同样可用）" if context_secret
+         else "未配置 header 验签（tenant/user/session 由平台以工具参数注入，本轮不验签）"),
+        ("scope ticket", True,
+         "已启用（request_scope_ticket 可用）"
+         if ticket_secret else "未启用（固定策略照常）"),
+    ]
+    if raw_ttl:
+        valid = raw_ttl.isdigit() and int(raw_ttl) > 0
+        out.append(("DSDF_TICKET_MAX_TTL", valid,
+                    raw_ttl if valid else "必须是正整数（默认 900）"))
+    return out
+
+
+def _dynamic_policy_checks(explicit: str | None) -> list[tuple[str, bool, str]]:
+    """Parse the dynamic policy file; unconfigured is informational, not a failure."""
+    target = dynamic_policy.DynamicPolicyRegistry.resolve_path(explicit)
+    if not target:
+        return [("dynamic policies (optional)", True, "已禁用（仅固定策略）")]
+    path = Path(target)
+    if not path.is_file():
+        return [("dynamic policies (optional)", True,
+                 "文件不存在：%s（仅固定策略，request_scope_ticket 不可用）" % path)]
+    try:
+        registry = dynamic_policy.DynamicPolicyRegistry.load(path)
+    except (dynamic_policy.DynamicPolicyError, policy.PolicyError, OSError) as exc:
+        return [("dynamic policies parsed", False, str(exc))]
+    out: list[tuple[str, bool, str]] = [
+        ("dynamic policies parsed", True, "%s（%d 条）" % (path, registry.count))]
+    for item in registry.policies:
+        # Whitelists are deployment data; print counts, never the values.
+        out.append(("%s subjects configured" % item.id, item.subjects.configured,
+                    json.dumps(item.subjects.summary(), ensure_ascii=False)
+                    if item.subjects.configured
+                    else "subjects 全为空：任何主体都不能申请"))
+        out.append(("%s state" % item.id, True,
+                    "enabled v%d ttl=%ds" % (item.version, item.ttl_seconds)
+                    if item.enabled else "disabled（不签发，旧 ticket 失效）"))
+        # Phase II-B: the predicate must be verifiable before a ticket is issued.
+        out.extend(_predicate_checks(item.policy.row_filters,
+                                     label="%s row filter" % item.id))
+    return out
 
 
 def _check_db(active: policy.Policy) -> list[tuple[str, bool, str]]:
@@ -107,16 +212,25 @@ def main() -> int:
                          % policy.DEFAULT_POLICY_FILE)
     ap.add_argument("--check-db", action="store_true",
                     help="连库校验策略中的精确表存在且当前账号可 SELECT（默认不连库）")
+    ap.add_argument("--dynamic-policies", default=None,
+                    help="动态策略文件路径（默认 DSDF_DYNAMIC_POLICIES 或 %s）"
+                         % dynamic_policy.DEFAULT_DYNAMIC_POLICIES_FILE)
     args = ap.parse_args()
     if args.env_file:
         _read_env(args.env_file)
 
     checks: list[tuple[str, bool, str]] = []
-    checks.append(("three compatible tools",
-                   [tool["name"] for tool in server.TOOLS]
-                   == ["list_tables", "describe_table", "run_select"], ""))
+    checks.append(("3 analytics_sql-compatible tools + request_scope_ticket",
+                   [tool["name"] for tool in server.TOOLS][:3]
+                   == ["list_tables", "describe_table", "run_select"]
+                   and len(server.TOOLS) == 4, ""))
     checks.append(("no ke-core database client import",
                    "ke_db" not in sys.modules, ""))
+    checks.append(("sqlglot available (row filter scope analysis)",
+                   bool(SQLGLOT_VERSION),
+                   SQLGLOT_VERSION or "缺少 sqlglot：run_select 的必需谓词校验不可用"))
+    checks.extend(_security_checks())
+    checks.extend(_dynamic_policy_checks(args.dynamic_policies))
 
     active: policy.Policy | None = None
     path = _policy_path(args.policy)
@@ -130,6 +244,7 @@ def main() -> int:
         checks.append(("policy scope configured", bool(active.allowed_schemas),
                        "allow=%s" % json.dumps(list(active.allow), ensure_ascii=False)))
         checks.extend(_row_filter_checks(active))
+        checks.extend(_row_filter_predicate_checks(active))
         if args.check_db:
             checks.extend(_check_db(active))
 

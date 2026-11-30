@@ -56,6 +56,16 @@ if [ ! -f "$CONF" ]; then
 fi
 chmod 0600 "$CONF"
 
+# Phase II is optional at install time: without the dynamic policy file the
+# service keeps the fixed policy and simply cannot issue tickets.  Never
+# auto-enable an example dynamic policy; copy/edit it deliberately.
+DYNAMIC_POLICIES="$(awk -F= '/^DSDF_DYNAMIC_POLICIES=/{print $2}' "$CONF" 2>/dev/null | tr -d '\r"')"
+DYNAMIC_POLICIES="${DYNAMIC_POLICIES:-/etc/dsdf-mcp-dynamic-policies.json}"
+if [ ! -f "$DYNAMIC_POLICIES" ]; then
+  echo "提示：未配置动态策略 $DYNAMIC_POLICIES：request_scope_ticket 不可用，固定策略照常；"
+  echo "      需要 Phase II 时，编辑 $SERVICE_DIR/dynamic-policies.example.json 后安装到该路径（0644 root:root）。"
+fi
+
 "$PYTHON" "$SERVICE_DIR/selfcheck.py" --env-file "$CONF" \
   --python "$PYTHON" --policy "$POLICY"
 install -m 0644 "$SERVICE_DIR/dsdf-mcp.service" \

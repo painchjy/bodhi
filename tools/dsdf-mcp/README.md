@@ -2,15 +2,19 @@
 
 `dsdf-mcp` 独立提供与 `analytics_sql` 相同的三个工具：
 
-- `list_tables(service_id?, keyword?)`
-- `describe_table(table, schema?, service_id?)`
-- `run_select(sql, max_rows=200, service_id?)`
+- `list_tables(service_id?, keyword?, ticket?)`
+- `describe_table(table, schema?, service_id?, ticket?)`
+- `run_select(sql, max_rows=200, service_id?, ticket?)`
 
-工具名、入参、成功回执结构、只读 SQL 校验及最多 1000 行的限制保持兼容。目标数据库来自本服务自己的配置，不访问 Bodhi/WeKnora PG 的 `analytics.mcp_service`。
+以及 Phase II 的票据工具：
+
+- `request_scope_ticket(policy_id, reason?)`
+
+工具名、入参、成功回执结构、只读 SQL 校验及最多 1000 行的限制保持兼容；`ticket` 是 Phase II 新增的可选参数，不传时行为与 Phase I 完全一致。目标数据库来自本服务自己的配置，不访问 Bodhi/WeKnora PG 的 `analytics.mcp_service`。
 
 ## Phase I 授权：策略文件
 
-Phase I 只有**表范围校验 + 结果级行过滤**，没有 API Key、没有票据、没有用户/会话上下文。唯一的授权来源是策略文件（默认 `/etc/dsdf-mcp-policy.json`，可用 `DSDF_POLICY_FILE` 或 `--policy` 覆盖）。仓库模板：`deploy/services/dsdf-mcp/policy.example.json`。
+Phase I 只有**表范围校验 + 行过滤**，没有 API Key、没有票据、没有用户/会话上下文。唯一的授权来源是策略文件（默认 `/etc/dsdf-mcp-policy.json`，可用 `DSDF_POLICY_FILE` 或 `--policy` 覆盖）。仓库模板：`deploy/services/dsdf-mcp/policy.example.json`。
 
 ```json
 {
@@ -34,58 +38,161 @@ Phase I 只有**表范围校验 + 结果级行过滤**，没有 API Key、没有
 - `deny` 优先于 `allow`；`allow` 为空 = 全部拒绝；
 - `default_schema` 必须在 `allow` 覆盖的 schema 集合内；
 - `pg_catalog` / `information_schema` / `pg_*` 以及 `sql.deny_schemas` 中的 schema 始终拒绝；
-- `row_filters`（可选）每项是 `{"table": "schema.*|schema.table", "where": "单条布尔谓词"}`；`table` 与 `allow` 同一套模式校验，`where` 拒绝空串、`;`、`--`、`/*`、`*/`；多个匹配用 `AND` 连接；`where` 文本（可能含敏感常量）不写日志、不进 `/health`、不由 selfcheck 打印；
+- `row_filters`（可选）每项是 `{"table": "schema.*|schema.table", "where": "单条布尔谓词"}`；`table` 与 `allow` 同一套模式校验，`where` 拒绝空串、`;`、`--`、`/*`、`*/`；语义见下节（Phase II-B 起为**必需谓词校验**）；`where` 文本（可能含敏感常量）不写日志、不进 `/health`、不由 selfcheck 打印；
 - `sql.deny_functions` 是危险函数黑名单（默认含 `pg_read_file` / `pg_sleep` / `set_config` 等）；它是辅助防线，不是 SQL 防火墙，**必须使用非 superuser 只读数据库账号**；
 - `sql.allow_functions` 是允许的 `pg_catalog` 内置函数扫描白名单（默认含 `jsonb_array_elements` / `jsonb_each` / `unnest` 等）；自定义函数/其他 schema 同名函数仍拒绝；
 - 视图按展开后的真实表判定，策略需同时允许视图引用的基表；分区表同理；若视图展开到 `public` 基表，需要把 `public` 从 `deny_schemas` 移除并精确 allow 这些基表，或等 Phase II 视图级策略；
 - 策略文件缺失、JSON 非法、模式非法 ⇒ 服务拒绝启动（exit 2，fail closed）。
 
-### Phase I 行过滤：结果级 guard（不是 DB RLS）
+### Phase II-B 行过滤：必需谓词校验（不是 DB RLS）
 
-`run_select` 命中 `row_filters` 时，实际执行：
+`row_filters` 的语义在 Phase II-B 从“结果级外层 `WHERE`”改为**必需谓词校验**：命中策略表的**每个基表/别名**都必须在自己的 `WHERE` 或 `JOIN ... ON` 里满足该谓词，MCP 不再改写用户结果集。
 
 ```sql
-SELECT * FROM (
-  <用户 SQL>
-) AS _dsdf_policy_q
-WHERE (<filter1>) AND (<filter2>)
-LIMIT <max_rows + 1>
+-- 策略 {"table": "schema_a.table_a", "where": "tenant_id = 10000"}
+SELECT * FROM schema_a.table_a;                        -- ROW_FILTER_NOT_SATISFIED
+SELECT * FROM schema_a.table_a WHERE tenant_id = 10000; -- 允许
+SELECT count(*) FROM schema_a.table_a WHERE tenant_id = 10000;      -- 允许（聚合）
+SELECT tenant_id, count(*) FROM schema_a.table_a
+  WHERE tenant_id = 10000 GROUP BY tenant_id LIMIT 5;                   -- 允许
+SELECT * FROM t a JOIN t b ON a.tenant_id = b.tenant_id
+  WHERE a.tenant_id = 10000;             -- 允许：等值传播给 b
+SELECT * FROM t a, t b WHERE a.tenant_id = 10000;  -- 拒绝：b 未过滤
+SELECT * FROM (SELECT * FROM t) s;       -- 拒绝：子查询作用域内未过滤
+WITH c AS (SELECT * FROM schema_a.table_a) SELECT * FROM c;         -- 拒绝：CTE 内未过滤
 ```
 
-- 这是**结果级 guard**，不是数据库行级安全（RLS），也不是 SQL 改写：它只能过滤本次结果集，无法表达多表各自的谓词语义，也不保护绕过 MCP 的直连访问；
-- 为保证谓词能“看见”所有行，命中 row filter 时，执行计划里出现 `Aggregate` / `Group`（含 `HashAggregate` / `GroupAggregate`）/ `WindowAgg` / `Unique` / `SetOp` / `Limit` 会被拒绝，返回 `ROW_FILTER_UNSUPPORTED_PLAN`（`GROUP BY`、聚合、`DISTINCT`、`UNION`、`LIMIT` 都不行）；
-- 谓词引用的列不在结果中或有歧义时，数据库报错 → `ROW_FILTER_NOT_APPLICABLE: ...`，只回一个不含谓词常量的提示，**不会**放行未过滤结果；
-- `list_tables` / `describe_table` 只做元数据范围校验，不应用 row filter；
-- 需要严格的行级安全、多表谓词或列脱敏时，走 Phase II/DB RLS。
+- 支持的作用域：多表 JOIN / 自连接（每个别名分别校验）、子查询、CTE、`UNION` 各分支；谓词可写在 `WHERE` 或 `JOIN ... ON`；
+- 传播：`a.tenant_id = b.tenant_id` 可把已满足的 `tenant_id` 限制传给另一侧（同列等值才传播；`LEFT/RIGHT/FULL JOIN` 同样按此口径）；
+- 支持的谓词形状：`col = literal`、`col IN (...)`、`col IS NULL`，以 `AND` 组合；`where` 可用 `:tenant_id` / `$tenant_id` 占位符，从调用的 `tenant_id` 参数取值（未提供 → `ROW_FILTER_INVALID`）；
+- 拒绝（fail closed）：
+  - 缺条件 → `ROW_FILTER_NOT_SATISFIED: <schema.table> [alias] requires <where>`（多条用 `; ` 连接）；
+  - 谓词形状不支持（`OR`、`>`、函数等）、SQL 无法解析、作用域多表时列没写别名 → `ROW_FILTER_INVALID` / `ROW_FILTER_NOT_SATISFIED`；
+  - 策略表只通过视图/计划展开到达（SQL 里找不到对应 occurrence）→ 无法校验，同样拒绝；
+- 有 row filter 时 **聚合 / `GROUP BY` / `DISTINCT` / `LIMIT` 不再被拒绝**，只要谓词满足；结果集只加上外层 `LIMIT max_rows+1`，**不加**策略 `WHERE`；
+- `list_tables` / `describe_table` 只做元数据范围校验，不受 row filter 影响；
+- 实现：`sql_filter.py` 用 `sqlglot` 做作用域分析（`traverse_scope`），不使用正则替代；
+- **这不是数据库行级安全（RLS）**：不保护绕过 MCP 的直连；`WHERE` 由调用方书写，MCP 只校验不注入。真正的行级安全请用 DB RLS。
 
 三个工具的行为：
 
 | 工具 | 行为 |
 |---|---|
-| `list_tables` | 只查 `information_schema.tables` 中策略 schema，再按 `allow/deny` 逐表过滤；`keyword` 只影响展示 |
-| `describe_table` | `schema` 缺省取 `default_schema`；范围外统一返回 `TABLE_OUT_OF_SCOPE` |
-| `run_select` | 先用 `EXPLAIN (VERBOSE, FORMAT JSON)` 取真实表引用（含 CTE/JOIN/子查询/UNION/视图展开），逐表校验后执行；命中 `row_filters` 时再用结果级 `WHERE` 过滤（聚合/分组/`DISTINCT`/`UNION`/`LIMIT` 计划返回 `ROW_FILTER_UNSUPPORTED_PLAN`）；函数扫描返回 `SQL_FUNCTION_SCAN_NOT_ALLOWED`；计划缺 `Node Type` 或 Scan 无 Relation 时 fail closed |
+| `list_tables` | 只查 `information_schema.tables` 中策略 schema，再按 `allow/deny` 逐表过滤；`keyword` 只影响展示；不校验 row filter |
+| `describe_table` | `schema` 缺省取 `default_schema`；范围外统一返回 `TABLE_OUT_OF_SCOPE`；不校验 row filter |
+| `run_select` | 先用 `EXPLAIN (VERBOSE, FORMAT JSON)` 取真实表引用（含 CTE/JOIN/子查询/UNION/视图展开），逐表校验；命中 `row_filters` 时再做必需谓词校验（`ROW_FILTER_NOT_SATISFIED` / `ROW_FILTER_INVALID`）；函数扫描返回 `SQL_FUNCTION_SCAN_NOT_ALLOWED`；计划缺 `Node Type` 或 Scan 无 Relation 时 fail closed |
 
-`run_select` 的有效行数上限 = `min(请求值, limits.max_rows_hard)`，未传 `max_rows` 时先用 `limits.max_rows`；执行时在当前只读事务内 `SET LOCAL search_path`（策略 schema）与 `SET LOCAL statement_timeout`。返回体固定包含 `row_filter_count`（本次命中的 row filter 数量，0 表示未启用行过滤）。
+`run_select` 的有效行数上限 = `min(请求值, limits.max_rows_hard, 1000)`，未传 `max_rows` 时先用 `limits.max_rows`；1000 是代码里的硬上限，任何策略（固定或动态）都不能放大。执行时在当前只读事务内 `SET LOCAL search_path`（策略 schema）与 `SET LOCAL statement_timeout`。返回体固定包含 `row_filter_count`（本次命中的 row filter 数量，0 表示未启用行过滤）。
+
+## Phase II 动态授权（ticket）
+
+Phase II 在固定策略之上增加**动态授权**：模型只能申请管理员预定义的策略，不能自定义 `allow` / `where`。
+
+### 调用参数（Phase II-A）
+
+WeKnora 侧本轮不做身份注入补丁，因此授权上下文与 API Key 由**智能体平台按每次工具调用注入**：
+
+```text
+list_tables(service_id?, keyword?, ticket?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
+describe_table(table, schema?, service_id?, ticket?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
+run_select(sql, max_rows?, service_id?, ticket?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
+request_scope_ticket(policy_id, reason?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
+```
+
+- `api_key`：与 `X-DSDF-API-Key` header 二选一（header 保留兼容）；`DSDF_API_KEY` 为空时不校验；常量时间比较；缺失/错误返回 HTTP `401 API_KEY_INVALID`（绕过 HTTP 直接调工具时是同名错误）；
+- `tenant_id` / `user_id` / `session_id`：使用 ticket 时必填；三者齐全才构造 `ContextSubject`，只给一部分 → `CONTEXT_INVALID`（fail closed）；
+- `agent_id`：可选；ticket 绑定非空 `agent_id` 后，调用时必须带同一个值，否则 `TICKET_AGENT_MISMATCH`；
+- `ticket`：仅三个查询工具；不带 ticket 走固定策略（Phase I 兼容，无需任何上下文参数）；
+- `X-Bodhi-Context` header 仍支持：存在时验签，并与参数上下文合并（同名字段必须一致，否则 `CONTEXT_INVALID`）；本轮验收不依赖它；
+- `DSDF_CONTEXT_SECRET` 不再是 `request_scope_ticket` 的必需项：ticket 只需要 `DSDF_TICKET_SECRET`；
+- **安全边界**：本轮参数上下文**没有签名**，能在工具参数里写 `tenant_id` / `user_id` / `session_id` 的调用方就能声明任意身份。平台必须自己注入并禁止模型/用户篡改；该风险由平台侧后续解决（见 `docs/dsdf-mcp-phase2-ticket.md` §12.1 与 §13）。
+
+返回：
+
+```text
+request_scope_ticket(policy_id, reason?) -> {ok, ticket, policy_id, policy_version,
+                                             expires_at, jti, scope_summary}
+```
+
+| 场景 | 生效策略 |
+|---|---|
+| 无 `ticket` | 固定策略（`/etc/dsdf-mcp-policy.json`，Phase I 行为） |
+| 有效 `ticket` | ticket 绑定的动态策略，**替换**固定策略 |
+| ticket 无效/过期/绑定不符 | 拒绝，**不回退**固定策略 |
+| 动态策略版本/内容变化或 `enabled=false` | 拒绝，要求重新申请 |
+
+- `ticket` 只携带 `policy.id` / `version` / `scope_hash`，策略正文始终来自服务自己的动态策略文件；
+- ticket 绑定 `tenant_id` / `user_id` / `session_id`，`agent_id` 可空；非空时调用方必须原样带回，换会话/用户/租户/Agent 立即失败；
+- 有效期 = `min(策略 ttl_seconds, DSDF_TICKET_MAX_TTL 默认 900)`；
+- 动态策略同样受硬规则约束：系统 schema、危险函数（`HARD_DENY_FUNCTIONS` 始终叠加）、只读、单语句、1000 行硬上限都不能被放宽；
+- `request_scope_ticket` 与带 ticket 的调用都要求调用方上下文（工具参数或合法 `X-Bodhi-Context`）；没有上下文时 `TICKET_CONTEXT_REQUIRED`；
+- `scope_summary` 只含 `description` / `allow` / `deny` / `row_filter_count` / `limits`，**不含 `where`**；
+- 动态策略文件缺失/非法：固定策略照常，`request_scope_ticket` 返回 `DYNAMIC_POLICY_NOT_CONFIGURED`；
+- HITL：WeKnora 侧必须给 `request_scope_ticket` 配置 `mcp_tool_approvals.require_approval=true`，审批界面展示 `policy_id + reason`，不允许会话级预授权。
+
+错误码：`TICKET_INVALID`、`TICKET_EXPIRED`、`TICKET_AUDIENCE_MISMATCH`、`TICKET_TENANT_MISMATCH`、`TICKET_USER_MISMATCH`、`TICKET_SESSION_MISMATCH`、`TICKET_AGENT_MISMATCH`、`TICKET_POLICY_NOT_FOUND`、`TICKET_POLICY_VERSION_CHANGED`、`TICKET_POLICY_DISABLED`、`TICKET_CONTEXT_REQUIRED`、`TICKET_SUBJECT_MISMATCH`；申请侧另有 `DYNAMIC_POLICY_NOT_CONFIGURED`、`DYNAMIC_POLICY_NOT_FOUND`、`DYNAMIC_POLICY_DISABLED`、`DYNAMIC_POLICY_SUBJECT_NOT_ALLOWED`、`TICKET_DISABLED`。
+
+### 动态策略文件
+
+`/etc/dsdf-mcp-dynamic-policies.json`（`DSDF_DYNAMIC_POLICIES` 可覆盖，模板 `deploy/services/dsdf-mcp/dynamic-policies.example.json`）：
+
+```json
+{
+  "policies": [
+    {
+      "id": "dyn_public_agents_readonly",
+      "version": 1,
+      "description": "临时只读访问 schema_a.table_a",
+      "enabled": true,
+      "ttl_seconds": 600,
+      "subjects": {"tenant_ids": ["10000"], "user_ids": [], "session_ids": [],
+                   "agent_ids": [], "roles": []},
+      "policy": {
+        "default_schema": "public",
+        "allow": ["schema_a.table_a"],
+        "deny": [],
+        "limits": {"max_rows": 200, "max_rows_hard": 1000, "statement_timeout_ms": 15000},
+        "sql": {"deny_schemas": ["pg_catalog", "information_schema"],
+                "deny_functions": ["pg_read_file", "pg_sleep", "set_config"],
+                "allow_functions": ["jsonb_array_elements", "jsonb_each", "unnest"]},
+        "row_filters": []
+      }
+    }
+  ]
+}
+```
+
+- `policy` 复用 Phase I 的解析/校验（`Policy.from_mapping`），`scope_hash = sha256(canonical JSON(policy))`；
+- `subjects`：`tenant_ids` / `user_ids` / `session_ids` / `agent_ids` / `roles`；**每个非空列表都必须匹配**，空列表=不限；全部为空=任何主体都不能申请；Phase II 上下文没有角色声明，`roles` 非空时一律拒绝（fail closed）；
+- `enabled=false`：不能申请，已签发的 ticket 立即失效；
+- 文件缺失 = 仅固定策略；JSON/结构错误 = 固定策略照常、ticket 关闭（fail closed）；
+- 只有管理员能改这个文件；agent 只能传 `policy_id`。
+
+改动态策略后需要重启（`sudo bash deploy/dev/wsl-dsdf-up.sh up`）；改内容会改变 `scope_hash`，旧 ticket 全部失效（要求重新审批申请）。
 
 ## 健康检查与日志
 
 ```bash
 curl -fsS http://127.0.0.1:8772/health
-# {"ok":true,"server":"dsdf-mcp","tools":3,"policy_version":1,"policy_file":"/etc/dsdf-mcp-policy.json"}
+# {"ok":true,"server":"dsdf-mcp","tools":4,"policy_version":1,
+#  "policy_file":"/etc/dsdf-mcp-policy.json","api_key_required":true,
+#  "dynamic_policy_count":1,"ticket_enabled":true,"context_header_enabled":true}
 ```
 
-`policy_version` / `policy_file` 用于识别“前端命中的是不是新进程”：若 `/health` 没有这两个字段，说明端口上还是旧代码进程，需要按 `deploy/dev/wsl-dsdf-up.sh up` 清理旧监听后重启。
+`policy_version` / `policy_file` 用于识别“前端命中的是不是新进程”：若 `/health` 没有这两个字段，说明端口上还是旧代码进程，需要按 `deploy/dev/wsl-dsdf-up.sh up` 清理旧监听后重启。`api_key_required` / `dynamic_policy_count` / `ticket_enabled` / `context_header_enabled` 是 Phase II 的布尔/计数状态，**不泄露任何密钥**（`ticket_enabled` 只取决于 `DSDF_TICKET_SECRET`）。
 
 stdout（systemd `StandardOutput` → `/var/log/dsdf-mcp.log`）每次启动/调用输出 JSON 行：
 
 ```json
 {"event":"policy_loaded","policy_file":"/etc/dsdf-mcp-policy.json","version":1,"allowed_schemas":["diag"],"row_filters":[],"limits":{"max_rows":200,"max_rows_hard":1000,"statement_timeout_ms":15000}}
-{"event":"policy_decision","tool":"run_select","decision":"allow","reason":"in_scope","tables":["diag.tool_dimension"],"policy_version":1,"row_filter_count":1}
+{"event":"security_configured","api_key_required":true,"ticket_enabled":true,"context_header_enabled":true,"ticket_max_ttl":900}
+{"event":"dynamic_policies_loaded","file":"/etc/dsdf-mcp-dynamic-policies.json","count":1,"policies":[{"id":"dyn_public_agents_readonly","version":1,"enabled":true,"ttl_seconds":600,"subjects":{"tenant_ids":1,"user_ids":0,"session_ids":0,"agent_ids":0,"roles":0},"scope_hash":"sha256:…"}]}
+{"event":"ticket_issued","jti":"…","tenant_id":"…","user_id":"…","session_id":"…","agent_id":"…","policy_id":"dyn_public_agents_readonly","policy_version":1,"expires_at":"2026-11-29T12:10:00Z"}
+{"event":"policy_decision","tool":"run_select","decision":"allow","reason":"in_scope","tables":["schema_a.table_a"],"policy_version":1,"policy_source":"ticket","ticket_jti":"…","policy_id":"dyn_public_agents_readonly","row_filter_count":1}
 {"event":"tool_call","tool":"run_select","is_error":false,"duration_ms":42,"policy_version":1}
 ```
 
-不记录 SQL 明文、工具参数、row filter 谓词及其常量、连接串或口令；错误仍写 stderr。
+不记录 SQL 明文、工具参数、ticket/context/API key 原文、row filter 谓词及其常量、连接串或口令；错误仍写 stderr。无 ticket 时 `policy_decision.policy_source="fixed"` 且没有 `ticket_jti`/`policy_id`。
 
 ## 连接边界
 
@@ -99,7 +206,12 @@ stdout（systemd `StandardOutput` → `/var/log/dsdf-mcp.log`）每次启动/调
 | `DSDF_DB_USER` / `DSDF_DB_PASSWORD` | DWS 账号；口令不入库 |
 | `DSDF_JDBC_DRIVER` | 默认 `org.postgresql.Driver` |
 | `DSDF_JDBC_JAR` | PostgreSQL JDBC JAR 的绝对路径；JAR 由现场提供，不随包发布 |
-| `DSDF_POLICY_FILE` | 策略文件路径，默认 `/etc/dsdf-mcp-policy.json` |
+| `DSDF_POLICY_FILE` | 固定策略文件路径，默认 `/etc/dsdf-mcp-policy.json` |
+| `DSDF_API_KEY` | Phase II 服务凭证；非空时每个请求必须带 `X-DSDF-API-Key` header 或 `api_key` 工具参数（常量时间比较），空=Phase I 兼容 |
+| `DSDF_CONTEXT_SECRET` | 可选：`X-Bodhi-Context` 验签密钥（未来 WeKnora 补丁）；空=只走工具参数路径（参数不验签） |
+| `DSDF_TICKET_SECRET` | ticket HMAC 密钥；非空即启用 `request_scope_ticket`（不再需要 context 密钥） |
+| `DSDF_DYNAMIC_POLICIES` | 动态策略文件，默认 `/etc/dsdf-mcp-dynamic-policies.json`；不存在=仅固定策略 |
+| `DSDF_TICKET_MAX_TTL` | ticket 有效期上限（秒），默认 900 |
 | `DSDF_SERVICE_ID` / `DSDF_SERVICE_NAME` / `DSDF_SERVICE_SCOPE` | 兼容回执中的 service 元数据 |
 | `DSDF_MCP_HOST` / `DSDF_MCP_PORT` | 监听地址，默认 `0.0.0.0:8772` |
 
@@ -107,7 +219,7 @@ stdout（systemd `StandardOutput` → `/var/log/dsdf-mcp.log`）每次启动/调
 
 ## 依赖与部署
 
-需要支持 JayDeBeApi 的 Python、Java/JVM、`JayDeBeApi==1.2.3` 和现场提供的 PostgreSQL JDBC 42.5.1 JAR。交付包不含 JDBC JAR、账号或口令。依赖安装需能访问 pip 镜像/本地 wheel。
+需要支持 JayDeBeApi 的 Python、Java/JVM、`JayDeBeApi==1.2.3`、`sqlglot==30.35.0`（Phase II-B 的作用域分析，纯 Python）和现场提供的 PostgreSQL JDBC 42.5.1 JAR。交付包不含 JDBC JAR、账号或口令。依赖安装需能访问 pip 镜像/本地 wheel；离线安装用包内 `wheelhouse/`（含 JayDeBeApi、JPype1、packaging 与 sqlglot）。
 
 打包：
 
@@ -129,7 +241,9 @@ python3 tools/dsdf-mcp/server.py --host 0.0.0.0 --port 8772 \
 ## 安全边界
 
 - Phase I **不是用户级授权，也不是服务认证**：能连通端口的客户端共享策略文件允许的全部范围；
+- Phase II 的 API Key 只证明“调用方是受信服务”，**不证明用户**；Phase II-A 的用户身份来自工具参数 `tenant_id` / `user_id` / `session_id`，这些参数**没有签名**，任意能发起调用的客户端都能声明任意身份 —— 必须由智能体平台在调用前注入并禁止模型/用户改写，该风险由平台侧后续解决；
+- Phase II-A 的 ticket 仍然有服务端签名与有效期，并绑定 tenant/user/session/agent；但 ticket 的 subject 与调用参数来自同一调用方，因此**不能**防住“平台内伪造身份”，只能防重放、跨会话使用与过期使用；
 - 必须限制网络：只允许调用方（如 WeKnora 容器）访问，禁止用户浏览器/办公网直连；
-- 不同智能体要不同范围时，部署多个实例（不同端口 + 不同 `DSDF_POLICY_FILE`），不要共用一份策略；
-- 改策略后必须重启进程才生效（`sudo bash deploy/dev/wsl-dsdf-up.sh up`：先清 8772 旧监听再 start，并校验 `/health` 的 `policy_version` / `policy_file`）；
-- 若端口必须对不可信网络开放，必须等 Phase II 的 API Key / 票据。
+- 不同智能体要不同范围时，部署多个实例（不同端口 + 不同 `DSDF_POLICY_FILE`），不要共用一份策略；ticket 只能放宽到管理员**预定义**的动态策略，agent 不能自定义 allow/where；
+- 改策略/动态策略后必须重启进程才生效（`sudo bash deploy/dev/wsl-dsdf-up.sh up`：先清 8772 旧监听再 start，并校验 `/health` 的 `policy_version` / `policy_file` / `dynamic_policy_count`）；
+- 若端口必须对不可信网络开放，至少启用 API Key + ticket，并在平台侧解决身份注入与完整性保护；仅靠 `X-Bodhi-Context` 也只是“谁签名谁负责”，同样需要平台不把签名能力交给模型。

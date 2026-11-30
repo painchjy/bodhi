@@ -24,12 +24,24 @@ def test_dsdf_package_contains_runtime_and_no_vendor_jar(tmp_path, monkeypatch):
         names = archive.getnames()
     assert "dsdf-mcp/tools/dsdf-mcp/server.py" in names
     assert "dsdf-mcp/tools/dsdf-mcp/policy.py" in names
+    assert "dsdf-mcp/tools/dsdf-mcp/context.py" in names
+    assert "dsdf-mcp/tools/dsdf-mcp/ticket.py" in names
+    assert "dsdf-mcp/tools/dsdf-mcp/dynamic_policy.py" in names
     assert "dsdf-mcp/tools/dsdf-mcp/sql_scope.py" in names
+    assert "dsdf-mcp/tools/dsdf-mcp/sql_filter.py" in names
+    assert "dsdf-mcp/wheelhouse/sqlglot-30.35.0-py3-none-any.whl" in names
     assert "dsdf-mcp/dsdf-mcp.env.example" in names
     assert "dsdf-mcp/policy.example.json" in names
+    assert "dsdf-mcp/dynamic-policies.example.json" in names
     assert not any(name.lower().endswith(".jar") for name in names)
     assert not any(name.endswith(".env") for name in names)
     assert not any("ke-core" in name or "BODHI_" in name for name in names)
+
+    with tarfile.open(archive_path, "r:gz") as archive:
+        requirements = archive.extractfile(
+            "dsdf-mcp/tools/dsdf-mcp/requirements.txt").read().decode("utf-8")
+    assert "JayDeBeApi==1.2.3" in requirements
+    assert "sqlglot==30.35.0" in requirements
 
 
 def test_policy_template_matches_documented_example():
