@@ -135,7 +135,7 @@ request_scope_ticket(policy_id, reason?)
 现有三个工具增加可选 ticket：
 
 ```text
-list_tables(service_id?, keyword?, ticket?)
+list_tables(service_id?, keyword?, limit?, offset?, ticket?)
 describe_table(table, schema?, service_id?, ticket?)
 run_select(sql, max_rows?, service_id?, ticket?)
 ```
@@ -410,7 +410,7 @@ python3 -m pytest tests/services/dsdf_mcp tests/delivery/dsdf
 | 无 context 申请 ticket | `TICKET_CONTEXT_REQUIRED` |
 | 申请 ticket | `policy=dyn_public_agents_readonly`、`version=1`、`expires_at` 有值；`scope_summary.allow=["public.custom_agents"]`、`limits={max_rows:50,max_rows_hard:200,...}`、无 `where` |
 | 带票 `list_tables` | 只有 `public.custom_agents` |
-| 带票 `describe_table(public.custom_agents)` | 12 列，`default_schema=public` |
+| 带票 `describe_table(public.custom_agents)` | 12 列，`default_schema=public`；返回每列 `comment` 与顶层 `table_comment`，schema/table 按小写归一化 |
 | 带票 `run_select SELECT count(*) ...` | `row_count=1`、`n=28`、`max_rows=50` |
 | 无票 `run_select` 同一 SQL | `TABLE_OUT_OF_SCOPE: public.custom_agents` |
 | 换 session 使用同一 ticket | `TICKET_SESSION_MISMATCH` |
@@ -503,7 +503,7 @@ api_key, tenant_id, user_id, session_id, agent_id(可选), ticket(仅三工具)
 工具参数契约：
 
 ```text
-list_tables(service_id?, keyword?, ticket?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
+list_tables(service_id?, keyword?, limit?, offset?, ticket?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
 describe_table(table, schema?, service_id?, ticket?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
 run_select(sql, max_rows?, service_id?, ticket?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
 request_scope_ticket(policy_id, reason?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)

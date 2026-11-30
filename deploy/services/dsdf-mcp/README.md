@@ -41,6 +41,13 @@ JAR、DWS 凭据和私有连接信息不随交付包发布。
    curl -fsS http://127.0.0.1:8772/health
    ```
 
+## 工具元数据行为
+
+- `list_tables` 按策略 `allow` 的精确表/通配 schema 生成 SQL；精确表使用 `table_name IN (...)`，只有 `schema.*` 才扫描 schema，避免为 3 个精确表扫描整个大 schema。支持 `limit`（默认 500、最大 2000）/`offset`、`keyword` SQL 下推，返回 `truncated` 和 `next_offset`。大 schema 请用分页或 keyword，不要一次拉全量。
+- `describe_table` 的 `schema`/`table` 统一按 DWS 小写标识符查找，因此前端传大写也能命中；返回每列 `comment` 和顶层 `table_comment`，注释来自 `pg_catalog.pg_description`。无注释时返回空字符串。
+- `describe_table`/`list_tables` 的元数据查询也使用策略 `statement_timeout_ms`，不会无限等待。
+- 修改策略或动态策略后必须重启；`list_tables` 的 `limit/offset` 是可选参数，旧调用仍可用但默认最多返回 500 条。
+
 ## Phase I 策略（授权范围）
 
 Phase I 没有 API Key / 票据，**策略文件就是唯一授权来源**：

@@ -196,7 +196,7 @@ def test_tool_contracts_match_analytics_sql():
         for name, spec in old_schema.get("properties", {}).items():
             assert new_schema["properties"][name] == spec
         extra = set(new_schema["properties"]) - set(old_schema["properties"])
-        assert extra <= CONTEXT_ARGUMENTS | {"ticket"}
+        assert extra <= CONTEXT_ARGUMENTS | {"ticket", "limit", "offset"}
     for tool in server.TOOLS:
         assert tool["description"].strip(), f"{tool['name']} 缺少 description"
         properties = set(tool["inputSchema"]["properties"])
@@ -218,15 +218,19 @@ def test_list_tables_uses_independent_service_metadata(monkeypatch, tmp_path):
 
     result = _tool("list_tables", keyword="FACT", service_id="dsdf")
 
-    assert result == {
-        "ok": True,
-        "service": SERVICE,
-        "tables": [{"schema_name": "analytics", "table_name": "fact_sales",
-                    "table_type": "BASE TABLE"}],
-        "count": 1,
-    }
-    assert calls[0]["params"] == SEARCH_PATH
-    assert "WHERE table_schema IN (?, ?)" in calls[0]["sql"]
+    assert result["ok"] is True
+    assert result["tables"] == [{"schema_name": "analytics", "table_name": "fact_sales",
+                                 "table_type": "BASE TABLE"}]
+    assert result["count"] == 1
+    assert result["limit"] == 500
+    assert result["offset"] == 0
+    assert result["truncated"] is False
+    assert calls[0]["params"] == ("analytics", "fact_sales", "diag", "diag", "secret",
+                                  "%fact%", "%fact%", 501, 0)
+    assert calls[0]["kwargs"]["statement_timeout_ms"] == 9000
+    assert "table_name IN" in calls[0]["sql"]
+    assert "table_schema IN" not in calls[0]["sql"]
+    assert "LIMIT ? OFFSET ?" in calls[0]["sql"]
     with pytest.raises(ValueError, match="没有可用"):
         _tool("list_tables", service_id="unknown")
 
@@ -250,6 +254,67 @@ def test_list_tables_only_returns_policy_tables(monkeypatch, tmp_path):
 
 
 
+def test_list_tables_paginates_and_filters_exact_tables(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    calls, fake_query = _recording_query([
+        {"schema_name": "diag", "table_name": "events", "table_type": "VIEW"},
+        {"schema_name": "diag", "table_name": "agent_turn_fact", "table_type": "BASE TABLE"},
+        {"schema_name": "diag", "table_name": "tool_dimension", "table_type": "BASE TABLE"},
+    ])
+    monkeypatch.setattr(server.jdbc, "query", fake_query)
+
+    result = _tool("list_tables", limit=2, offset=1)
+
+    assert [row["table_name"] for row in result["tables"]] == [
+        "events", "agent_turn_fact"]
+    assert result["count"] == 2
+    assert result["limit"] == 2
+    assert result["offset"] == 1
+    assert result["truncated"] is True
+    assert result["next_offset"] == 3
+    assert "table_name IN" in calls[0]["sql"]
+    assert "table_schema IN" not in calls[0]["sql"]
+    assert calls[0]["params"][-2:] == (3, 1)
+    assert calls[0]["kwargs"]["statement_timeout_ms"] == 9000
+
+
+def test_list_tables_caps_page_size(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    calls, fake_query = _recording_query([
+        {"schema_name": "diag", "table_name": "events", "table_type": "VIEW"},
+    ])
+    monkeypatch.setattr(server.jdbc, "query", fake_query)
+
+    result = _tool("list_tables", limit=99999)
+
+    assert result["limit"] == 2000
+    assert calls[0]["params"][-2:] == (2001, 0)
+
+
+def test_describe_table_lowercases_names_and_returns_comments(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    calls = []
+
+    def fake_query(sql, params=(), **kwargs):
+        calls.append((sql, params, kwargs))
+        if "information_schema.columns" in sql:
+            return [{"column_name": "agent_id", "data_type": "character varying",
+                     "is_nullable": "NO", "ordinal_position": "1",
+                     "comment": "智能体标识"}]
+        return [{"table_comment": "自定义智能体表"}]
+
+    monkeypatch.setattr(server.jdbc, "query", fake_query)
+    result = _tool("describe_table", "FACT_SALES", "ANALYTICS")
+
+    assert calls[0][1] == ("analytics", "fact_sales")
+    assert result["schema"] == "analytics"
+    assert result["table"] == "fact_sales"
+    assert result["table_comment"] == "自定义智能体表"
+    assert result["columns"][0]["comment"] == "智能体标识"
+    assert "pg_description" in calls[0][0]
+    assert calls[0][2]["statement_timeout_ms"] == 9000
+
+
 def test_describe_table_uses_bound_parameters(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
     calls = []
@@ -262,11 +327,14 @@ def test_describe_table_uses_bound_parameters(monkeypatch, tmp_path):
     monkeypatch.setattr(server.jdbc, "query", fake_query)
     result = _tool("describe_table", "fact_sales", "analytics")
 
-    assert calls[0][1] == ("analytics", "fact_sales")
+    column_calls = [call for call in calls if "information_schema.columns" in call[0]]
+    assert column_calls[0][1] == ("analytics", "fact_sales")
     assert result["count"] == 1
     assert result["columns"][0]["column_name"] == "id"
+    assert result["table_comment"] == ""
     _tool("describe_table", "events")
-    assert calls[1][1] == ("diag", "events")
+    column_calls = [call for call in calls if "information_schema.columns" in call[0]]
+    assert column_calls[1][1] == ("diag", "events")
     with pytest.raises(ValueError, match="简单标识符"):
         _tool("describe_table", "orders;drop")
 
@@ -1122,8 +1190,9 @@ def test_ticket_switches_list_tables_and_describe_to_the_dynamic_policy(monkeypa
     assert [row["table_name"] for row in fixed["tables"]] == ["events"]
     dynamic = _tool("list_tables", ticket=ticket, context=SUBJECT)
     assert [row["table_name"] for row in dynamic["tables"]] == ["custom_agents"]
-    assert calls[0]["params"] == SEARCH_PATH
-    assert calls[1]["params"] == ("public",)
+    assert calls[0]["params"] == ("analytics", "fact_sales", "diag", "diag",
+                                  "secret", 501, 0)
+    assert calls[1]["params"] == ("public", "custom_agents", 501, 0)
 
     columns, fake_columns = _recording_query([
         {"column_name": "id", "data_type": "text", "is_nullable": "NO",

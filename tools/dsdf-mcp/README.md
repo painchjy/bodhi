@@ -2,7 +2,7 @@
 
 `dsdf-mcp` 独立提供与 `analytics_sql` 相同的三个工具：
 
-- `list_tables(service_id?, keyword?, ticket?)`
+- `list_tables(service_id?, keyword?, limit?, offset?, ticket?)`
 - `describe_table(table, schema?, service_id?, ticket?)`
 - `run_select(sql, max_rows=200, service_id?, ticket?)`
 
@@ -78,11 +78,34 @@ WITH c AS (SELECT * FROM schema_a.table_a) SELECT * FROM c;         -- 拒绝：
 
 | 工具 | 行为 |
 |---|---|
-| `list_tables` | 只查 `information_schema.tables` 中策略 schema，再按 `allow/deny` 逐表过滤；`keyword` 只影响展示；不校验 row filter |
-| `describe_table` | `schema` 缺省取 `default_schema`；范围外统一返回 `TABLE_OUT_OF_SCOPE`；不校验 row filter |
+| `list_tables` | 按 `allow` 的精确表/通配 schema 生成 SQL：精确表用 `table_name IN (...)`，只有 `schema.*` 才按 schema 查询；`keyword` 下推 SQL；支持 `limit`（默认 500、最大 2000）/`offset` 分页，返回 `truncated`、`next_offset`；`deny` 在 SQL 和最终策略检查中双重排除；不校验 row filter |
+| `describe_table` | `schema`/`table` 统一按 DWS 小写标识符归一化，大写输入也能找到；`schema` 缺省取 `default_schema`；返回每列 `comment` 和顶层 `table_comment`（来自 `pg_catalog.pg_description`）；范围外统一返回 `TABLE_OUT_OF_SCOPE`；不校验 row filter |
 | `run_select` | 先用 `EXPLAIN (VERBOSE, FORMAT JSON)` 取真实表引用（含 CTE/JOIN/子查询/UNION/视图展开），逐表校验；命中 `row_filters` 时再做必需谓词校验（`ROW_FILTER_NOT_SATISFIED` / `ROW_FILTER_INVALID`）；函数扫描返回 `SQL_FUNCTION_SCAN_NOT_ALLOWED`；计划缺 `Node Type` 或 Scan 无 Relation 时 fail closed |
 
 `run_select` 的有效行数上限 = `min(请求值, limits.max_rows_hard, 1000)`，未传 `max_rows` 时先用 `limits.max_rows`；1000 是代码里的硬上限，任何策略（固定或动态）都不能放大。执行时在当前只读事务内 `SET LOCAL search_path`（策略 schema）与 `SET LOCAL statement_timeout`。返回体固定包含 `row_filter_count`（本次命中的 row filter 数量，0 表示未启用行过滤）。
+
+`describe_table` 返回示例（注释为空时是空字符串，不返回 `null`）：
+
+```json
+{
+  "ok": true,
+  "schema": "public",
+  "table": "custom_agents",
+  "table_comment": "自定义智能体表",
+  "columns": [
+    {"column_name": "id", "data_type": "character varying",
+     "is_nullable": "NO", "ordinal_position": "1", "comment": "主键"}
+  ],
+  "count": 1
+}
+```
+
+`list_tables` 分页返回示例；`next_offset` 只在 `truncated=true` 时出现：
+
+```json
+{"ok": true, "tables": [], "count": 500, "limit": 500, "offset": 0,
+ "truncated": true, "next_offset": 500}
+```
 
 ## Phase II 动态授权（ticket）
 
@@ -93,7 +116,7 @@ Phase II 在固定策略之上增加**动态授权**：模型只能申请管理�
 WeKnora 侧本轮不做身份注入补丁，因此授权上下文与 API Key 由**智能体平台按每次工具调用注入**：
 
 ```text
-list_tables(service_id?, keyword?, ticket?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
+list_tables(service_id?, keyword?, limit?, offset?, ticket?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
 describe_table(table, schema?, service_id?, ticket?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
 run_select(sql, max_rows?, service_id?, ticket?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
 request_scope_ticket(policy_id, reason?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)

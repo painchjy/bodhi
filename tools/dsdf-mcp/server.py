@@ -26,7 +26,7 @@ from dynamic_policy import DynamicPolicyError, DynamicPolicyRegistry
 from policy import DEFAULT_DENY_FUNCTIONS, DEFAULT_POLICY_FILE, Policy, PolicyError, load_policy
 
 SERVER_NAME = "dsdf-mcp"
-SERVER_VERSION = "0.6.0"
+SERVER_VERSION = "0.6.1"
 PROTOCOL = "2024-11-05"
 DEFAULT_PORT = 8772
 DEFAULT_TICKET_MAX_TTL = 900
@@ -35,6 +35,8 @@ CONTEXT_HEADER = "X-Bodhi-Context"
 # Hard rules: no policy (fixed or dynamic) can remove these.
 HARD_DENY_FUNCTIONS = DEFAULT_DENY_FUNCTIONS
 HARD_MAX_ROWS = 1000
+DEFAULT_LIST_LIMIT = 500
+HARD_LIST_LIMIT = 2000
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _FORBIDDEN = re.compile(
     r"\b(insert|update|delete|drop|alter|create|truncate|grant|revoke|copy|"
@@ -327,32 +329,124 @@ def _active_service(service_id: str = "") -> dict:
     return config.service()
 
 
+def _normalize_lookup_name(value: Any) -> str:
+    """DWS folds unquoted identifiers to lower case; use that for lookups."""
+    return str(value if value is not None else "").strip().lower()
+
+
+def _list_window(limit: Any, offset: Any) -> tuple[int, int]:
+    try:
+        requested = int(limit or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("limit 必须是整数") from exc
+    try:
+        start = int(offset or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("offset 必须是整数") from exc
+    if requested <= 0:
+        requested = DEFAULT_LIST_LIMIT
+    return max(1, min(requested, HARD_LIST_LIMIT)), max(0, start)
+
+
+def _contains_like(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return "%" + escaped.lower() + "%"
+
+
 def list_tables(service_id: str = "", keyword: str = "", ticket: str = "",
-                context: Any = None, api_key: str = "") -> dict:
+                context: Any = None, api_key: str = "",
+                limit: int = 0, offset: int = 0) -> dict:
     require_api_key(api_key)
     effective = _resolve_policy(ticket, context)
     policy = effective.policy
     service = _active_service(service_id)
-    schemas = policy.allowed_schemas
-    if not schemas:
+    page, start = _list_window(limit, offset)
+
+    # Exact allow patterns are queried by table name; only schema.* patterns
+    # require a schema-wide scan.  Do not scan every allowed schema.
+    exact: dict[str, set[str]] = {}
+    wildcard: set[str] = set()
+    for schema, table in policy.allow_patterns:
+        if policy.is_denied_schema(schema):
+            continue
+        if table is None:
+            wildcard.add(schema)
+        else:
+            exact.setdefault(schema, set()).add(table)
+    for schema in wildcard:
+        exact.pop(schema, None)
+
+    clauses: list[str] = []
+    params: list[Any] = []
+    for schema in sorted(exact):
+        tables = sorted(exact[schema])
+        clauses.append("(table_schema = ? AND table_name IN (%s))"
+                       % ", ".join("?" for _ in tables))
+        params.append(schema)
+        params.extend(tables)
+    for schema in sorted(wildcard):
+        clauses.append("table_schema = ?")
+        params.append(schema)
+
+    if not clauses:
         _log_decision("list_tables", "deny", "no_allowed_schema", [], effective)
-        return {"ok": True, "service": service, "tables": [], "count": 0}
-    placeholders = ", ".join("?" for _ in schemas)
+        return {"ok": True, "service": service, "tables": [], "count": 0,
+                "limit": page, "offset": start, "truncated": False}
+
+    # Exclude deny rows in SQL so a denied row cannot consume a page slot.
+    deny_exact: dict[str, set[str]] = {}
+    deny_wildcard: set[str] = set()
+    for schema, table in policy.deny_patterns:
+        if table is None:
+            deny_wildcard.add(schema)
+        else:
+            deny_exact.setdefault(schema, set()).add(table)
+    deny_clauses: list[str] = []
+    deny_params: list[Any] = []
+    for schema in sorted(deny_exact):
+        tables = sorted(deny_exact[schema])
+        deny_clauses.append("(table_schema = ? AND table_name IN (%s))"
+                            % ", ".join("?" for _ in tables))
+        deny_params.append(schema)
+        deny_params.extend(tables)
+    for schema in sorted(deny_wildcard):
+        deny_clauses.append("table_schema = ?")
+        deny_params.append(schema)
+    deny_sql = ""
+    if deny_clauses:
+        deny_sql = " AND NOT (" + " OR ".join(deny_clauses) + ")"
+        params.extend(deny_params)
+
+    kw = (keyword or "").strip().lower()
+    keyword_sql = ""
+    if kw:
+        keyword_sql = (" AND (LOWER(table_schema) LIKE ? ESCAPE '\\'"
+                       " OR LOWER(table_name) LIKE ? ESCAPE '\\')")
+        like = _contains_like(kw)
+        params.extend([like, like])
+
     rows = jdbc.query(
         "SELECT table_schema AS schema_name, table_name, table_type "
         "FROM information_schema.tables "
-        "WHERE table_schema IN (%s) "
-        "ORDER BY table_schema, table_name" % placeholders,
-        tuple(schemas))
+        "WHERE (" + " OR ".join(clauses) + ")" + deny_sql + keyword_sql +
+        " ORDER BY table_schema, table_name LIMIT ? OFFSET ?",
+        tuple(params + [page + 1, start]),
+        statement_timeout_ms=policy.statement_timeout_ms)
     rows = [row for row in rows
             if policy.is_allowed(row.get("schema_name", ""), row.get("table_name", ""))]
-    kw = (keyword or "").strip().lower()
     if kw:
         rows = [row for row in rows
                 if kw in row.get("table_name", "").lower()
                 or kw in row.get("schema_name", "").lower()]
+
+    truncated = len(rows) > page
+    rows = rows[:page]
     _log_decision("list_tables", "allow", "policy_applied", [], effective)
-    return {"ok": True, "service": service, "tables": rows, "count": len(rows)}
+    result = {"ok": True, "service": service, "tables": rows, "count": len(rows),
+              "limit": page, "offset": start, "truncated": truncated}
+    if truncated:
+        result["next_offset"] = start + len(rows)
+    return result
 
 
 def describe_table(table: str, schema: str = "", service_id: str = "",
@@ -362,8 +456,8 @@ def describe_table(table: str, schema: str = "", service_id: str = "",
     effective = _resolve_policy(ticket, context)
     policy = effective.policy
     service = _active_service(service_id)
-    table = str(table or "").strip()
-    schema = str(schema or "").strip() or policy.default_schema
+    table = _normalize_lookup_name(table)
+    schema = _normalize_lookup_name(schema) or policy.default_schema
     if not _IDENT.match(table) or (schema and not _IDENT.match(schema)):
         raise ValueError("table/schema 必须是简单标识符")
     if not policy.is_allowed(schema, table):
@@ -371,16 +465,40 @@ def describe_table(table: str, schema: str = "", service_id: str = "",
                       ["%s.%s" % (schema, table)], effective)
         raise ValueError("TABLE_OUT_OF_SCOPE")
     rows = jdbc.query(
-        "SELECT column_name, data_type, is_nullable, ordinal_position "
-        "FROM information_schema.columns "
-        "WHERE table_schema=? AND table_name=? ORDER BY ordinal_position",
-        (schema, table))
+        "SELECT c.column_name, c.data_type, c.is_nullable, c.ordinal_position, "
+        "COALESCE(d.description, '') AS comment "
+        "FROM information_schema.columns c "
+        "JOIN pg_catalog.pg_namespace n ON n.nspname = c.table_schema "
+        "JOIN pg_catalog.pg_class cl ON cl.relnamespace = n.oid "
+        "AND cl.relname = c.table_name "
+        "JOIN pg_catalog.pg_attribute a ON a.attrelid = cl.oid "
+        "AND a.attname = c.column_name AND a.attnum > 0 "
+        "AND NOT a.attisdropped "
+        "LEFT JOIN pg_catalog.pg_description d ON d.objoid = cl.oid "
+        "AND d.objsubid = a.attnum "
+        "AND d.classoid = 'pg_catalog.pg_class'::regclass "
+        "WHERE c.table_schema=? AND c.table_name=? "
+        "ORDER BY c.ordinal_position",
+        (schema, table),
+        statement_timeout_ms=policy.statement_timeout_ms)
     if not rows:
         raise ValueError("表不存在或无字段：%s.%s" % (schema, table))
+    table_comment_rows = jdbc.query(
+        "SELECT COALESCE(d.description, '') AS table_comment "
+        "FROM pg_catalog.pg_class cl "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = cl.relnamespace "
+        "LEFT JOIN pg_catalog.pg_description d ON d.objoid = cl.oid "
+        "AND d.objsubid = 0 "
+        "AND d.classoid = 'pg_catalog.pg_class'::regclass "
+        "WHERE n.nspname=? AND cl.relname=?",
+        (schema, table),
+        statement_timeout_ms=policy.statement_timeout_ms)
+    table_comment = (str(table_comment_rows[0].get("table_comment") or "")
+                     if table_comment_rows else "")
     _log_decision("describe_table", "allow", "in_scope",
                   ["%s.%s" % (schema, table)], effective)
     return {"ok": True, "service": service, "schema": schema, "table": table,
-            "columns": rows, "count": len(rows)}
+            "table_comment": table_comment, "columns": rows, "count": len(rows)}
 
 
 def run_select(sql: str, max_rows: int = 0, service_id: str = "",
@@ -510,13 +628,15 @@ def request_scope_ticket(policy_id: str, reason: str = "", context: Any = None,
 
 TOOLS = [
     {"name": "list_tables",
-     "description": "列出当前策略允许的表/视图（只读）；可用 keyword 过滤。携带 ticket 时按 ticket 的动态策略返回。授权上下文（api_key/tenant_id/user_id/session_id/agent_id）由智能体平台按每次调用注入。",
+     "description": "列出当前策略允许的表/视图（只读）；可用 keyword 过滤，limit/offset 分页（默认 500，最大 2000）。携带 ticket 时按 ticket 的动态策略返回。授权上下文（api_key/tenant_id/user_id/session_id/agent_id）由智能体平台按每次调用注入。",
      "inputSchema": {"type": "object", "properties": {
          "service_id": {"type": "string"}, "keyword": {"type": "string"},
+         "limit": {"type": "integer", "description": "本页最大返回条数；0/省略=500，最大 2000"},
+         "offset": {"type": "integer", "description": "分页偏移，默认 0"},
          "ticket": {"type": "string"},
          **_context_tool_properties()}}},
     {"name": "describe_table",
-     "description": "查看当前策略允许的表/视图的字段、类型和可空性（只读）。携带 ticket 时按 ticket 的动态策略校验。授权上下文（api_key/tenant_id/user_id/session_id/agent_id）由智能体平台按每次调用注入。",
+     "description": "查看当前策略允许的表/视图的字段、类型、可空性和中文注释（comment/table_comment，只读）。schema/table 不区分大小写，按 DWS 小写标识符查找。携带 ticket 时按 ticket 的动态策略校验。授权上下文（api_key/tenant_id/user_id/session_id/agent_id）由智能体平台按每次调用注入。",
      "inputSchema": {"type": "object", "properties": {
          "table": {"type": "string"}, "schema": {"type": "string"},
          "service_id": {"type": "string"}, "ticket": {"type": "string"},
@@ -554,7 +674,8 @@ def call_tool(name: str, args: dict, context: Any = None,
     ctx = combine_context(context, context_from_arguments(a))
     if name == "list_tables":
         return list_tables(str(a.get("service_id") or ""), str(a.get("keyword") or ""),
-                           str(a.get("ticket") or ""), ctx, credential)
+                           str(a.get("ticket") or ""), ctx, credential,
+                           int(a.get("limit") or 0), int(a.get("offset") or 0))
     if name == "describe_table":
         return describe_table(str(a.get("table") or ""),
                               str(a.get("schema") or ""),
