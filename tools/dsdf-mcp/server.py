@@ -6,6 +6,7 @@ import datetime as dt
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -26,7 +27,7 @@ from dynamic_policy import DynamicPolicyError, DynamicPolicyRegistry
 from policy import DEFAULT_DENY_FUNCTIONS, DEFAULT_POLICY_FILE, Policy, PolicyError, load_policy
 
 SERVER_NAME = "dsdf-mcp"
-SERVER_VERSION = "0.6.1"
+SERVER_VERSION = "0.7.0"
 PROTOCOL = "2024-11-05"
 DEFAULT_PORT = 8772
 DEFAULT_TICKET_MAX_TTL = 900
@@ -37,10 +38,44 @@ HARD_DENY_FUNCTIONS = DEFAULT_DENY_FUNCTIONS
 HARD_MAX_ROWS = 1000
 DEFAULT_LIST_LIMIT = 500
 HARD_LIST_LIMIT = 2000
+# P0 metadata budget.  One metadata query never runs longer than 10 s and a
+# whole tool call never longer than 30 s, whatever ``limits.statement_timeout_ms``
+# the fixed or dynamic policy asks for.  The budget is enforced three times:
+#   1. ``SET LOCAL statement_timeout`` (server side cancel),
+#   2. the JDBC ``socketTimeout`` connection property (client side abort),
+#   3. this module stops issuing further queries once the budget is spent.
+METADATA_QUERY_TIMEOUT_MS = 10000
+REQUEST_DEADLINE_MS = 30000
+# The budget above only covers query execution.  A single blocking socket
+# operation of one HTTP request (request line, body read, response write) is
+# capped at the same 30 s, so a half-open connection, an idle keep-alive client
+# or a client that stops reading the response can never pin a
+# ThreadingHTTPServer thread forever.
+HTTP_SOCKET_TIMEOUT_SECONDS = REQUEST_DEADLINE_MS / 1000.0
+# Exact policy tables are looked up in batches of this size; a timed out batch
+# is bisected until a single table name fails, so one slow table cannot hide the
+# rest of the schema.
+LIST_TABLE_BATCH = 100
+# Column comments are fetched 200 column names per ``IN (...)`` batch.
+COMMENT_COLUMN_BATCH = 200
+# Do not start a query with less budget than this; finish with partial results.
+_MIN_QUERY_BUDGET_MS = 250
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _FORBIDDEN = re.compile(
     r"\b(insert|update|delete|drop|alter|create|truncate|grant|revoke|copy|"
     r"call|do|merge|vacuum|analyze)\b", re.I)
+# Error texts that mean "the query was cancelled for time", not "the query is
+# wrong".  Only these degrade to a partial result; anything else still fails
+# closed so operators see real database/permission errors.
+_TIMEOUT_MARKERS = (
+    ("statement timeout", "statement_timeout"),
+    ("canceling statement", "statement_timeout"),
+    ("query_canceled", "statement_timeout"),
+    ("57014", "statement_timeout"),
+    ("sockettimeout", "socket_timeout"),
+    ("socket timeout", "socket_timeout"),
+    ("read timed out", "socket_timeout"),
+)
 
 LOGGER = logging.getLogger(SERVER_NAME)
 # Phase I: the policy file is the only authorization source. None == deny all.
@@ -353,17 +388,140 @@ def _contains_like(value: str) -> str:
     return "%" + escaped.lower() + "%"
 
 
-def list_tables(service_id: str = "", keyword: str = "", ticket: str = "",
-                context: Any = None, api_key: str = "",
-                limit: int = 0, offset: int = 0) -> dict:
-    require_api_key(api_key)
-    effective = _resolve_policy(ticket, context)
-    policy = effective.policy
-    service = _active_service(service_id)
-    page, start = _list_window(limit, offset)
+# ---------------------------------------------------------------------------
+# Metadata budget helpers (P0)
+# ---------------------------------------------------------------------------
 
-    # Exact allow patterns are queried by table name; only schema.* patterns
-    # require a schema-wide scan.  Do not scan every allowed schema.
+
+class _BudgetExhausted(RuntimeError):
+    """No time left in the 30 s request budget for another metadata query."""
+
+
+class RequestBudget:
+    """Wall-clock budget shared by every query of one tool call.
+
+    A metadata query gets ``min(METADATA_QUERY_TIMEOUT_MS, remaining)`` as its
+    ``statement_timeout`` so the database cancels it, and the same value (+ a
+    margin) as the JDBC ``socketTimeout`` so the client socket also gives up.
+    ``remaining_ms`` stops the tool from starting yet another query once the
+    30 s are gone, which is what keeps the HTTP response bounded.
+    """
+
+    def __init__(self, total_ms: int = REQUEST_DEADLINE_MS) -> None:
+        self.total_ms = max(1, int(total_ms))
+        self.started = time.monotonic()
+
+    @property
+    def elapsed_ms(self) -> int:
+        return int(round((time.monotonic() - self.started) * 1000))
+
+    @property
+    def remaining_ms(self) -> int:
+        return max(0, self.total_ms - self.elapsed_ms)
+
+    def query_timeout_ms(self, cap_ms: int = METADATA_QUERY_TIMEOUT_MS) -> int:
+        """Per-query timeout: the cap, never more than what is left."""
+        return max(0, min(int(cap_ms), self.remaining_ms))
+
+    def socket_timeout_seconds(self) -> int:
+        """JDBC socketTimeout: a few seconds past the last possible statement."""
+        return max(3, int(math.ceil(self.remaining_ms / 1000.0)) + 3)
+
+
+def _timeout_reason(exc: Any) -> str:
+    """Classify a JDBC error as a timeout; empty string means "a real error"."""
+    text = str(exc).lower()
+    for marker, reason in _TIMEOUT_MARKERS:
+        if marker in text:
+            return reason
+    return ""
+
+
+def _timeout_entry(stage: str, schema: str = "", reason: str = "",
+                   timeout_ms: int = METADATA_QUERY_TIMEOUT_MS,
+                   tables: Any = (), table_range: Any = None,
+                   columns: Any = (), offset: int | None = None,
+                   table: str = "") -> dict:
+    """One machine-readable ``timeouts[]`` entry (schema/table/column range)."""
+    entry: dict[str, Any] = {"stage": stage, "schema": schema,
+                             "reason": reason or "timeout",
+                             "timeout_ms": int(timeout_ms)}
+    if table:
+        entry["table"] = table
+    if tables:
+        entry["tables"] = [str(name) for name in tables]
+    if table_range is not None:
+        entry["table_range"] = [str(item) for item in table_range]
+    if columns:
+        entry["columns"] = [str(name) for name in columns]
+    if offset is not None:
+        entry["offset"] = int(offset)
+    return entry
+
+
+def _chunks(items: Any, size: int) -> list[tuple[str, ...]]:
+    """Split a name list into deterministic batches of at most ``size``."""
+    values = tuple(str(item) for item in items)
+    step = max(1, int(size))
+    return [values[index:index + step] for index in range(0, len(values), step)]
+
+
+def _table_name_ranges() -> tuple[tuple[str, str], ...]:
+    """Lexicographic buckets used to split one huge schema list query.
+
+    The first bucket covers everything before ``a`` (digits, ``_``, upper case)
+    and the last one everything from ``z`` on, so the buckets never overlap and
+    their union is the whole namespace.
+    """
+    bounds = ["", *[chr(code) for code in range(ord("a"), ord("z") + 1)], "{"]
+    return tuple((bounds[index], bounds[index + 1])
+                 for index in range(len(bounds) - 1))
+
+
+def _metadata_query(sql: str, params: Any, budget: RequestBudget,
+                    search_path: Any = None) -> list[dict]:
+    """Run one metadata query inside the shared budget (10 s per query)."""
+    timeout = budget.query_timeout_ms()
+    if timeout < _MIN_QUERY_BUDGET_MS:
+        raise _BudgetExhausted("metadata budget exhausted")
+    return jdbc.query(sql, tuple(params), search_path=search_path,
+                      statement_timeout_ms=timeout,
+                      socket_timeout_seconds=budget.socket_timeout_seconds())
+
+
+def _log_metadata_partial(tool: str, timeouts: list[dict],
+                          elapsed_ms: int) -> None:
+    """One line when a metadata call degraded; no SQL, no predicate text."""
+    if not timeouts:
+        return
+    _log_payload({"event": "metadata_partial", "tool": tool,
+                  "elapsed_ms": int(elapsed_ms),
+                  "timeout_count": len(timeouts),
+                  "timeouts": [{"stage": item.get("stage"),
+                                "schema": item.get("schema"),
+                                "reason": item.get("reason")}
+                               for item in timeouts[:20]]})
+
+
+@dataclass(frozen=True)
+class _ListUnit:
+    """One metadata query unit: a schema's exact tables or a whole schema."""
+
+    kind: str                              # "exact" | "wildcard"
+    schema: str
+    tables: tuple[str, ...] = ()           # exact only, sorted
+    deny_tables: tuple[str, ...] = ()      # wildcard only, excluded in SQL
+
+
+def _list_units(policy: Policy) -> list[_ListUnit]:
+    """Plan the queries for one policy, schema by schema (never OR-joined).
+
+    * exact ``schema.table`` patterns -> ``table_name IN (...)`` batches per
+      schema, so three exact tables never scan a 38k table schema;
+    * ``schema.*`` -> one paginated query per schema;
+    * ``deny`` is applied per unit (dropped names / ``NOT IN``) instead of one
+      cross-schema ``NOT (... OR ...)``, so every query stays single-schema.
+    """
     exact: dict[str, set[str]] = {}
     wildcard: set[str] = set()
     for schema, table in policy.allow_patterns:
@@ -376,24 +534,6 @@ def list_tables(service_id: str = "", keyword: str = "", ticket: str = "",
     for schema in wildcard:
         exact.pop(schema, None)
 
-    clauses: list[str] = []
-    params: list[Any] = []
-    for schema in sorted(exact):
-        tables = sorted(exact[schema])
-        clauses.append("(table_schema = ? AND table_name IN (%s))"
-                       % ", ".join("?" for _ in tables))
-        params.append(schema)
-        params.extend(tables)
-    for schema in sorted(wildcard):
-        clauses.append("table_schema = ?")
-        params.append(schema)
-
-    if not clauses:
-        _log_decision("list_tables", "deny", "no_allowed_schema", [], effective)
-        return {"ok": True, "service": service, "tables": [], "count": 0,
-                "limit": page, "offset": start, "truncated": False}
-
-    # Exclude deny rows in SQL so a denied row cannot consume a page slot.
     deny_exact: dict[str, set[str]] = {}
     deny_wildcard: set[str] = set()
     for schema, table in policy.deny_patterns:
@@ -401,37 +541,267 @@ def list_tables(service_id: str = "", keyword: str = "", ticket: str = "",
             deny_wildcard.add(schema)
         else:
             deny_exact.setdefault(schema, set()).add(table)
-    deny_clauses: list[str] = []
-    deny_params: list[Any] = []
-    for schema in sorted(deny_exact):
-        tables = sorted(deny_exact[schema])
-        deny_clauses.append("(table_schema = ? AND table_name IN (%s))"
-                            % ", ".join("?" for _ in tables))
-        deny_params.append(schema)
-        deny_params.extend(tables)
-    for schema in sorted(deny_wildcard):
-        deny_clauses.append("table_schema = ?")
-        deny_params.append(schema)
-    deny_sql = ""
-    if deny_clauses:
-        deny_sql = " AND NOT (" + " OR ".join(deny_clauses) + ")"
-        params.extend(deny_params)
+
+    units: list[_ListUnit] = []
+    # Schema-major order, exactly like the old ORDER BY table_schema, table_name,
+    # so ``offset``/``limit`` keep their meaning across mixed pattern kinds.
+    for schema in sorted(set(exact) | set(wildcard)):
+        if schema in deny_wildcard:
+            continue
+        denied = deny_exact.get(schema, set())
+        if schema in wildcard:
+            units.append(_ListUnit("wildcard", schema,
+                                   deny_tables=tuple(sorted(denied))))
+            continue
+        kept = tuple(sorted(name for name in exact[schema] if name not in denied))
+        if kept:
+            units.append(_ListUnit("exact", schema, tables=kept))
+    return units
+
+
+_LIST_SELECT = ("SELECT table_schema AS schema_name, table_name, table_type "
+                "FROM information_schema.tables ")
+
+
+def _keyword_sql(kw: str, params: list) -> str:
+    """Push ``keyword`` down; the schema OR is constant in a single-schema query."""
+    if not kw:
+        return ""
+    like = _contains_like(kw)
+    params.extend([like, like])
+    return (" AND (LOWER(table_schema) LIKE ? ESCAPE '\\'"
+            " OR LOWER(table_name) LIKE ? ESCAPE '\\')")
+
+
+def _query_exact_tables(schema: str, batch: tuple[str, ...], kw: str,
+                        budget: RequestBudget) -> list[dict]:
+    """One ``IN (...)`` batch (``=`` for a single name) of exact policy tables."""
+    params: list = [schema]
+    if len(batch) == 1:
+        params.append(batch[0])
+        where = "table_schema = ? AND table_name = ?"
+    else:
+        params.extend(batch)
+        where = ("table_schema = ? AND table_name IN (%s)"
+                 % ", ".join("?" for _ in batch))
+    keyword_sql = _keyword_sql(kw, params)
+    return _metadata_query(_LIST_SELECT + "WHERE " + where + keyword_sql
+                           + " ORDER BY table_name", params, budget)
+
+
+def _query_schema_tables(unit: _ListUnit, kw: str, budget: RequestBudget,
+                         limit: int, offset: int,
+                         name_range: tuple[str, str] | None = None) -> list[dict]:
+    """One paginated schema query; ``name_range`` narrows a huge schema."""
+    params: list = [unit.schema]
+    where = "table_schema = ?"
+    if name_range is not None:
+        where += " AND table_name >= ? AND table_name < ?"
+        params.extend([name_range[0], name_range[1]])
+    if unit.deny_tables:
+        where += (" AND table_name NOT IN (%s)"
+                  % ", ".join("?" for _ in unit.deny_tables))
+        params.extend(unit.deny_tables)
+    keyword_sql = _keyword_sql(kw, params)
+    params.extend([int(limit), int(offset)])
+    return _metadata_query(_LIST_SELECT + "WHERE " + where + keyword_sql
+                           + " ORDER BY table_name LIMIT ? OFFSET ?",
+                           params, budget)
+
+
+def _fetch_exact_batch(schema: str, batch: tuple[str, ...], kw: str,
+                       budget: RequestBudget, rows: list[dict],
+                       timeouts: list[dict]) -> None:
+    """Fetch one batch; on timeout bisect it down to a single table name."""
+    try:
+        rows.extend(_query_exact_tables(schema, batch, kw, budget))
+        return
+    except _BudgetExhausted:
+        timeouts.append(_timeout_entry("table_list", schema,
+                                       "metadata_budget_exhausted",
+                                       timeout_ms=0, tables=batch))
+        return
+    except Exception as exc:  # noqa: BLE001 - timeouts degrade, others re-raise
+        reason = _timeout_reason(exc)
+        if not reason:
+            raise
+    if len(batch) == 1:
+        timeouts.append(_timeout_entry("table_list", schema, reason, tables=batch))
+        return
+    middle = len(batch) // 2
+    _fetch_exact_batch(schema, batch[:middle], kw, budget, rows, timeouts)
+    _fetch_exact_batch(schema, batch[middle:], kw, budget, rows, timeouts)
+
+
+def _exact_unit_rows(unit: _ListUnit, kw: str, budget: RequestBudget
+                     ) -> tuple[list[dict], list[dict]]:
+    """All rows of a schema's exact policy tables, in ``table_name`` order."""
+    rows: list[dict] = []
+    timeouts: list[dict] = []
+    batches = _chunks(unit.tables, LIST_TABLE_BATCH)
+    for position, batch in enumerate(batches):
+        if budget.remaining_ms < _MIN_QUERY_BUDGET_MS:
+            rest = tuple(name for item in batches[position:] for name in item)
+            timeouts.append(_timeout_entry("table_list", unit.schema,
+                                           "metadata_budget_exhausted",
+                                           timeout_ms=0, tables=rest))
+            break
+        _fetch_exact_batch(unit.schema, batch, kw, budget, rows, timeouts)
+    rows.sort(key=lambda row: (str(row.get("schema_name") or ""),
+                               str(row.get("table_name") or "")))
+    return rows, timeouts
+
+
+def _wildcard_split_rows(unit: _ListUnit, kw: str, budget: RequestBudget,
+                         skip: int, need: int
+                         ) -> tuple[list[dict], list[dict]]:
+    """Degraded path: walk one schema in table-name buckets until the page is full.
+
+    A bucket that times out is recorded and the next bucket is tried; only a
+    spent budget ends the loop.  Without a known per-bucket row count the offset
+    cannot be pushed down, so at most ``HARD_LIST_LIMIT + 1`` rows are inspected
+    per bucket and a deeper offset is reported instead of scanned.
+    """
+    rows: list[dict] = []
+    timeouts: list[dict] = []
+    window = max(1, min(int(need) + int(skip), HARD_LIST_LIMIT + 1))
+    for name_range in _table_name_ranges():
+        if need <= 0:
+            break
+        if budget.remaining_ms < _MIN_QUERY_BUDGET_MS:
+            timeouts.append(_timeout_entry("table_list", unit.schema,
+                                           "metadata_budget_exhausted",
+                                           timeout_ms=0, table_range=name_range))
+            break
+        try:
+            found = _query_schema_tables(unit, kw, budget, limit=window, offset=0,
+                                          name_range=name_range)
+        except _BudgetExhausted:
+            timeouts.append(_timeout_entry("table_list", unit.schema,
+                                           "metadata_budget_exhausted",
+                                           timeout_ms=0, table_range=name_range))
+            break
+        except Exception as exc:  # noqa: BLE001
+            reason = _timeout_reason(exc)
+            if not reason:
+                raise
+            timeouts.append(_timeout_entry("table_list", unit.schema, reason,
+                                           table_range=name_range))
+            continue
+        if skip:
+            drop = min(skip, len(found))
+            found = found[drop:]
+            skip -= drop
+        take = found[:need]
+        rows.extend(take)
+        need -= len(take)
+    if skip:
+        # The requested window starts beyond what the split buckets could cover.
+        timeouts.append(_timeout_entry("table_list", unit.schema,
+                                       "offset_unreachable", timeout_ms=0,
+                                       offset=skip))
+    return rows, timeouts
+
+
+def _wildcard_unit_rows(unit: _ListUnit, kw: str, budget: RequestBudget,
+                        offset: int, limit: int
+                        ) -> tuple[list[dict], list[dict]]:
+    """One ``schema.*`` query; on timeout fall back to table-name buckets.
+
+    ``offset`` is pushed into SQL: every earlier unit already returned all of its
+    rows, so the number of rows to skip inside this schema is exact.
+    """
+    try:
+        return _query_schema_tables(unit, kw, budget, limit=limit,
+                                    offset=offset), []
+    except _BudgetExhausted:
+        return [], [_timeout_entry("table_list", unit.schema,
+                                   "metadata_budget_exhausted", timeout_ms=0,
+                                   offset=offset)]
+    except Exception as exc:  # noqa: BLE001
+        reason = _timeout_reason(exc)
+        if not reason:
+            raise
+    timeouts = [_timeout_entry("table_list", unit.schema, reason, offset=offset)]
+    rows, more = _wildcard_split_rows(unit, kw, budget, skip=offset, need=limit)
+    return rows, timeouts + more
+
+
+def _collect_tables(units: list[_ListUnit], kw: str, page: int, start: int,
+                    budget: RequestBudget) -> tuple[list[dict], list[dict]]:
+    """Walk the units in schema order and fill one page of ``page + 1`` rows.
+
+    ``start`` is the caller's ``offset``.  Exact units are materialised in full
+    (they come from the policy, so they are small) and skipped in Python; a
+    ``schema.*`` unit gets the offset pushed into SQL, which is exact because all
+    earlier units are complete at that point.  After an incomplete unit a
+    wildcard schema can no longer be positioned reliably, so it is reported
+    instead of guessed.
+    """
+    need = page + 1
+    skip = start
+    rows: list[dict] = []
+    timeouts: list[dict] = []
+    for unit in units:
+        if need <= 0:
+            break
+        if unit.kind == "exact":
+            found, failures = _exact_unit_rows(unit, kw, budget)
+            timeouts.extend(failures)
+            if skip:
+                drop = min(skip, len(found))
+                found = found[drop:]
+                skip -= drop
+            take = found[:need]
+            rows.extend(take)
+            need -= len(take)
+            continue
+        if not timeouts:
+            found, failures = _wildcard_unit_rows(unit, kw, budget,
+                                                  offset=skip, limit=need)
+        elif skip:
+            found, failures = [], [_timeout_entry("table_list", unit.schema,
+                                                  "offset_unverified", timeout_ms=0,
+                                                  offset=skip)]
+            timeouts.extend(failures)
+            need = 0
+            break
+        else:
+            found, failures = _wildcard_unit_rows(unit, kw, budget,
+                                                  offset=0, limit=need)
+        timeouts.extend(failures)
+        take = found[:need]
+        rows.extend(take)
+        need -= len(take)
+        skip = 0
+    return rows, timeouts
+
+
+def list_tables(service_id: str = "", keyword: str = "", ticket: str = "",
+                context: Any = None, api_key: str = "",
+                limit: int = 0, offset: int = 0) -> dict:
+    require_api_key(api_key)
+    effective = _resolve_policy(ticket, context)
+    policy = effective.policy
+    service = _active_service(service_id)
+    page, start = _list_window(limit, offset)
+    budget = RequestBudget()
+
+    # One query per schema: exact allow patterns are looked up by table name,
+    # only schema.* needs a schema wide (paginated) query.  No cross schema OR.
+    units = _list_units(policy)
+    if not units:
+        _log_decision("list_tables", "deny", "no_allowed_schema", [], effective)
+        return {"ok": True, "service": service, "tables": [], "count": 0,
+                "limit": page, "offset": start, "truncated": False,
+                "completed": True, "incomplete": False, "timeouts": [],
+                "metadata_timeout_ms": METADATA_QUERY_TIMEOUT_MS,
+                "deadline_ms": budget.total_ms, "elapsed_ms": budget.elapsed_ms}
 
     kw = (keyword or "").strip().lower()
-    keyword_sql = ""
-    if kw:
-        keyword_sql = (" AND (LOWER(table_schema) LIKE ? ESCAPE '\\'"
-                       " OR LOWER(table_name) LIKE ? ESCAPE '\\')")
-        like = _contains_like(kw)
-        params.extend([like, like])
-
-    rows = jdbc.query(
-        "SELECT table_schema AS schema_name, table_name, table_type "
-        "FROM information_schema.tables "
-        "WHERE (" + " OR ".join(clauses) + ")" + deny_sql + keyword_sql +
-        " ORDER BY table_schema, table_name LIMIT ? OFFSET ?",
-        tuple(params + [page + 1, start]),
-        statement_timeout_ms=policy.statement_timeout_ms)
+    rows, timeouts = _collect_tables(units, kw, page, start, budget)
+    # Defense in depth: the SQL already excludes denied rows, this check makes
+    # sure a policy change between planning and execution cannot leak one.
     rows = [row for row in rows
             if policy.is_allowed(row.get("schema_name", ""), row.get("table_name", ""))]
     if kw:
@@ -441,17 +811,147 @@ def list_tables(service_id: str = "", keyword: str = "", ticket: str = "",
 
     truncated = len(rows) > page
     rows = rows[:page]
+    incomplete = bool(timeouts)
+    _log_metadata_partial("list_tables", timeouts, budget.elapsed_ms)
     _log_decision("list_tables", "allow", "policy_applied", [], effective)
     result = {"ok": True, "service": service, "tables": rows, "count": len(rows),
-              "limit": page, "offset": start, "truncated": truncated}
-    if truncated:
+              "limit": page, "offset": start, "truncated": truncated,
+              "completed": not incomplete, "incomplete": incomplete,
+              "timeouts": timeouts,
+              "metadata_timeout_ms": METADATA_QUERY_TIMEOUT_MS,
+              "deadline_ms": budget.total_ms, "elapsed_ms": budget.elapsed_ms}
+    if truncated or (incomplete and rows):
         result["next_offset"] = start + len(rows)
+    if incomplete:
+        result["hint"] = ("元数据查询超过 %d ms 或请求预算 %d ms 用尽，已返回部分结果；"
+                          "请用 keyword 缩小范围、减小 limit 或改用更小的 offset 重试"
+                          % (METADATA_QUERY_TIMEOUT_MS, REQUEST_DEADLINE_MS))
     return result
+
+
+_COLUMN_SQL = (
+    "SELECT c.column_name, c.data_type, c.is_nullable, c.ordinal_position "
+    "FROM information_schema.columns c "
+    "WHERE c.table_schema = ? AND c.table_name = ? "
+    "ORDER BY c.ordinal_position")
+
+# Column comments: one single-table pg_attribute lookup, 200 names per batch.
+# to_regclass() resolves schema.table once, so the huge pg_class/pg_namespace
+# catalogs are not joined on every comment batch.
+_COLUMN_COMMENT_SQL = (
+    "SELECT a.attname AS column_name, "
+    "COALESCE(col_description(a.attrelid, a.attnum), '') AS comment "
+    "FROM pg_catalog.pg_attribute a "
+    "WHERE a.attrelid = to_regclass(?) AND a.attnum > 0 "
+    "AND NOT a.attisdropped AND a.attname IN (%s)")
+
+# Fallback for engines without col_description(): one pg_attribute row plus one
+# pg_description lookup; not the normal path, but still scoped to one relation.
+_COLUMN_COMMENT_FALLBACK_SQL = (
+    "SELECT a.attname AS column_name, COALESCE(d.description, '') AS comment "
+    "FROM pg_catalog.pg_attribute a "
+    "LEFT JOIN pg_catalog.pg_description d ON d.objoid = a.attrelid "
+    "AND d.objsubid = a.attnum AND d.classoid = 'pg_catalog.pg_class'::regclass "
+    "WHERE a.attrelid = to_regclass(?) AND a.attnum > 0 "
+    "AND NOT a.attisdropped AND a.attname IN (%s)")
+
+_TABLE_COMMENT_SQL = (
+    "SELECT COALESCE(obj_description(to_regclass(?), 'pg_class'), '') "
+    "AS table_comment")
+
+
+def _comment_batch(sql: str, schema: str, table: str,
+                   batch: tuple[str, ...], budget: RequestBudget) -> list[dict]:
+    """One comment batch for one table; the caller handles timeouts."""
+    params: list = ["%s.%s" % (schema, table), *batch]
+    statement = sql % ", ".join("?" for _ in batch)
+    return _metadata_query(statement, params, budget)
+
+
+def _column_comments(schema: str, table: str, names: tuple[str, ...],
+                     budget: RequestBudget
+                     ) -> tuple[dict[str, str], list[dict], list[str]]:
+    """Best-effort column comments: a failed batch never fails ``describe``.
+
+    Returns ``(comments, timeouts, errors)``; a batch that times out is recorded
+    and skipped, a batch that errors for another reason is retried once with the
+    ``pg_description`` join and only then reported in ``errors``.
+    """
+    found: dict[str, str] = {}
+    timeouts: list[dict] = []
+    errors: list[str] = []
+    for batch in _chunks(names, COMMENT_COLUMN_BATCH):
+        try:
+            rows = _comment_batch(_COLUMN_COMMENT_SQL, schema, table, batch, budget)
+        except _BudgetExhausted:
+            timeouts.append(_timeout_entry("column_comment", schema,
+                                           "metadata_budget_exhausted",
+                                           timeout_ms=0, table=table,
+                                           columns=batch))
+            break
+        except Exception as exc:  # noqa: BLE001
+            reason = _timeout_reason(exc)
+            if reason:
+                timeouts.append(_timeout_entry("column_comment", schema, reason,
+                                               table=table, columns=batch))
+                continue
+            try:
+                rows = _comment_batch(_COLUMN_COMMENT_FALLBACK_SQL, schema, table,
+                                      batch, budget)
+            except _BudgetExhausted:
+                timeouts.append(_timeout_entry("column_comment", schema,
+                                               "metadata_budget_exhausted",
+                                               timeout_ms=0, table=table,
+                                               columns=batch))
+                break
+            except Exception as fallback_exc:  # noqa: BLE001
+                reason = _timeout_reason(fallback_exc)
+                if reason:
+                    timeouts.append(_timeout_entry("column_comment", schema,
+                                                   reason, table=table,
+                                                   columns=batch))
+                    continue
+                errors.append(jdbc.sanitize(fallback_exc))
+                continue
+        for row in rows:
+            name = str(row.get("column_name") or "")
+            if name:
+                found[name] = str(row.get("comment") or "")
+    return found, timeouts, errors
+
+
+def _table_comment(schema: str, table: str,
+                   budget: RequestBudget) -> tuple[str, list[dict], str]:
+    """Best-effort table comment; a timeout only marks the comment incomplete."""
+    try:
+        rows = _metadata_query(_TABLE_COMMENT_SQL, ("%s.%s" % (schema, table),), budget)
+    except _BudgetExhausted:
+        return "", [_timeout_entry("table_comment", schema,
+                                   "metadata_budget_exhausted", timeout_ms=0,
+                                   table=table)], ""
+    except Exception as exc:  # noqa: BLE001
+        reason = _timeout_reason(exc)
+        if reason:
+            return "", [_timeout_entry("table_comment", schema, reason,
+                                       table=table)], ""
+        return "", [], jdbc.sanitize(exc)
+    if not rows:
+        return "", [], ""
+    return str(rows[0].get("table_comment") or ""), [], ""
+
 
 
 def describe_table(table: str, schema: str = "", service_id: str = "",
                    ticket: str = "", context: Any = None,
                    api_key: str = "") -> dict:
+    """Two phases: the column list first, then (best effort) the comments.
+
+    Phase 1 is one ``information_schema.columns`` query capped at 10 s; it is the
+    authoritative answer for name/type/nullability and must succeed.  Phase 2
+    adds ``comment``/``table_comment`` from one single-table ``pg_attribute`` +
+    ``col_description()`` lookup per 200 columns; a phase 2 timeout only sets
+    ``comment_incomplete`` and never fails the call.
+    """
     require_api_key(api_key)
     effective = _resolve_policy(ticket, context)
     policy = effective.policy
@@ -464,41 +964,51 @@ def describe_table(table: str, schema: str = "", service_id: str = "",
         _log_decision("describe_table", "deny", "table_out_of_scope",
                       ["%s.%s" % (schema, table)], effective)
         raise ValueError("TABLE_OUT_OF_SCOPE")
-    rows = jdbc.query(
-        "SELECT c.column_name, c.data_type, c.is_nullable, c.ordinal_position, "
-        "COALESCE(d.description, '') AS comment "
-        "FROM information_schema.columns c "
-        "JOIN pg_catalog.pg_namespace n ON n.nspname = c.table_schema "
-        "JOIN pg_catalog.pg_class cl ON cl.relnamespace = n.oid "
-        "AND cl.relname = c.table_name "
-        "JOIN pg_catalog.pg_attribute a ON a.attrelid = cl.oid "
-        "AND a.attname = c.column_name AND a.attnum > 0 "
-        "AND NOT a.attisdropped "
-        "LEFT JOIN pg_catalog.pg_description d ON d.objoid = cl.oid "
-        "AND d.objsubid = a.attnum "
-        "AND d.classoid = 'pg_catalog.pg_class'::regclass "
-        "WHERE c.table_schema=? AND c.table_name=? "
-        "ORDER BY c.ordinal_position",
-        (schema, table),
-        statement_timeout_ms=policy.statement_timeout_ms)
-    if not rows:
+    budget = RequestBudget()
+
+    # Phase 1: column list only (no catalog join), so it stays fast on DWS.
+    try:
+        columns = _metadata_query(_COLUMN_SQL, (schema, table), budget)
+    except _BudgetExhausted as exc:
+        raise ValueError("METADATA_TIMEOUT: 字段清单查询未获得执行预算（%d ms）：%s.%s"
+                         % (METADATA_QUERY_TIMEOUT_MS, schema, table)) from exc
+    except Exception as exc:  # noqa: BLE001
+        reason = _timeout_reason(exc)
+        if reason:
+            raise ValueError("METADATA_TIMEOUT: 字段清单查询超时（%d ms，%s）：%s.%s"
+                             % (METADATA_QUERY_TIMEOUT_MS, reason, schema, table)) from exc
+        raise
+    if not columns:
         raise ValueError("表不存在或无字段：%s.%s" % (schema, table))
-    table_comment_rows = jdbc.query(
-        "SELECT COALESCE(d.description, '') AS table_comment "
-        "FROM pg_catalog.pg_class cl "
-        "JOIN pg_catalog.pg_namespace n ON n.oid = cl.relnamespace "
-        "LEFT JOIN pg_catalog.pg_description d ON d.objoid = cl.oid "
-        "AND d.objsubid = 0 "
-        "AND d.classoid = 'pg_catalog.pg_class'::regclass "
-        "WHERE n.nspname=? AND cl.relname=?",
-        (schema, table),
-        statement_timeout_ms=policy.statement_timeout_ms)
-    table_comment = (str(table_comment_rows[0].get("table_comment") or "")
-                     if table_comment_rows else "")
+    for row in columns:
+        row["comment"] = ""
+
+    # Phase 2: comments in column-name batches; never fatal.
+    names = tuple(str(row.get("column_name") or "") for row in columns)
+    comments, timeouts, errors = _column_comments(schema, table,
+                                                  tuple(name for name in names if name),
+                                                  budget)
+    for row in columns:
+        row["comment"] = comments.get(str(row.get("column_name") or ""), "")
+    table_comment, comment_timeouts, comment_error = _table_comment(schema, table,
+                                                                    budget)
+    timeouts.extend(comment_timeouts)
+    if comment_error:
+        errors.append(comment_error)
+
+    incomplete = bool(timeouts or errors)
+    _log_metadata_partial("describe_table", timeouts, budget.elapsed_ms)
     _log_decision("describe_table", "allow", "in_scope",
                   ["%s.%s" % (schema, table)], effective)
     return {"ok": True, "service": service, "schema": schema, "table": table,
-            "table_comment": table_comment, "columns": rows, "count": len(rows)}
+            "table_comment": table_comment, "columns": columns,
+            "count": len(columns), "completed": True, "incomplete": incomplete,
+            "comment_completed": not incomplete,
+            "comment_incomplete": bool(timeouts),
+            "comment_error": "; ".join(errors)[:300],
+            "timeouts": timeouts,
+            "metadata_timeout_ms": METADATA_QUERY_TIMEOUT_MS,
+            "deadline_ms": budget.total_ms, "elapsed_ms": budget.elapsed_ms}
 
 
 def run_select(sql: str, max_rows: int = 0, service_id: str = "",
@@ -525,9 +1035,10 @@ def run_select(sql: str, max_rows: int = 0, service_id: str = "",
         _log_decision("run_select", "deny", "function_not_allowed", [], effective)
         raise ValueError("SQL_FUNCTION_NOT_ALLOWED: %s" % denied)
     limit = _row_limit(max_rows, policy)
+    budget = RequestBudget()
 
     plan = jdbc.explain(body, search_path=policy.search_path,
-                        statement_timeout_ms=policy.statement_timeout_ms)
+                        statement_timeout_ms=_statement_timeout_ms(policy, budget))
     try:
         relations = sql_scope.relations_from_plan(
             plan, allow_functions=policy.allow_functions)
@@ -571,7 +1082,7 @@ def run_select(sql: str, max_rows: int = 0, service_id: str = "",
     # Newlines keep a trailing SQL comment from swallowing the wrapping ')'.
     wrapped = "SELECT * FROM (\n%s\n) AS _analytics_q LIMIT %d" % (body, limit + 1)
     rows = jdbc.query(wrapped, search_path=policy.search_path,
-                      statement_timeout_ms=policy.statement_timeout_ms)
+                      statement_timeout_ms=_statement_timeout_ms(policy, budget))
 
     truncated = len(rows) > limit
     rows = rows[:limit]
@@ -587,6 +1098,14 @@ def _row_limit(max_rows: int, policy: Policy) -> int:
     """Requested/default rows, capped by the policy and the hard global ceiling."""
     hard = min(int(policy.max_rows_hard), HARD_MAX_ROWS)
     return max(1, min(int(max_rows or policy.max_rows), hard))
+
+
+def _statement_timeout_ms(policy: Policy, budget: RequestBudget) -> int:
+    """``run_select`` timeout: the policy value, capped by the 30 s budget."""
+    timeout = budget.query_timeout_ms(policy.statement_timeout_ms)
+    if timeout < _MIN_QUERY_BUDGET_MS:
+        raise ValueError("REQUEST_TIMEOUT: 请求预算 %d ms 已用尽" % budget.total_ms)
+    return timeout
 
 
 def request_scope_ticket(policy_id: str, reason: str = "", context: Any = None,
@@ -628,7 +1147,7 @@ def request_scope_ticket(policy_id: str, reason: str = "", context: Any = None,
 
 TOOLS = [
     {"name": "list_tables",
-     "description": "列出当前策略允许的表/视图（只读）；可用 keyword 过滤，limit/offset 分页（默认 500，最大 2000）。携带 ticket 时按 ticket 的动态策略返回。授权上下文（api_key/tenant_id/user_id/session_id/agent_id）由智能体平台按每次调用注入。",
+     "description": "列出当前策略允许的表/视图（只读）；可用 keyword 过滤，limit/offset 分页（默认 500，最大 2000）。元数据查询单条限 10 秒、整个请求限 30 秒：超时返回已完成部分，并在 completed/incomplete/timeouts 中标注，不抛整体错误；精确表按 100 个/批查询，schema.* 超时后按表名前缀分桶。携带 ticket 时按 ticket 的动态策略返回。授权上下文（api_key/tenant_id/user_id/session_id/agent_id）由智能体平台按每次调用注入。",
      "inputSchema": {"type": "object", "properties": {
          "service_id": {"type": "string"}, "keyword": {"type": "string"},
          "limit": {"type": "integer", "description": "本页最大返回条数；0/省略=500，最大 2000"},
@@ -636,7 +1155,7 @@ TOOLS = [
          "ticket": {"type": "string"},
          **_context_tool_properties()}}},
     {"name": "describe_table",
-     "description": "查看当前策略允许的表/视图的字段、类型、可空性和中文注释（comment/table_comment，只读）。schema/table 不区分大小写，按 DWS 小写标识符查找。携带 ticket 时按 ticket 的动态策略校验。授权上下文（api_key/tenant_id/user_id/session_id/agent_id）由智能体平台按每次调用注入。",
+     "description": "查看当前策略允许的表/视图的字段、类型、可空性和中文注释（comment/table_comment，只读）。先返回 information_schema.columns 的字段清单（单条查询限 10 秒），再按 200 列/批补充注释；注释超时或失败只标记 comment_incomplete/comment_error，不影响字段信息。schema/table 不区分大小写，按 DWS 小写标识符查找。携带 ticket 时按 ticket 的动态策略校验。授权上下文（api_key/tenant_id/user_id/session_id/agent_id）由智能体平台按每次调用注入。",
      "inputSchema": {"type": "object", "properties": {
          "table": {"type": "string"}, "schema": {"type": "string"},
          "service_id": {"type": "string"}, "ticket": {"type": "string"},
@@ -727,6 +1246,15 @@ def handle_rpc(req: dict, context: Any = None, api_key: str = "") -> tuple:
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "%s/%s" % (SERVER_NAME, SERVER_VERSION)
+    # ``StreamRequestHandler.setup`` applies this to the accepted socket, which
+    # bounds ``readline`` (request line), ``rfile.read`` (body) and
+    # ``wfile.write`` (response) to 30 s each.  ``BaseHTTPRequestHandler``
+    # turns the resulting timeout into ``close_connection``, so an idle
+    # keep-alive connection is closed after 30 s idle instead of holding a
+    # thread, and a stalled body/response aborts the request.  Normal requests
+    # are unaffected: the timeout is per socket call, not a request deadline,
+    # and every response is written at once.
+    timeout = HTTP_SOCKET_TIMEOUT_SECONDS
 
     def log_message(self, fmt, *args):
         pass
@@ -752,6 +1280,9 @@ class Handler(BaseHTTPRequestHandler):
                 "dynamic_policy_count": DYNAMIC_REGISTRY.count,
                 "ticket_enabled": status["ticket_enabled"],
                 "context_header_enabled": status["context_header_enabled"],
+                "metadata_timeout_ms": METADATA_QUERY_TIMEOUT_MS,
+                "request_deadline_ms": REQUEST_DEADLINE_MS,
+                "http_socket_timeout_ms": int(HTTP_SOCKET_TIMEOUT_SECONDS * 1000),
             }).encode("utf-8"))
             return
         self._send(405, b'{"ok":false,"error":"use POST /mcp"}')
@@ -788,6 +1319,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, json.dumps(payload, ensure_ascii=False).encode("utf-8"), sid)
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, OSError):
+                # Socket timeout/broken pipe (client stalled or gone): a second
+                # write would block for the same 30 s again, so drop the
+                # connection and let ``handle_one_request`` finish the thread.
+                self.close_connection = True
+                return
             self._send(400, json.dumps({"ok": False, "error": str(exc)[:300]},
                                        ensure_ascii=False).encode("utf-8"))
 

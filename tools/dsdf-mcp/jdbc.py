@@ -112,6 +112,25 @@ def _session_statements(search_path: Sequence[str] | None,
     return statements
 
 
+def connection_url(config: JdbcConfig,
+                   socket_timeout_seconds: int | None = None) -> str:
+    """JDBC URL plus optional driver properties (never any secret in the URL).
+
+    ``socketTimeout`` is the client-side safety net for a query the server did
+    not cancel: the driver aborts the read instead of blocking the HTTP thread.
+    """
+    url = config.jdbc_url
+    if socket_timeout_seconds is None:
+        return url
+    try:
+        timeout = int(socket_timeout_seconds)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("socket_timeout_seconds 必须是正整数") from exc
+    if timeout <= 0:
+        raise ValueError("socket_timeout_seconds 必须是正整数")
+    return "%s?socketTimeout=%d" % (url, timeout)
+
+
 def sanitize(message: Any) -> str:
     """Strip the configured DB password out of an error message."""
     text = str(message)
@@ -124,11 +143,15 @@ def sanitize(message: Any) -> str:
 def query(sql: str, params: Sequence[Any] = (),
           connector: Callable[..., Any] | None = None,
           search_path: Sequence[str] | None = None,
-          statement_timeout_ms: int | None = None) -> list[dict[str, str]]:
+          statement_timeout_ms: int | None = None,
+          socket_timeout_seconds: int | None = None) -> list[dict[str, str]]:
     """Run one statement in a JDBC read-only transaction and return psql-like strings.
 
     ``search_path`` / ``statement_timeout_ms`` are applied with ``SET LOCAL``
-    inside the read-only transaction, before ``sql`` runs.
+    inside the read-only transaction, before ``sql`` runs.  ``socket_timeout_seconds``
+    is the PostgreSQL JDBC driver ``socketTimeout`` connection property: it makes
+    the client give up on a silent socket, so a metadata query cannot outlive the
+    HTTP response even if the server never answers.
     """
     config = load_config()
     validate_config(config)
@@ -142,7 +165,8 @@ def query(sql: str, params: Sequence[Any] = (),
 
     conn = None
     with _CONNECT_LOCK:
-        conn = connector(config.driver_class, config.jdbc_url,
+        conn = connector(config.driver_class,
+                         connection_url(config, socket_timeout_seconds),
                          [config.user, config.password], jars=[config.jdbc_jar])
     cursor = None
     try:

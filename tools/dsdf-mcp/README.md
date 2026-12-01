@@ -78,11 +78,50 @@ WITH c AS (SELECT * FROM schema_a.table_a) SELECT * FROM c;         -- 拒绝：
 
 | 工具 | 行为 |
 |---|---|
-| `list_tables` | 按 `allow` 的精确表/通配 schema 生成 SQL：精确表用 `table_name IN (...)`，只有 `schema.*` 才按 schema 查询；`keyword` 下推 SQL；支持 `limit`（默认 500、最大 2000）/`offset` 分页，返回 `truncated`、`next_offset`；`deny` 在 SQL 和最终策略检查中双重排除；不校验 row filter |
-| `describe_table` | `schema`/`table` 统一按 DWS 小写标识符归一化，大写输入也能找到；`schema` 缺省取 `default_schema`；返回每列 `comment` 和顶层 `table_comment`（来自 `pg_catalog.pg_description`）；范围外统一返回 `TABLE_OUT_OF_SCOPE`；不校验 row filter |
+| `list_tables` | 先查 `information_schema.tables`（表清单视图），**一个 schema 一条 SQL**：精确表用 `table_name = ?` / `table_name IN (...)`（每批 100 个表名），只有 `schema.*` 才做按 schema 的分页查询；`keyword` 下推 SQL；`limit`（默认 500、最大 2000）/`offset` 分页，`schema.*` 的 offset 下推 SQL；`deny` 在同一条 SQL 内排除（`table_name NOT IN (...)`）+ 最终策略检查双重排除；不校验 row filter |
+| `describe_table` | 两阶段：先查 `information_schema.columns` 拿字段名/类型/可空性（唯一权威结果，单条查询 ≤ 10 s），再查注释；`schema`/`table` 统一按 DWS 小写标识符归一化，大写输入也能找到；`schema` 缺省取 `default_schema`；注释按 200 列一批 `IN (...)` 查 `pg_catalog.pg_attribute` + `col_description()`（单表，不做大 JOIN），失败时回退 `pg_description` 关联；注释超时/报错只标记 `comment_incomplete`/`comment_error`，不影响字段清单；范围外统一返回 `TABLE_OUT_OF_SCOPE`；不校验 row filter |
 | `run_select` | 先用 `EXPLAIN (VERBOSE, FORMAT JSON)` 取真实表引用（含 CTE/JOIN/子查询/UNION/视图展开），逐表校验；命中 `row_filters` 时再做必需谓词校验（`ROW_FILTER_NOT_SATISFIED` / `ROW_FILTER_INVALID`）；函数扫描返回 `SQL_FUNCTION_SCAN_NOT_ALLOWED`；计划缺 `Node Type` 或 Scan 无 Relation 时 fail closed |
 
 `run_select` 的有效行数上限 = `min(请求值, limits.max_rows_hard, 1000)`，未传 `max_rows` 时先用 `limits.max_rows`；1000 是代码里的硬上限，任何策略（固定或动态）都不能放大。执行时在当前只读事务内 `SET LOCAL search_path`（策略 schema）与 `SET LOCAL statement_timeout`。返回体固定包含 `row_filter_count`（本次命中的 row filter 数量，0 表示未启用行过滤）。
+
+### 元数据超时与分批（P0）
+
+| 约束 | 值 | 说明 |
+|---|---|---|
+| 单条元数据查询 | `METADATA_QUERY_TIMEOUT_MS = 10000` | `list_tables`/`describe_table` 的每一条目录/注释查询上限 10 s，`SET LOCAL statement_timeout` 下发，**不再沿用策略里的 `statement_timeout_ms`**（策略配 150 s 也只是 `run_select` 的上限） |
+| 单次请求总预算 | `REQUEST_DEADLINE_MS = 30000` | 一次工具调用 = 一个 HTTP 请求，所有元数据查询共享 30 s；预算用尽就不再发起新查询，直接返回已完成部分 |
+| HTTP socket 读写 | `HTTP_SOCKET_TIMEOUT_SECONDS = 30` | `Handler.timeout`，由 `StreamRequestHandler.setup` 作用到已接收的连接：请求行、请求体读取、响应写入每次阻塞最多 30 s；空闲 keep-alive 连接 30 s 后关闭，半开连接/不读响应的客户端不再长期占用线程。`/health` 返回 `http_socket_timeout_ms` |
+| 客户端兜底 | JDBC `socketTimeout` | 连接串追加 `?socketTimeout=<剩余预算+3s>`；服务端已取消、socket 卡住时驱动自己放弃，不会在 HTTP 响应返回后继续占线程 |
+| 精确表分批 | `LIST_TABLE_BATCH = 100` | 每批 100 个表名；某批超时就二分（100→50→…→1），单表仍超时则记录 `timeouts`，其余表照常返回 |
+| 通配 schema 降级 | 表名前缀分桶 | `schema.*` 单条分页查询超时后，按 `["","a")…["z","{")` 分桶继续查，已拿到的部分照常返回 |
+| 注释分批 | `COMMENT_COLUMN_BATCH = 200` | `describe_table` 的列注释每 200 列一批 `IN (...)`，批次超时只影响注释 |
+
+`list_tables` 返回体（`next_offset` 在 `truncated=true` 或 `incomplete=true` 且本页非空时出现）：
+
+```json
+{
+  "ok": true, "service": {"service_id": "dsdf"},
+  "tables": [{"schema_name": "diag", "table_name": "events", "table_type": "VIEW"}],
+  "count": 1, "limit": 500, "offset": 0,
+  "truncated": true, "next_offset": 500,
+  "completed": true, "incomplete": false, "timeouts": [],
+  "metadata_timeout_ms": 10000, "deadline_ms": 30000, "elapsed_ms": 137
+}
+```
+
+超时降级示例（部分结果，不抛错）：
+
+```json
+{
+  "ok": true, "tables": [{"schema_name": "analytics", "table_name": "fact_sales"}],
+  "count": 1, "limit": 500, "offset": 0, "truncated": false,
+  "completed": false, "incomplete": true,
+  "timeouts": [{"stage": "table_list", "schema": "analytics",
+                "reason": "statement_timeout", "timeout_ms": 10000,
+                "table_range": ["a", "b"]}],
+  "hint": "元数据查询超过 10000 ms 或请求预算 30000 ms 用尽，已返回部分结果；请用 keyword 缩小范围、减小 limit 或改用更小的 offset 重试"
+}
+```
 
 `describe_table` 返回示例（注释为空时是空字符串，不返回 `null`）：
 
@@ -96,16 +135,34 @@ WITH c AS (SELECT * FROM schema_a.table_a) SELECT * FROM c;         -- 拒绝：
     {"column_name": "id", "data_type": "character varying",
      "is_nullable": "NO", "ordinal_position": "1", "comment": "主键"}
   ],
-  "count": 1
+  "count": 1,
+  "completed": true, "incomplete": false,
+  "comment_completed": true, "comment_incomplete": false, "comment_error": "",
+  "timeouts": [], "metadata_timeout_ms": 10000,
+  "deadline_ms": 30000, "elapsed_ms": 212
 }
 ```
 
-`list_tables` 分页返回示例；`next_offset` 只在 `truncated=true` 时出现：
+注释降级示例（字段清单照常返回）：
 
 ```json
-{"ok": true, "tables": [], "count": 500, "limit": 500, "offset": 0,
- "truncated": true, "next_offset": 500}
+{
+  "ok": true, "schema": "diag", "table": "agent_turn_fact",
+  "table_comment": "", "columns": [{"column_name": "id", "comment": ""}],
+  "count": 1, "completed": true, "incomplete": true,
+  "comment_completed": false, "comment_incomplete": true, "comment_error": "",
+  "timeouts": [{"stage": "column_comment", "schema": "diag",
+                "table": "agent_turn_fact", "reason": "statement_timeout",
+                "timeout_ms": 10000, "columns": ["id"]}]
+}
 ```
+
+补充说明：
+
+- `timeouts[].reason`：`statement_timeout`（服务端取消）、`socket_timeout`（驱动放弃）、`metadata_budget_exhausted`（30 s 预算用尽）、`offset_unreachable`（降级模式下 offset 超出可扫描范围）、`offset_unverified`（前序查询不完整，无法可靠定位 offset）；
+- 字段清单本身（`information_schema.columns`）超时会让 `describe_table` 返回 `METADATA_TIMEOUT`（此时没有任何可信字段信息）；注释阶段超时**不会**让工具失败；
+- 38k 表的大 schema 请用 `limit/offset` 分页或 `keyword` 过滤，不要试图一次拉全量；
+- 策略的 `allow/deny`、ticket、API key、只读边界都没有因为分批而变化：每个批次的 SQL 仍只查一个 schema，最终结果仍过 `policy.is_allowed`。
 
 ## Phase II 动态授权（ticket）
 

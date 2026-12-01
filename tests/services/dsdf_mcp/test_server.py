@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import logging
+import socket
 import sys
 import threading
 import time
@@ -146,6 +147,109 @@ def _recording_query(rows):
     return calls, fake
 
 
+# A JDBC error text that the server has to classify as "timed out, degrade".
+METADATA_TIMEOUT = "ERROR: canceling statement due to statement timeout"
+
+
+def _placeholder_count(text, start):
+    """Number of ``?`` between ``start`` and the closing parenthesis."""
+    end = text.index(")", start)
+    return text.count("?", start, end)
+
+
+class MetadataDB:
+    """Fake ``jdbc.query`` for list_tables/describe_table metadata queries.
+
+    It mirrors the parameter order the server builds, so tests can assert the
+    real SQL/params: ``schema``, optional ``table_name >= ? AND < ?``, optional
+    ``table_name NOT IN (...)``, optional keyword (two LIKE params) and optional
+    ``LIMIT ? OFFSET ?``.
+
+    ``fail`` maps a SQL marker to an exception, an error string or a callable
+    ``(db, sql, params) -> exception|None``; matching statements raise instead of
+    returning rows, which is how timeouts are simulated.
+    """
+
+    def __init__(self, tables=None, *, columns=None, comments=None,
+                 table_comment="", fail=None, table_type="BASE TABLE"):
+        self.tables = {name: sorted(items) for name, items in (tables or {}).items()}
+        self.columns = columns if columns is not None else [
+            {"column_name": "id", "data_type": "integer",
+             "is_nullable": "NO", "ordinal_position": "1"}]
+        self.comments = dict(comments or {})
+        self.table_comment = table_comment
+        self.table_type = table_type
+        self.fail = dict(fail or {})
+        self.calls = []
+
+    # -- inspection helpers ------------------------------------------------
+    def sql_calls(self, marker=""):
+        return [call for call in self.calls if marker in call["sql"]]
+
+    def _maybe_fail(self, sql, params):
+        for marker, failure in self.fail.items():
+            if marker not in sql:
+                continue
+            error = failure(self, sql, params) if callable(failure) and \
+                not isinstance(failure, BaseException) else failure
+            if error is None:
+                continue
+            if isinstance(error, str):
+                raise RuntimeError(error)
+            raise error
+
+    # -- jdbc.query stand-in ----------------------------------------------
+    def __call__(self, sql, params=(), **kwargs):
+        self.calls.append({"sql": sql, "params": tuple(params), "kwargs": kwargs})
+        self._maybe_fail(sql, params)
+        if "information_schema.columns" in sql:
+            return [dict(row) for row in self.columns]
+        if "col_description" in sql or "pg_description" in sql:
+            # Single-table comment query: one regclass argument + column names.
+            wanted = params[1:]
+            return [{"column_name": name, "comment": self.comments.get(name, "")}
+                    for name in sorted(wanted)]
+        if "obj_description" in sql:
+            return [{"table_comment": self.table_comment}]
+        return self._list_rows(sql, params)
+
+    def _list_rows(self, sql, params):
+        schema = str(params[0])
+        index = 1
+        rows = [{"schema_name": schema, "table_name": name,
+                 "table_type": self.table_type}
+                for name in self.tables.get(schema, [])]
+        if "table_name >= ? AND table_name < ?" in sql:
+            low, high = str(params[index]), str(params[index + 1])
+            index += 2
+            rows = [row for row in rows if low <= row["table_name"] < high]
+        if "table_name IN (" in sql:
+            start = sql.index("table_name IN (")
+            count = _placeholder_count(sql, start)
+            wanted = {str(item) for item in params[index:index + count]}
+            index += count
+            rows = [row for row in rows if row["table_name"] in wanted]
+        elif "table_name = ?" in sql:
+            rows = [row for row in rows if row["table_name"] == str(params[index])]
+            index += 1
+        if "table_name NOT IN (" in sql:
+            start = sql.index("table_name NOT IN (")
+            count = _placeholder_count(sql, start)
+            denied = {str(item) for item in params[index:index + count]}
+            index += count
+            rows = [row for row in rows if row["table_name"] not in denied]
+        if "LIKE ? ESCAPE" in sql:
+            pattern = str(params[index + 1])
+            index += 2
+            needle = pattern.strip("%").replace("\\%", "%").replace("\\_", "_")
+            rows = [row for row in rows
+                    if needle in row["table_name"].lower() or needle in schema.lower()]
+        if sql.rstrip().endswith("LIMIT ? OFFSET ?"):
+            limit, offset = int(params[-2]), int(params[-1])
+            rows = rows[offset:offset + limit]
+        return [dict(row) for row in rows]
+
+
 
 def _configure(monkeypatch, tmp_path):
     jar = tmp_path / "postgresql-42.5.1.jar"
@@ -210,11 +314,8 @@ def test_tool_contracts_match_analytics_sql():
 
 def test_list_tables_uses_independent_service_metadata(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
-    calls, fake_query = _recording_query([
-        {"schema_name": "analytics", "table_name": "fact_sales", "table_type": "BASE TABLE"},
-        {"schema_name": "diag", "table_name": "events", "table_type": "VIEW"},
-    ])
-    monkeypatch.setattr(server.jdbc, "query", fake_query)
+    db = MetadataDB(tables={"analytics": ["fact_sales"], "diag": ["events"]})
+    monkeypatch.setattr(server.jdbc, "query", db)
 
     result = _tool("list_tables", keyword="FACT", service_id="dsdf")
 
@@ -225,116 +326,364 @@ def test_list_tables_uses_independent_service_metadata(monkeypatch, tmp_path):
     assert result["limit"] == 500
     assert result["offset"] == 0
     assert result["truncated"] is False
-    assert calls[0]["params"] == ("analytics", "fact_sales", "diag", "diag", "secret",
-                                  "%fact%", "%fact%", 501, 0)
-    assert calls[0]["kwargs"]["statement_timeout_ms"] == 9000
-    assert "table_name IN" in calls[0]["sql"]
-    assert "table_schema IN" not in calls[0]["sql"]
-    assert "LIMIT ? OFFSET ?" in calls[0]["sql"]
+    assert result["completed"] is True and result["incomplete"] is False
+    assert result["timeouts"] == []
+    # P0: 10 s per metadata query, 30 s for the whole request.
+    assert result["metadata_timeout_ms"] == 10000
+    assert result["deadline_ms"] == 30000
+
+    # One query per schema: exact tables by name, then the diag.* wildcard.
+    assert len(db.calls) == 2
+    exact, wildcard = db.calls
+    assert exact["params"] == ("analytics", "fact_sales", "%fact%", "%fact%")
+    assert "table_name = ?" in exact["sql"]            # single name is not "IN"
+    assert "LIMIT ? OFFSET ?" in wildcard["sql"]
+    assert wildcard["params"][:4] == ("diag", "secret", "%fact%", "%fact%")
+    for call in db.calls:
+        # No cross-schema OR: every statement filters exactly one schema.
+        assert call["sql"].count("table_schema = ?") == 1
+        assert "table_schema IN" not in call["sql"]
+        assert call["kwargs"]["statement_timeout_ms"] == 10000
+        assert call["kwargs"]["socket_timeout_seconds"] >= 3
     with pytest.raises(ValueError, match="没有可用"):
         _tool("list_tables", service_id="unknown")
 
 
 def test_list_tables_only_returns_policy_tables(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
-    _, fake_query = _recording_query([
-        {"schema_name": "analytics", "table_name": "fact_sales", "table_type": "BASE TABLE"},
-        {"schema_name": "analytics", "table_name": "dim_customer", "table_type": "BASE TABLE"},
-        {"schema_name": "diag", "table_name": "events", "table_type": "VIEW"},
-        {"schema_name": "diag", "table_name": "secret", "table_type": "BASE TABLE"},
-        {"schema_name": "public", "table_name": "users", "table_type": "BASE TABLE"},
-    ])
-    monkeypatch.setattr(server.jdbc, "query", fake_query)
+    db = MetadataDB(tables={"analytics": ["fact_sales", "dim_customer"],
+                            "diag": ["events", "secret", "tool_dimension"],
+                            "public": ["users"]})
+    monkeypatch.setattr(server.jdbc, "query", db)
 
     result = _tool("list_tables", )
 
     assert [(row["schema_name"], row["table_name"]) for row in result["tables"]] == [
-        ("analytics", "fact_sales"), ("diag", "events")]
-    assert result["count"] == 2
+        ("analytics", "fact_sales"), ("diag", "events"),
+        ("diag", "tool_dimension")]
+    assert result["count"] == 3
+    # The denied diag.secret is excluded inside SQL, so it cannot eat a page slot.
+    assert "table_name NOT IN (?)" in db.calls[1]["sql"]
+    assert db.calls[1]["params"][1] == "secret"
+    # public is not in the allow list, so it is never queried at all.
+    assert [call["params"][0] for call in db.calls] == ["analytics", "diag"]
 
 
 
 def test_list_tables_paginates_and_filters_exact_tables(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
-    calls, fake_query = _recording_query([
-        {"schema_name": "diag", "table_name": "events", "table_type": "VIEW"},
-        {"schema_name": "diag", "table_name": "agent_turn_fact", "table_type": "BASE TABLE"},
-        {"schema_name": "diag", "table_name": "tool_dimension", "table_type": "BASE TABLE"},
-    ])
-    monkeypatch.setattr(server.jdbc, "query", fake_query)
+    server.configure_policy(_write_policy(tmp_path, allow=["diag.*"],
+                                          deny=["diag.secret"]))
+    db = MetadataDB(tables={"diag": ["events", "agent_turn_fact", "extra_dim",
+                                     "tool_dimension", "secret"]})
+    monkeypatch.setattr(server.jdbc, "query", db)
 
     result = _tool("list_tables", limit=2, offset=1)
 
     assert [row["table_name"] for row in result["tables"]] == [
-        "events", "agent_turn_fact"]
+        "events", "extra_dim"]
     assert result["count"] == 2
     assert result["limit"] == 2
     assert result["offset"] == 1
     assert result["truncated"] is True
     assert result["next_offset"] == 3
-    assert "table_name IN" in calls[0]["sql"]
-    assert "table_schema IN" not in calls[0]["sql"]
-    assert calls[0]["params"][-2:] == (3, 1)
-    assert calls[0]["kwargs"]["statement_timeout_ms"] == 9000
+    # The offset of a schema.* unit is pushed into SQL: LIMIT page+1 OFFSET 1.
+    assert db.calls[0]["params"] == ("diag", "secret", 3, 1)
+    assert "LIMIT ? OFFSET ?" in db.calls[0]["sql"]
+    assert "table_name IN" not in db.calls[0]["sql"]
 
 
 def test_list_tables_caps_page_size(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
-    calls, fake_query = _recording_query([
-        {"schema_name": "diag", "table_name": "events", "table_type": "VIEW"},
-    ])
-    monkeypatch.setattr(server.jdbc, "query", fake_query)
+    db = MetadataDB(tables={"diag": ["events"]})
+    monkeypatch.setattr(server.jdbc, "query", db)
 
     result = _tool("list_tables", limit=99999)
 
     assert result["limit"] == 2000
-    assert calls[0]["params"][-2:] == (2001, 0)
+    assert db.calls[-1]["params"][-2:] == (2001, 0)
+
+
+def test_list_tables_queries_one_schema_at_a_time(monkeypatch, tmp_path):
+    """No statement may OR two schemas together (P0 split-query rule)."""
+    _configure(monkeypatch, tmp_path)
+    server.configure_policy(_write_policy(
+        tmp_path, allow=["diag.*", "analytics.fact_sales", "sales.orders"]))
+    db = MetadataDB(tables={"analytics": ["fact_sales"],
+                            "diag": ["events"],
+                            "sales": ["orders"]})
+    monkeypatch.setattr(server.jdbc, "query", db)
+
+    result = _tool("list_tables", )
+
+    assert [(row["schema_name"], row["table_name"]) for row in result["tables"]] == [
+        ("analytics", "fact_sales"), ("diag", "events"), ("sales", "orders")]
+    assert [call["params"][0] for call in db.calls] == ["analytics", "diag", "sales"]
+    for call in db.calls:
+        body = call["sql"].split("WHERE", 1)[1].split("ORDER BY")[0]
+        assert " OR " not in body
+        assert call["sql"].count("table_schema = ?") == 1
+
+
+def test_list_tables_batches_exact_tables_and_bisects_a_timeout(monkeypatch, tmp_path):
+    """250 exact tables -> batches of 100; a slow batch is split, not dropped."""
+    _configure(monkeypatch, tmp_path)
+    names = ["t%03d" % index for index in range(250)]
+    server.configure_policy(_write_policy(tmp_path, default_schema="wide",
+                                          allow=["wide.%s" % name for name in names],
+                                          deny=[]))
+
+    def flaky(db_, sql, params):
+        # Multi-name batches time out; a single-name lookup still works.
+        if "table_name IN (" in sql:
+            return RuntimeError(METADATA_TIMEOUT)
+        return None
+
+    db = MetadataDB(tables={"wide": names},
+                    fail={"information_schema.tables": flaky})
+    monkeypatch.setattr(server.jdbc, "query", db)
+
+    result = _tool("list_tables", limit=2000)
+
+    assert result["count"] == 250
+    assert [row["table_name"] for row in result["tables"]] == names
+    # Every batch timed out once, but bisecting recovered all 250 tables.
+    assert result["incomplete"] is False
+    assert result["timeouts"] == []
+    assert len(db.calls[0]["params"]) == 101          # schema + 100 names
+    sizes = [len(call["params"]) - 1 for call in db.calls
+             if "table_name IN (" in call["sql"]]
+    assert max(sizes) == 100                          # never more than one batch
+    assert len(db.sql_calls("table_name = ?")) == 250  # every name retried alone
+
+
+def test_list_tables_reports_a_single_table_timeout(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    server.configure_policy(_write_policy(tmp_path, allow=["diag.big", "diag.events"],
+                                          deny=[]))
+    db = MetadataDB(tables={"diag": ["big", "events"]})
+    db.fail["table_name IN ("] = lambda db_, sql, params: (
+        RuntimeError(METADATA_TIMEOUT) if "big" in params else None)
+    db.fail["table_name = ?"] = lambda db_, sql, params: (
+        RuntimeError(METADATA_TIMEOUT) if params[1] == "big" else None)
+    monkeypatch.setattr(server.jdbc, "query", db)
+
+    result = _tool("list_tables", )
+
+    assert [row["table_name"] for row in result["tables"]] == ["events"]
+    assert result["incomplete"] is True and result["completed"] is False
+    assert result["timeouts"] == [{"stage": "table_list", "schema": "diag",
+                                   "reason": "statement_timeout",
+                                   "timeout_ms": 10000, "tables": ["big"]}]
+    assert result["next_offset"] == 1
+    assert "keyword" in result["hint"]
+
+
+def test_list_tables_wildcard_timeout_falls_back_to_table_name_buckets(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    server.configure_policy(_write_policy(tmp_path, default_schema="big",
+                                          allow=["big.*"], deny=[]))
+    db = MetadataDB(
+        tables={"big": ["alpha", "beta", "gamma"]},
+        fail={"LIMIT ? OFFSET ?": lambda db_, sql, params: (
+            RuntimeError(METADATA_TIMEOUT) if "table_name >=" not in sql else None)})
+    monkeypatch.setattr(server.jdbc, "query", db)
+
+    result = _tool("list_tables", )
+
+    assert [row["table_name"] for row in result["tables"]] == ["alpha", "beta", "gamma"]
+    assert result["incomplete"] is True
+    first = result["timeouts"][0]
+    assert first["stage"] == "table_list" and first["schema"] == "big"
+    assert first["reason"] == "statement_timeout"
+    # After the timeout the schema was walked in table-name buckets.
+    assert db.sql_calls("table_name >= ? AND table_name < ?")
+
+
+def test_list_tables_keeps_a_38k_schema_paginated(monkeypatch, tmp_path):
+    """A 38k table schema must stay a paged query, never a full listing."""
+    _configure(monkeypatch, tmp_path)
+    server.configure_policy(_write_policy(tmp_path, default_schema="huge",
+                                          allow=["huge.*"], deny=[]))
+    names = ["t%05d" % index for index in range(38000)]
+    db = MetadataDB(tables={"huge": names})
+    monkeypatch.setattr(server.jdbc, "query", db)
+
+    first = _tool("list_tables", )
+    assert first["count"] == 500
+    assert first["truncated"] is True and first["next_offset"] == 500
+    assert db.calls[0]["params"] == ("huge", 501, 0)
+
+    last = _tool("list_tables", offset=37990)
+    assert last["count"] == 10
+    assert last["truncated"] is False
+    assert "next_offset" not in last
+    assert db.calls[-1]["params"] == ("huge", 501, 37990)
+
+
+def test_list_tables_stops_when_the_request_budget_is_spent(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+
+    class Spent(server.RequestBudget):
+        @property
+        def remaining_ms(self):
+            return 0
+
+    monkeypatch.setattr(server, "RequestBudget", Spent)
+    db = MetadataDB(tables={"diag": ["events"]})
+    monkeypatch.setattr(server.jdbc, "query", db)
+
+    result = _tool("list_tables", )
+
+    assert result["ok"] is True
+    assert result["tables"] == [] and result["count"] == 0
+    assert result["incomplete"] is True and result["completed"] is False
+    assert result["timeouts"][0]["reason"] == "metadata_budget_exhausted"
+    assert db.calls == []          # no query is started without budget
+    assert "hint" in result
+
+
+def test_metadata_queries_cap_the_policy_statement_timeout(monkeypatch, tmp_path):
+    """A 150 s policy statement timeout must not reach the metadata queries."""
+    _configure(monkeypatch, tmp_path)
+    server.configure_policy(_write_policy(
+        tmp_path, limits={"max_rows": 200, "max_rows_hard": 500,
+                          "statement_timeout_ms": 150000}))
+    db = MetadataDB(tables={"diag": ["events"]})
+    monkeypatch.setattr(server.jdbc, "query", db)
+
+    _tool("list_tables", limit=1)
+    assert {call["kwargs"]["statement_timeout_ms"] for call in db.calls} == {10000}
 
 
 def test_describe_table_lowercases_names_and_returns_comments(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
-    calls = []
+    db = MetadataDB(columns=[{"column_name": "agent_id",
+                              "data_type": "character varying",
+                              "is_nullable": "NO", "ordinal_position": "1"}],
+                    comments={"agent_id": "智能体标识"},
+                    table_comment="自定义智能体表")
+    monkeypatch.setattr(server.jdbc, "query", db)
 
-    def fake_query(sql, params=(), **kwargs):
-        calls.append((sql, params, kwargs))
-        if "information_schema.columns" in sql:
-            return [{"column_name": "agent_id", "data_type": "character varying",
-                     "is_nullable": "NO", "ordinal_position": "1",
-                     "comment": "智能体标识"}]
-        return [{"table_comment": "自定义智能体表"}]
-
-    monkeypatch.setattr(server.jdbc, "query", fake_query)
     result = _tool("describe_table", "FACT_SALES", "ANALYTICS")
 
-    assert calls[0][1] == ("analytics", "fact_sales")
     assert result["schema"] == "analytics"
     assert result["table"] == "fact_sales"
     assert result["table_comment"] == "自定义智能体表"
     assert result["columns"][0]["comment"] == "智能体标识"
-    assert "pg_description" in calls[0][0]
-    assert calls[0][2]["statement_timeout_ms"] == 9000
+    assert result["comment_completed"] is True and result["incomplete"] is False
+    # Phase 1 is the column list only: no catalog join, no comment lookup.
+    phase1 = db.calls[0]
+    assert "information_schema.columns" in phase1["sql"]
+    assert "pg_description" not in phase1["sql"]
+    assert "col_description" not in phase1["sql"]
+    assert phase1["params"] == ("analytics", "fact_sales")
+    assert phase1["kwargs"]["statement_timeout_ms"] == 10000
+    assert "col_description" in db.calls[1]["sql"]
+
+
+def test_describe_table_batches_column_comments(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    columns = [{"column_name": "c%03d" % index, "data_type": "text",
+                "is_nullable": "YES", "ordinal_position": str(index + 1)}
+               for index in range(450)]
+    db = MetadataDB(columns=columns,
+                    comments={"c000": "第一列", "c449": "最后一列"})
+    monkeypatch.setattr(server.jdbc, "query", db)
+
+    result = _tool("describe_table", "fact_sales", "analytics")
+
+    assert result["count"] == 450
+    assert result["columns"][0]["comment"] == "第一列"
+    assert result["columns"][-1]["comment"] == "最后一列"
+    assert result["comment_incomplete"] is False
+    batches = db.sql_calls("col_description")
+    assert [len(call["params"]) - 1 for call in batches] == [200, 200, 50]
+    assert all(call["params"][:1] == ("analytics.fact_sales",) for call in batches)
+    assert all("JOIN" not in call["sql"] for call in batches)
+    assert all(call["kwargs"]["statement_timeout_ms"] == 10000 for call in batches)
+
+
+def test_describe_table_comment_timeout_keeps_the_columns(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    db = MetadataDB(columns=[{"column_name": "id", "data_type": "integer",
+                              "is_nullable": "NO", "ordinal_position": "1"},
+                             {"column_name": "name", "data_type": "text",
+                              "is_nullable": "YES", "ordinal_position": "2"}],
+                    fail={"col_description": RuntimeError(METADATA_TIMEOUT)})
+    monkeypatch.setattr(server.jdbc, "query", db)
+
+    result = _tool("describe_table", "fact_sales", "analytics")
+
+    assert result["ok"] is True
+    assert result["count"] == 2
+    assert [row["column_name"] for row in result["columns"]] == ["id", "name"]
+    assert [row["comment"] for row in result["columns"]] == ["", ""]
+    assert result["comment_incomplete"] is True
+    assert result["comment_completed"] is False
+    assert result["incomplete"] is True
+    assert result["table_comment"] == ""
+    entry = result["timeouts"][0]
+    assert entry["stage"] == "column_comment" and entry["table"] == "fact_sales"
+    assert entry["reason"] == "statement_timeout"
+    assert entry["columns"] == ["id", "name"]
+
+
+def test_describe_table_comment_falls_back_to_pg_description(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    db = MetadataDB(columns=[{"column_name": "id", "data_type": "integer",
+                              "is_nullable": "NO", "ordinal_position": "1"}],
+                    comments={"id": "主键"},
+                    fail={"col_description": "function col_description does not exist"})
+    monkeypatch.setattr(server.jdbc, "query", db)
+
+    result = _tool("describe_table", "fact_sales", "analytics")
+
+    assert result["columns"][0]["comment"] == "主键"
+    assert result["comment_completed"] is True and result["incomplete"] is False
+    assert db.sql_calls("pg_description")
+
+
+def test_describe_table_reports_a_comment_error_without_failing(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    db = MetadataDB(columns=[{"column_name": "id", "data_type": "integer",
+                              "is_nullable": "NO", "ordinal_position": "1"}],
+                    fail={"col_description": "permission denied for pg_attribute",
+                          "pg_description": "permission denied for pg_description"})
+    monkeypatch.setattr(server.jdbc, "query", db)
+
+    result = _tool("describe_table", "fact_sales", "analytics")
+
+    assert result["ok"] is True and result["count"] == 1
+    assert result["comment_completed"] is False
+    assert "permission denied" in result["comment_error"]
+    assert result["timeouts"] == []
+
+
+def test_describe_table_column_query_timeout_is_reported(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    db = MetadataDB(fail={"information_schema.columns": RuntimeError(METADATA_TIMEOUT)})
+    monkeypatch.setattr(server.jdbc, "query", db)
+
+    with pytest.raises(ValueError, match="METADATA_TIMEOUT"):
+        _tool("describe_table", "fact_sales", "analytics")
 
 
 def test_describe_table_uses_bound_parameters(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
-    calls = []
+    db = MetadataDB()
+    monkeypatch.setattr(server.jdbc, "query", db)
 
-    def fake_query(sql, params=(), **kwargs):
-        calls.append((sql, params))
-        return [{"column_name": "id", "data_type": "integer",
-                 "is_nullable": "NO", "ordinal_position": "1"}]
-
-    monkeypatch.setattr(server.jdbc, "query", fake_query)
     result = _tool("describe_table", "fact_sales", "analytics")
-
-    column_calls = [call for call in calls if "information_schema.columns" in call[0]]
-    assert column_calls[0][1] == ("analytics", "fact_sales")
+    column_calls = db.sql_calls("information_schema.columns")
+    assert column_calls[0]["params"] == ("analytics", "fact_sales")
     assert result["count"] == 1
     assert result["columns"][0]["column_name"] == "id"
     assert result["table_comment"] == ""
+
     _tool("describe_table", "events")
-    column_calls = [call for call in calls if "information_schema.columns" in call[0]]
-    assert column_calls[1][1] == ("diag", "events")
+    column_calls = db.sql_calls("information_schema.columns")
+    assert column_calls[1]["params"] == ("diag", "events")
     with pytest.raises(ValueError, match="简单标识符"):
         _tool("describe_table", "orders;drop")
 
@@ -926,6 +1275,57 @@ def test_jdbc_query_applies_search_path_and_statement_timeout(monkeypatch, tmp_p
 
 
 
+def test_jdbc_connection_url_carries_the_socket_timeout(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    config = jdbc.load_config()
+    assert jdbc.connection_url(config) == "jdbc:postgresql://dws.example:5544/warehouse"
+    assert jdbc.connection_url(config, 13) == (
+        "jdbc:postgresql://dws.example:5544/warehouse?socketTimeout=13")
+    with pytest.raises(ValueError, match="正整数"):
+        jdbc.connection_url(config, 0)
+
+
+def test_jdbc_query_passes_the_socket_timeout_to_the_driver(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    urls = []
+    inner = _connector([], [(1,)])
+
+    def connector(driver, url, credentials, jars):
+        urls.append(url)
+        return inner(driver, url, credentials, jars)
+
+    jdbc.query("SELECT 1", connector=connector, statement_timeout_ms=1000,
+               socket_timeout_seconds=17)
+    jdbc.query("SELECT 1", connector=connector)
+    assert urls == ["jdbc:postgresql://dws.example:5544/warehouse?socketTimeout=17",
+                    "jdbc:postgresql://dws.example:5544/warehouse"]
+
+
+def test_run_select_statement_timeout_is_capped_by_the_request_deadline(monkeypatch, tmp_path):
+    """A 150 s policy statement timeout is still bounded by the 30 s request."""
+    _configure(monkeypatch, tmp_path)
+    server.configure_policy(_write_policy(
+        tmp_path, limits={"max_rows": 200, "max_rows_hard": 500,
+                          "statement_timeout_ms": 150000}))
+    seen = []
+
+    def fake_explain(sql, search_path=None, statement_timeout_ms=None):
+        seen.append(statement_timeout_ms)
+        return _plan(("diag", "events"))
+
+    def fake_query(sql, params=(), **kwargs):
+        seen.append(kwargs.get("statement_timeout_ms"))
+        return []
+
+    monkeypatch.setattr(server.jdbc, "explain", fake_explain)
+    monkeypatch.setattr(server.jdbc, "query", fake_query)
+
+    _tool("run_select", "SELECT * FROM diag.events")
+
+    assert len(seen) == 2
+    assert all(25000 < value <= 30000 for value in seen), seen
+
+
 def test_jdbc_explain_returns_parsed_plan(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
     events = []
@@ -991,11 +1391,46 @@ def _call(base, name, arguments, headers=None):
     return payload["result"]["isError"], json.loads(payload["result"]["content"][0]["text"])
 
 
+def test_http_handler_caps_socket_operations_at_the_request_deadline():
+    """No blocking socket call may outlive the 30 s request deadline."""
+    assert server.HTTP_SOCKET_TIMEOUT_SECONDS == server.REQUEST_DEADLINE_MS / 1000.0
+    assert server.Handler.timeout == 30
+    assert server.Handler.timeout <= server.REQUEST_DEADLINE_MS / 1000.0
+
+
+def test_idle_connection_is_closed_once_the_socket_timeout_expires(monkeypatch,
+                                                                  tmp_path):
+    """The timeout really reaches the socket: an idle client is dropped.
+
+    Uses a 0.3 s handler instead of the real 30 s so the test stays fast; the
+    mechanism (``StreamRequestHandler.setup`` -> ``connection.settimeout`` ->
+    ``handle_one_request`` closing the connection) is the same one the 30 s
+    value relies on.
+    """
+    _configure(monkeypatch, tmp_path)
+
+    class ShortTimeoutHandler(server.Handler):
+        timeout = 0.3
+
+    httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), ShortTimeoutHandler)
+    thread = threading.Thread(target=httpd.serve_forever)
+    thread.start()
+    started = time.monotonic()
+    try:
+        with socket.create_connection(httpd.server_address, timeout=5) as conn:
+            conn.settimeout(5)
+            # Nothing is ever sent: the server must give up by itself.
+            assert conn.recv(1) == b""
+        elapsed = time.monotonic() - started
+        assert elapsed < 2, "idle connection survived %.2f s" % elapsed
+    finally:
+        _stop(httpd, thread)
+
+
 def test_http_mcp_health_tools_and_call(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
-    monkeypatch.setattr(server.jdbc, "query", lambda sql, params=(), **kwargs: [
-        {"schema_name": "analytics", "table_name": "fact_sales", "table_type": "BASE TABLE"},
-    ])
+    monkeypatch.setattr(server.jdbc, "query",
+                        MetadataDB(tables={"analytics": ["fact_sales"]}))
     httpd, thread, base = _serve()
     try:
         with urllib.request.urlopen(base + "/health", timeout=3) as response:
@@ -1009,6 +1444,9 @@ def test_http_mcp_health_tools_and_call(monkeypatch, tmp_path):
             assert health["dynamic_policy_count"] == 0
             assert health["ticket_enabled"] is False
             assert health["context_header_enabled"] is False
+            assert health["request_deadline_ms"] == 30000
+            # The socket cap is the same 30 s, exposed for operators.
+            assert health["http_socket_timeout_ms"] == 30000
             assert not any("secret" in key for key in health)
 
         status, listed = _post(base, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
@@ -1180,27 +1618,27 @@ def test_ticket_switches_list_tables_and_describe_to_the_dynamic_policy(monkeypa
     _configure(monkeypatch, tmp_path)
     _enable_phase2(monkeypatch, tmp_path)
     ticket = _issue()["ticket"]
-    calls, fake_query = _recording_query([
-        {"schema_name": "public", "table_name": "custom_agents", "table_type": "BASE TABLE"},
-        {"schema_name": "diag", "table_name": "events", "table_type": "VIEW"},
-    ])
-    monkeypatch.setattr(server.jdbc, "query", fake_query)
+    db = MetadataDB(tables={"analytics": ["fact_sales"],
+                            "diag": ["events", "secret"],
+                            "public": ["custom_agents"]})
+    monkeypatch.setattr(server.jdbc, "query", db)
 
     fixed = _tool("list_tables", )
-    assert [row["table_name"] for row in fixed["tables"]] == ["events"]
+    assert [row["table_name"] for row in fixed["tables"]] == ["fact_sales", "events"]
+    assert [call["params"][0] for call in db.calls] == ["analytics", "diag"]
     dynamic = _tool("list_tables", ticket=ticket, context=SUBJECT)
     assert [row["table_name"] for row in dynamic["tables"]] == ["custom_agents"]
-    assert calls[0]["params"] == ("analytics", "fact_sales", "diag", "diag",
-                                  "secret", 501, 0)
-    assert calls[1]["params"] == ("public", "custom_agents", 501, 0)
+    assert db.calls[-1]["params"] == ("public", "custom_agents")
+    assert "table_name = ?" in db.calls[-1]["sql"]
 
-    columns, fake_columns = _recording_query([
+    columns_db = MetadataDB(columns=[
         {"column_name": "id", "data_type": "text", "is_nullable": "NO",
          "ordinal_position": "1"}])
-    monkeypatch.setattr(server.jdbc, "query", fake_columns)
+    monkeypatch.setattr(server.jdbc, "query", columns_db)
     described = _tool("describe_table", "custom_agents", ticket=ticket, context=SUBJECT)
     assert described["schema"] == "public"  # dynamic default_schema, not the fixed "diag"
-    assert columns[0]["params"] == ("public", "custom_agents")
+    assert columns_db.sql_calls("information_schema.columns")[0]["params"] == (
+        "public", "custom_agents")
     with pytest.raises(ValueError, match="TABLE_OUT_OF_SCOPE"):
         _tool("describe_table", "custom_agents", "public")
 
@@ -1319,9 +1757,8 @@ def test_missing_or_broken_dynamic_policy_keeps_the_fixed_policy(monkeypatch, tm
     monkeypatch.setenv("DSDF_CONTEXT_SECRET", CONTEXT_SECRET)
     monkeypatch.setenv("DSDF_TICKET_SECRET", TICKET_SECRET)
     server.configure_security()
-    monkeypatch.setattr(server.jdbc, "query", lambda *a, **k: [
-        {"schema_name": "analytics", "table_name": "fact_sales",
-         "table_type": "BASE TABLE"}])
+    monkeypatch.setattr(server.jdbc, "query",
+                        MetadataDB(tables={"analytics": ["fact_sales"]}))
 
     registry = server.configure_dynamic_policies(tmp_path / "missing.json")
     assert registry.configured is False and registry.count == 0
@@ -1464,8 +1901,7 @@ def test_ticket_request_and_use_through_tool_arguments(monkeypatch, tmp_path, ca
 def test_fixed_policy_tool_call_needs_only_the_api_key(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
     _enable_phase2(monkeypatch, tmp_path)
-    monkeypatch.setattr(server.jdbc, "query", lambda sql, params=(), **kwargs: [
-        {"schema_name": "diag", "table_name": "events", "table_type": "VIEW"}])
+    monkeypatch.setattr(server.jdbc, "query", MetadataDB(tables={"diag": ["events"]}))
 
     fixed = server.call_tool("list_tables", {"api_key": API_KEY})
     assert [row["table_name"] for row in fixed["tables"]] == ["events"]
@@ -1481,10 +1917,9 @@ def test_fixed_policy_tool_call_needs_only_the_api_key(monkeypatch, tmp_path):
 def test_http_api_key_and_context_can_come_from_tool_arguments(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
     _enable_phase2(monkeypatch, tmp_path)
-    monkeypatch.setattr(server.jdbc, "query", lambda sql, params=(), **kwargs: [
-        {"schema_name": "public", "table_name": "custom_agents",
-         "table_type": "BASE TABLE"},
-        {"schema_name": "diag", "table_name": "events", "table_type": "VIEW"}])
+    monkeypatch.setattr(server.jdbc, "query",
+                        MetadataDB(tables={"diag": ["events"],
+                                           "public": ["custom_agents"]}))
     httpd, thread, base = _serve()
     try:
         # No header at all: the arguments carry both credential and subject.

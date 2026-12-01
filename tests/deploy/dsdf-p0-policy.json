@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "comment": "P0 metadata acceptance: 3 exact tables + one schema.* wildcard, plus a denied table inside the wildcard schema. statement_timeout_ms is deliberately 150000 ms to prove that metadata queries are capped at 10 s independently of the policy.",
+  "default_schema": "diag",
+  "allow": [
+    "diag.agent_turn_fact",
+    "diag.tool_dimension",
+    "diag.tool_problem_dimension",
+    "public.*"
+  ],
+  "deny": [
+    "public.custom_agents"
+  ],
+  "limits": {
+    "max_rows": 200,
+    "max_rows_hard": 1000,
+    "statement_timeout_ms": 150000
+  },
+  "sql": {
+    "deny_schemas": ["pg_catalog", "information_schema"]
+  }
+}
