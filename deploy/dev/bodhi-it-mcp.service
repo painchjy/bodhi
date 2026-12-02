@@ -1,12 +1,14 @@
 [Unit]
-Description=IT platform MCP (reference implementation for intranet systems)
+Description=IT platform MCP dev (8770)
 After=network-online.target
 
 [Service]
 Type=simple
 WorkingDirectory=/mnt/c/Users/PHJY/source/bodhi2
-EnvironmentFile=/mnt/c/Users/PHJY/source/bodhi2/.env
-ExecStart=/usr/bin/python3 tools/it-platform/server.py --host 0.0.0.0 --port 8770
+# This service is file-backed and needs no database/API-key .env.
+Environment=BODHI_EXT_ROOT=/mnt/c/Users/PHJY/source/bodhi2/state/ext
+Environment=BODHI_EXT_SEED=/mnt/c/Users/PHJY/source/bodhi2/deploy/mock-ext
+ExecStart=/usr/bin/python3 /mnt/c/Users/PHJY/source/bodhi2/tools/it-platform/server.py --host 0.0.0.0 --port 8770
 Restart=always
 RestartSec=5
 StandardOutput=append:/var/log/bodhi-it-mcp.log

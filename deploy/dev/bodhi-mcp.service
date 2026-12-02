@@ -1,0 +1,20 @@
+[Unit]
+Description=bodhi-mcp dev (8765)
+After=network-online.target docker.service
+Wants=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/mnt/c/Users/PHJY/source/bodhi2
+# Optional: local overrides may be absent; DB credentials can come from
+# BODHI_WEKNORA_DIR/.env below.  A missing .env must not block startup.
+EnvironmentFile=-/mnt/c/Users/PHJY/source/bodhi2/.env
+Environment=BODHI_WEKNORA_DIR=/mnt/c/Users/PHJY/source/WeKnora
+ExecStart=/opt/bodhi-venv/bin/python3 /mnt/c/Users/PHJY/source/bodhi2/tools/bodhi-mcp/server.py --host 0.0.0.0 --port 8765
+Restart=always
+RestartSec=5
+StandardOutput=append:/var/log/bodhi-mcp.log
+StandardError=append:/var/log/bodhi-mcp.err.log
+
+[Install]
+WantedBy=multi-user.target

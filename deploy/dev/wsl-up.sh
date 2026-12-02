@@ -117,6 +117,14 @@ do_up() {
   done
 
   step "4/6 本体 / 外部接口 MCP 服务（systemd，两个并列）"
+  # systemd 不会自动读取仓库里的 deploy/dev/*.service；必须刷新到 /etc，
+  # 否则旧路径/旧 EnvironmentFile 会一直覆盖仓库修正。
+  for s in bodhi-mcp.service bodhi-it-mcp.service; do
+    $SUDO install -m 0644 "$BODHI/deploy/dev/$s" "/etc/systemd/system/$s"
+  done
+  # 旧 drop-in 强制引用不存在的 .env；新 unit 已改为可选 EnvironmentFile。
+  $SUDO rm -f /etc/systemd/system/bodhi-mcp.service.d/env.conf
+  $SUDO systemctl daemon-reload
   for s in bodhi-mcp.service bodhi-it-mcp.service; do
     SCTL enable "$s" >/dev/null 2>&1 || echo "  ! $s enable 需要 root（见 deploy/bodhi-ops.sudoers）"
     if SCTL restart "$s" 2>/dev/null; then
