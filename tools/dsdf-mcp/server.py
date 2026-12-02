@@ -27,7 +27,7 @@ from dynamic_policy import DynamicPolicyError, DynamicPolicyRegistry
 from policy import DEFAULT_DENY_FUNCTIONS, DEFAULT_POLICY_FILE, Policy, PolicyError, load_policy
 
 SERVER_NAME = "dsdf-mcp"
-SERVER_VERSION = "0.7.0"
+SERVER_VERSION = "0.7.1"
 PROTOCOL = "2024-11-05"
 DEFAULT_PORT = 8772
 DEFAULT_TICKET_MAX_TTL = 900
@@ -38,20 +38,39 @@ HARD_DENY_FUNCTIONS = DEFAULT_DENY_FUNCTIONS
 HARD_MAX_ROWS = 1000
 DEFAULT_LIST_LIMIT = 500
 HARD_LIST_LIMIT = 2000
-# P0 metadata budget.  One metadata query never runs longer than 10 s and a
-# whole tool call never longer than 30 s, whatever ``limits.statement_timeout_ms``
-# the fixed or dynamic policy asks for.  The budget is enforced three times:
+# P0 metadata budget.  One metadata query never runs longer than
+# ``METADATA_QUERY_TIMEOUT_MS`` and a whole tool call never longer than
+# ``REQUEST_DEADLINE_MS``, whatever ``limits.statement_timeout_ms`` the fixed or
+# dynamic policy asks for.  The budget is enforced three times:
 #   1. ``SET LOCAL statement_timeout`` (server side cancel),
 #   2. the JDBC ``socketTimeout`` connection property (client side abort),
 #   3. this module stops issuing further queries once the budget is spent.
-METADATA_QUERY_TIMEOUT_MS = 10000
-REQUEST_DEADLINE_MS = 30000
+# All three values are startup parameters, see :func:`configure_limits`:
+#   DSDF_METADATA_QUERY_TIMEOUT_MS (default 10000, 500..300000)
+#   DSDF_REQUEST_DEADLINE_MS       (default 30000, 1000..600000)
+#   DSDF_HTTP_SOCKET_TIMEOUT_MS    (default 30000, 1000..600000)
+DEFAULT_METADATA_QUERY_TIMEOUT_MS = 10000
+DEFAULT_REQUEST_DEADLINE_MS = 30000
+DEFAULT_HTTP_SOCKET_TIMEOUT_MS = 30000
+# A metadata query under 0.5 s cannot finish on a large catalog, and a request
+# budget over 10 min defeats the point of bounding an HTTP call.
+MIN_METADATA_QUERY_TIMEOUT_MS = 500
+MAX_METADATA_QUERY_TIMEOUT_MS = 300000
+MIN_REQUEST_DEADLINE_MS = 1000
+MAX_REQUEST_DEADLINE_MS = 600000
+MIN_HTTP_SOCKET_TIMEOUT_MS = 1000
+MAX_HTTP_SOCKET_TIMEOUT_MS = 600000
+# Effective values; ``configure_limits`` replaces them from the environment at
+# startup, so ``/health`` and the tool results always show what really runs.
+METADATA_QUERY_TIMEOUT_MS = DEFAULT_METADATA_QUERY_TIMEOUT_MS
+REQUEST_DEADLINE_MS = DEFAULT_REQUEST_DEADLINE_MS
+HTTP_SOCKET_TIMEOUT_MS = DEFAULT_HTTP_SOCKET_TIMEOUT_MS
 # The budget above only covers query execution.  A single blocking socket
 # operation of one HTTP request (request line, body read, response write) is
-# capped at the same 30 s, so a half-open connection, an idle keep-alive client
+# capped at the same value, so a half-open connection, an idle keep-alive client
 # or a client that stops reading the response can never pin a
 # ThreadingHTTPServer thread forever.
-HTTP_SOCKET_TIMEOUT_SECONDS = REQUEST_DEADLINE_MS / 1000.0
+HTTP_SOCKET_TIMEOUT_SECONDS = HTTP_SOCKET_TIMEOUT_MS / 1000.0
 # Exact policy tables are looked up in batches of this size; a timed out batch
 # is bisected until a single table name fails, so one slow table cannot hide the
 # rest of the schema.
@@ -393,6 +412,89 @@ def _contains_like(value: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _env_positive_int(env: Mapping[str, str], name: str, default: int,
+                      minimum: int, maximum: int) -> tuple[int, list[str]]:
+    """Read one positive-integer budget parameter and clamp it to its bounds.
+
+    An empty value means "use the default".  A non-integer or non-positive value
+    is a startup error (fail closed, like a broken policy file) instead of a
+    silent fallback, so a typo cannot make /health lie about the budget.
+    """
+    raw = str(env.get(name, "") or "").strip()
+    if not raw:
+        return int(default), []
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError("%s 必须是正整数：%r" % (name, raw)) from exc
+    if value <= 0:
+        raise ValueError("%s 必须是正整数：%r" % (name, raw))
+    if value < minimum:
+        return minimum, ["%s=%d 小于下限，按 %d 生效" % (name, value, minimum)]
+    if value > maximum:
+        return maximum, ["%s=%d 大于上限，按 %d 生效" % (name, value, maximum)]
+    return value, []
+
+
+def configure_limits(environ: Mapping[str, str] | None = None) -> dict:
+    """Read the P0 budget parameters and keep them internally consistent.
+
+    * ``DSDF_METADATA_QUERY_TIMEOUT_MS`` — one metadata query (default 10000);
+    * ``DSDF_REQUEST_DEADLINE_MS`` — one tool call / HTTP request (default 30000);
+    * ``DSDF_HTTP_SOCKET_TIMEOUT_MS`` — one blocking socket operation (default
+      30000).
+
+    Invariants enforced here, never left to the caller:
+
+    * a non-positive / non-integer value fails startup (``ValueError``);
+    * out-of-range values are clamped to the documented bounds;
+    * ``metadata_timeout_ms <= request_deadline_ms`` — a larger metadata value is
+      truncated to the request deadline, so ``/health`` can never advertise an
+      inconsistent 100000/30000 pair;
+    * ``http_socket_timeout_ms >= request_deadline_ms`` — the single socket call
+      that writes a slow (but valid) response must not be cut short, so a smaller
+      configured value is raised to the request deadline.
+
+    Every adjustment is returned in ``adjustments`` so ``main`` can log it.
+    """
+    global METADATA_QUERY_TIMEOUT_MS, REQUEST_DEADLINE_MS
+    global HTTP_SOCKET_TIMEOUT_MS, HTTP_SOCKET_TIMEOUT_SECONDS
+    env = os.environ if environ is None else environ
+    notes: list[str] = []
+    metadata, extra = _env_positive_int(env, "DSDF_METADATA_QUERY_TIMEOUT_MS",
+                                        DEFAULT_METADATA_QUERY_TIMEOUT_MS,
+                                        MIN_METADATA_QUERY_TIMEOUT_MS,
+                                        MAX_METADATA_QUERY_TIMEOUT_MS)
+    notes.extend(extra)
+    deadline, extra = _env_positive_int(env, "DSDF_REQUEST_DEADLINE_MS",
+                                        DEFAULT_REQUEST_DEADLINE_MS,
+                                        MIN_REQUEST_DEADLINE_MS,
+                                        MAX_REQUEST_DEADLINE_MS)
+    notes.extend(extra)
+    socket_ms, extra = _env_positive_int(env, "DSDF_HTTP_SOCKET_TIMEOUT_MS",
+                                         DEFAULT_HTTP_SOCKET_TIMEOUT_MS,
+                                         MIN_HTTP_SOCKET_TIMEOUT_MS,
+                                         MAX_HTTP_SOCKET_TIMEOUT_MS)
+    notes.extend(extra)
+    if metadata > deadline:
+        notes.append("DSDF_METADATA_QUERY_TIMEOUT_MS=%d 超过 DSDF_REQUEST_DEADLINE_MS=%d，"
+                     "按 %d 截断" % (metadata, deadline, deadline))
+        metadata = deadline
+    if socket_ms < deadline:
+        notes.append("DSDF_HTTP_SOCKET_TIMEOUT_MS=%d 小于 DSDF_REQUEST_DEADLINE_MS=%d，"
+                     "按 %d 提升以避免正常响应被提前截断" % (socket_ms, deadline, deadline))
+        socket_ms = deadline
+    METADATA_QUERY_TIMEOUT_MS = metadata
+    REQUEST_DEADLINE_MS = deadline
+    HTTP_SOCKET_TIMEOUT_MS = socket_ms
+    HTTP_SOCKET_TIMEOUT_SECONDS = socket_ms / 1000.0
+    Handler.timeout = HTTP_SOCKET_TIMEOUT_SECONDS
+    _refresh_tool_descriptions()
+    return {"metadata_timeout_ms": metadata, "request_deadline_ms": deadline,
+            "http_socket_timeout_ms": socket_ms, "adjustments": notes}
+
+
+
 class _BudgetExhausted(RuntimeError):
     """No time left in the 30 s request budget for another metadata query."""
 
@@ -407,8 +509,9 @@ class RequestBudget:
     30 s are gone, which is what keeps the HTTP response bounded.
     """
 
-    def __init__(self, total_ms: int = REQUEST_DEADLINE_MS) -> None:
-        self.total_ms = max(1, int(total_ms))
+    def __init__(self, total_ms: int | None = None) -> None:
+        self.total_ms = max(1, int(total_ms if total_ms is not None
+                                   else REQUEST_DEADLINE_MS))
         self.started = time.monotonic()
 
     @property
@@ -419,9 +522,10 @@ class RequestBudget:
     def remaining_ms(self) -> int:
         return max(0, self.total_ms - self.elapsed_ms)
 
-    def query_timeout_ms(self, cap_ms: int = METADATA_QUERY_TIMEOUT_MS) -> int:
+    def query_timeout_ms(self, cap_ms: int | None = None) -> int:
         """Per-query timeout: the cap, never more than what is left."""
-        return max(0, min(int(cap_ms), self.remaining_ms))
+        cap = int(cap_ms if cap_ms is not None else METADATA_QUERY_TIMEOUT_MS)
+        return max(0, min(cap, self.remaining_ms))
 
     def socket_timeout_seconds(self) -> int:
         """JDBC socketTimeout: a few seconds past the last possible statement."""
@@ -438,14 +542,15 @@ def _timeout_reason(exc: Any) -> str:
 
 
 def _timeout_entry(stage: str, schema: str = "", reason: str = "",
-                   timeout_ms: int = METADATA_QUERY_TIMEOUT_MS,
+                   timeout_ms: int | None = None,
                    tables: Any = (), table_range: Any = None,
                    columns: Any = (), offset: int | None = None,
                    table: str = "") -> dict:
     """One machine-readable ``timeouts[]`` entry (schema/table/column range)."""
     entry: dict[str, Any] = {"stage": stage, "schema": schema,
                              "reason": reason or "timeout",
-                             "timeout_ms": int(timeout_ms)}
+                             "timeout_ms": int(timeout_ms if timeout_ms is not None
+                                               else METADATA_QUERY_TIMEOUT_MS)}
     if table:
         entry["table"] = table
     if tables:
@@ -835,40 +940,94 @@ _COLUMN_SQL = (
     "WHERE c.table_schema = ? AND c.table_name = ? "
     "ORDER BY c.ordinal_position")
 
+# Comments are read through one relation OID, resolved once per describe_table
+# call.  ``to_regclass()`` is deliberately not used: Huawei GaussDB(DWS) does not
+# implement it, and the varchar parameter JPype sends cannot be compared with an
+# oid without a cast.  The OID therefore travels as a validated integer literal
+# (``attrelid = <oid>``), which also keeps the (attrelid, attnum) index usable.
+_TABLE_OID_SQL = (
+    "SELECT c.oid AS table_oid "
+    "FROM pg_catalog.pg_class c "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = ? AND c.relname = ?")
+
+# pg_class's own OID, resolved without a regclass cast for engines that cannot
+# parse ``'pg_catalog.pg_class'::regclass``; used only on the fallback paths.
+_PG_CLASS_OID_SQL = (
+    "(SELECT c.oid FROM pg_catalog.pg_class c "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = 'pg_catalog' AND c.relname = 'pg_class')")
+
 # Column comments: one single-table pg_attribute lookup, 200 names per batch.
-# to_regclass() resolves schema.table once, so the huge pg_class/pg_namespace
-# catalogs are not joined on every comment batch.
 _COLUMN_COMMENT_SQL = (
     "SELECT a.attname AS column_name, "
     "COALESCE(col_description(a.attrelid, a.attnum), '') AS comment "
     "FROM pg_catalog.pg_attribute a "
-    "WHERE a.attrelid = to_regclass(?) AND a.attnum > 0 "
+    "WHERE a.attrelid = %d AND a.attnum > 0 "
     "AND NOT a.attisdropped AND a.attname IN (%s)")
 
 # Fallback for engines without col_description(): one pg_attribute row plus one
-# pg_description lookup; not the normal path, but still scoped to one relation.
+# pg_description lookup per column; not the normal path, still one relation, and
+# no regclass cast.
 _COLUMN_COMMENT_FALLBACK_SQL = (
     "SELECT a.attname AS column_name, COALESCE(d.description, '') AS comment "
     "FROM pg_catalog.pg_attribute a "
     "LEFT JOIN pg_catalog.pg_description d ON d.objoid = a.attrelid "
-    "AND d.objsubid = a.attnum AND d.classoid = 'pg_catalog.pg_class'::regclass "
-    "WHERE a.attrelid = to_regclass(?) AND a.attnum > 0 "
+    "AND d.objsubid = a.attnum AND d.classoid = " + _PG_CLASS_OID_SQL + " "
+    "WHERE a.attrelid = %d AND a.attnum > 0 "
     "AND NOT a.attisdropped AND a.attname IN (%s)")
 
+# Table comment: relcomment is the pg_description row with objsubid = 0.
 _TABLE_COMMENT_SQL = (
-    "SELECT COALESCE(obj_description(to_regclass(?), 'pg_class'), '') "
-    "AS table_comment")
+    "SELECT COALESCE(d.description, '') AS table_comment "
+    "FROM pg_catalog.pg_description d "
+    "WHERE d.objoid = %d AND d.objsubid = 0 "
+    "AND d.classoid = 'pg_catalog.pg_class'::regclass")
+
+_TABLE_COMMENT_FALLBACK_SQL = (
+    "SELECT COALESCE(d.description, '') AS table_comment "
+    "FROM pg_catalog.pg_description d "
+    "WHERE d.objoid = %d AND d.objsubid = 0 "
+    "AND d.classoid = " + _PG_CLASS_OID_SQL)
 
 
-def _comment_batch(sql: str, schema: str, table: str,
-                   batch: tuple[str, ...], budget: RequestBudget) -> list[dict]:
-    """One comment batch for one table; the caller handles timeouts."""
-    params: list = ["%s.%s" % (schema, table), *batch]
-    statement = sql % ", ".join("?" for _ in batch)
-    return _metadata_query(statement, params, budget)
+def _resolve_table_oid(schema: str, table: str,
+                       budget: RequestBudget) -> tuple[int, list[dict], str]:
+    """Resolve one relation OID; the only ``pg_class`` lookup of the call.
+
+    Returns ``(oid, timeouts, error)``.  ``oid`` is 0 when the comments cannot be
+    read at all; ``error`` is a short operator-facing message (never SQL) and
+    only ever degrades the comment part of ``describe_table``.
+    """
+    try:
+        rows = _metadata_query(_TABLE_OID_SQL, (schema, table), budget)
+    except _BudgetExhausted:
+        return 0, [_timeout_entry("table_oid", schema, "metadata_budget_exhausted",
+                                  timeout_ms=0, table=table)], ""
+    except Exception as exc:  # noqa: BLE001
+        reason = _timeout_reason(exc)
+        if reason:
+            return 0, [_timeout_entry("table_oid", schema, reason,
+                                      table=table)], ""
+        return 0, [], jdbc.sanitize(exc)
+    for row in rows:
+        value = str(row.get("table_oid") or "").strip()
+        # Only a catalog-generated decimal OID is accepted: it is inlined into
+        # the comment SQL as an integer literal.
+        if value.isdigit() and 0 < int(value) <= 0xFFFFFFFF:
+            return int(value), [], ""
+    return 0, [], "pg_class 中找不到 %s.%s 的 OID，已跳过注释" % (schema, table)
 
 
-def _column_comments(schema: str, table: str, names: tuple[str, ...],
+
+def _comment_batch(sql: str, oid: int, batch: tuple[str, ...],
+                   budget: RequestBudget) -> list[dict]:
+    """One comment batch for one relation OID; the caller handles timeouts."""
+    statement = sql % (int(oid), ", ".join("?" for _ in batch))
+    return _metadata_query(statement, tuple(batch), budget)
+
+
+def _column_comments(oid: int, schema: str, table: str, names: tuple[str, ...],
                      budget: RequestBudget
                      ) -> tuple[dict[str, str], list[dict], list[str]]:
     """Best-effort column comments: a failed batch never fails ``describe``.
@@ -882,7 +1041,7 @@ def _column_comments(schema: str, table: str, names: tuple[str, ...],
     errors: list[str] = []
     for batch in _chunks(names, COMMENT_COLUMN_BATCH):
         try:
-            rows = _comment_batch(_COLUMN_COMMENT_SQL, schema, table, batch, budget)
+            rows = _comment_batch(_COLUMN_COMMENT_SQL, oid, batch, budget)
         except _BudgetExhausted:
             timeouts.append(_timeout_entry("column_comment", schema,
                                            "metadata_budget_exhausted",
@@ -896,8 +1055,8 @@ def _column_comments(schema: str, table: str, names: tuple[str, ...],
                                                table=table, columns=batch))
                 continue
             try:
-                rows = _comment_batch(_COLUMN_COMMENT_FALLBACK_SQL, schema, table,
-                                      batch, budget)
+                rows = _comment_batch(_COLUMN_COMMENT_FALLBACK_SQL, oid, batch,
+                                      budget)
             except _BudgetExhausted:
                 timeouts.append(_timeout_entry("column_comment", schema,
                                                "metadata_budget_exhausted",
@@ -920,11 +1079,15 @@ def _column_comments(schema: str, table: str, names: tuple[str, ...],
     return found, timeouts, errors
 
 
-def _table_comment(schema: str, table: str,
+def _table_comment(oid: int, schema: str, table: str,
                    budget: RequestBudget) -> tuple[str, list[dict], str]:
-    """Best-effort table comment; a timeout only marks the comment incomplete."""
+    """Best-effort table comment; a timeout only marks the comment incomplete.
+
+    A non-timeout error is retried once without a ``regclass`` cast, because that
+    cast is the one engine-specific piece left in the statement.
+    """
     try:
-        rows = _metadata_query(_TABLE_COMMENT_SQL, ("%s.%s" % (schema, table),), budget)
+        rows = _metadata_query(_TABLE_COMMENT_SQL % int(oid), (), budget)
     except _BudgetExhausted:
         return "", [_timeout_entry("table_comment", schema,
                                    "metadata_budget_exhausted", timeout_ms=0,
@@ -934,7 +1097,19 @@ def _table_comment(schema: str, table: str,
         if reason:
             return "", [_timeout_entry("table_comment", schema, reason,
                                        table=table)], ""
-        return "", [], jdbc.sanitize(exc)
+        try:
+            rows = _metadata_query(_TABLE_COMMENT_FALLBACK_SQL % int(oid), (),
+                                   budget)
+        except _BudgetExhausted:
+            return "", [_timeout_entry("table_comment", schema,
+                                       "metadata_budget_exhausted", timeout_ms=0,
+                                       table=table)], ""
+        except Exception as fallback_exc:  # noqa: BLE001
+            reason = _timeout_reason(fallback_exc)
+            if reason:
+                return "", [_timeout_entry("table_comment", schema, reason,
+                                           table=table)], ""
+            return "", [], jdbc.sanitize(fallback_exc)
     if not rows:
         return "", [], ""
     return str(rows[0].get("table_comment") or ""), [], ""
@@ -946,11 +1121,13 @@ def describe_table(table: str, schema: str = "", service_id: str = "",
                    api_key: str = "") -> dict:
     """Two phases: the column list first, then (best effort) the comments.
 
-    Phase 1 is one ``information_schema.columns`` query capped at 10 s; it is the
-    authoritative answer for name/type/nullability and must succeed.  Phase 2
-    adds ``comment``/``table_comment`` from one single-table ``pg_attribute`` +
-    ``col_description()`` lookup per 200 columns; a phase 2 timeout only sets
-    ``comment_incomplete`` and never fails the call.
+    Phase 1 is one ``information_schema.columns`` query capped at
+    ``METADATA_QUERY_TIMEOUT_MS``; it is the authoritative answer for
+    name/type/nullability and must succeed.  Phase 2 resolves the relation OID
+    **once** and adds ``comment``/``table_comment`` from single-table
+    ``pg_attribute``/``pg_description`` lookups (200 column names per batch); any
+    comment timeout or error only sets ``comment_incomplete``/``comment_error``
+    and never hides the column list.
     """
     require_api_key(api_key)
     effective = _resolve_policy(ticket, context)
@@ -983,18 +1160,25 @@ def describe_table(table: str, schema: str = "", service_id: str = "",
     for row in columns:
         row["comment"] = ""
 
-    # Phase 2: comments in column-name batches; never fatal.
-    names = tuple(str(row.get("column_name") or "") for row in columns)
-    comments, timeouts, errors = _column_comments(schema, table,
-                                                  tuple(name for name in names if name),
-                                                  budget)
-    for row in columns:
-        row["comment"] = comments.get(str(row.get("column_name") or ""), "")
-    table_comment, comment_timeouts, comment_error = _table_comment(schema, table,
-                                                                    budget)
-    timeouts.extend(comment_timeouts)
-    if comment_error:
-        errors.append(comment_error)
+    # Phase 2: resolve the relation OID once, then read comments; never fatal.
+    names = tuple(name for name in
+                  (str(row.get("column_name") or "") for row in columns) if name)
+    oid, oid_timeouts, oid_error = _resolve_table_oid(schema, table, budget)
+    timeouts: list[dict] = list(oid_timeouts)
+    errors: list[str] = [oid_error] if oid_error else []
+    table_comment = ""
+    if oid:
+        comments, comment_timeouts, comment_errors = _column_comments(
+            oid, schema, table, names, budget)
+        for row in columns:
+            row["comment"] = comments.get(str(row.get("column_name") or ""), "")
+        timeouts.extend(comment_timeouts)
+        errors.extend(comment_errors)
+        table_comment, comment_timeouts, comment_error = _table_comment(
+            oid, schema, table, budget)
+        timeouts.extend(comment_timeouts)
+        if comment_error:
+            errors.append(comment_error)
 
     incomplete = bool(timeouts or errors)
     _log_metadata_partial("describe_table", timeouts, budget.elapsed_ms)
@@ -1005,7 +1189,7 @@ def describe_table(table: str, schema: str = "", service_id: str = "",
             "count": len(columns), "completed": True, "incomplete": incomplete,
             "comment_completed": not incomplete,
             "comment_incomplete": bool(timeouts),
-            "comment_error": "; ".join(errors)[:300],
+            "comment_error": "; ".join(dict.fromkeys(errors))[:300],
             "timeouts": timeouts,
             "metadata_timeout_ms": METADATA_QUERY_TIMEOUT_MS,
             "deadline_ms": budget.total_ms, "elapsed_ms": budget.elapsed_ms}
@@ -1145,9 +1329,40 @@ def request_scope_ticket(policy_id: str, reason: str = "", context: Any = None,
             "scope_summary": dynamic.scope_summary()}
 
 
+def _list_tables_tool_description() -> str:
+    """Short tool description with the *effective* budget (rebuilt at startup)."""
+    return ("列出当前策略允许的表/视图（只读）；可用 keyword 过滤，limit/offset 分页"
+            "（默认 500，最大 2000）。元数据查询单条限 %d ms、整个请求限 %d ms："
+            "超时返回已完成部分，并在 completed/incomplete/timeouts 中标注，不抛整体错误；"
+            "精确表按 100 个/批查询，schema.* 超时后按表名前缀分桶。"
+            "携带 ticket 时按 ticket 的动态策略返回。授权上下文"
+            "（api_key/tenant_id/user_id/session_id/agent_id）由智能体平台按每次调用注入。"
+            % (METADATA_QUERY_TIMEOUT_MS, REQUEST_DEADLINE_MS))
+
+
+def _describe_table_tool_description() -> str:
+    """Short tool description with the *effective* budget (rebuilt at startup)."""
+    return ("查看当前策略允许的表/视图的字段、类型、可空性和中文注释"
+            "（comment/table_comment，只读）。先返回 information_schema.columns 的字段清单"
+            "（单条查询限 %d ms），再按表 OID 解析一次、按 200 列/批补充注释；"
+            "注释超时或失败只标记 comment_incomplete/comment_error，不影响字段信息。"
+            "schema/table 不区分大小写，按 DWS 小写标识符查找。携带 ticket 时按 ticket 的动态策略校验。"
+            "授权上下文（api_key/tenant_id/user_id/session_id/agent_id）由智能体平台按每次调用注入。"
+            % METADATA_QUERY_TIMEOUT_MS)
+
+
+def _refresh_tool_descriptions() -> None:
+    """Keep ``tools/list`` in sync with the effective budget after startup."""
+    for tool in TOOLS:
+        if tool["name"] == "list_tables":
+            tool["description"] = _list_tables_tool_description()
+        elif tool["name"] == "describe_table":
+            tool["description"] = _describe_table_tool_description()
+
+
 TOOLS = [
     {"name": "list_tables",
-     "description": "列出当前策略允许的表/视图（只读）；可用 keyword 过滤，limit/offset 分页（默认 500，最大 2000）。元数据查询单条限 10 秒、整个请求限 30 秒：超时返回已完成部分，并在 completed/incomplete/timeouts 中标注，不抛整体错误；精确表按 100 个/批查询，schema.* 超时后按表名前缀分桶。携带 ticket 时按 ticket 的动态策略返回。授权上下文（api_key/tenant_id/user_id/session_id/agent_id）由智能体平台按每次调用注入。",
+     "description": _list_tables_tool_description(),
      "inputSchema": {"type": "object", "properties": {
          "service_id": {"type": "string"}, "keyword": {"type": "string"},
          "limit": {"type": "integer", "description": "本页最大返回条数；0/省略=500，最大 2000"},
@@ -1155,7 +1370,7 @@ TOOLS = [
          "ticket": {"type": "string"},
          **_context_tool_properties()}}},
     {"name": "describe_table",
-     "description": "查看当前策略允许的表/视图的字段、类型、可空性和中文注释（comment/table_comment，只读）。先返回 information_schema.columns 的字段清单（单条查询限 10 秒），再按 200 列/批补充注释；注释超时或失败只标记 comment_incomplete/comment_error，不影响字段信息。schema/table 不区分大小写，按 DWS 小写标识符查找。携带 ticket 时按 ticket 的动态策略校验。授权上下文（api_key/tenant_id/user_id/session_id/agent_id）由智能体平台按每次调用注入。",
+     "description": _describe_table_tool_description(),
      "inputSchema": {"type": "object", "properties": {
          "table": {"type": "string"}, "schema": {"type": "string"},
          "service_id": {"type": "string"}, "ticket": {"type": "string"},
@@ -1282,7 +1497,7 @@ class Handler(BaseHTTPRequestHandler):
                 "context_header_enabled": status["context_header_enabled"],
                 "metadata_timeout_ms": METADATA_QUERY_TIMEOUT_MS,
                 "request_deadline_ms": REQUEST_DEADLINE_MS,
-                "http_socket_timeout_ms": int(HTTP_SOCKET_TIMEOUT_SECONDS * 1000),
+                "http_socket_timeout_ms": HTTP_SOCKET_TIMEOUT_MS,
             }).encode("utf-8"))
             return
         self._send(405, b'{"ok":false,"error":"use POST /mcp"}')
@@ -1360,6 +1575,18 @@ def main(argv: list[str] | None = None) -> int:
     # StandardOutput=append:/var/log/dsdf-mcp.log captures them; startup and
     # fatal errors stay on stderr.
     logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
+    # Budget parameters first: a typo must fail before the service starts
+    # answering, and the effective values feed /health and tools/list.
+    try:
+        budget = configure_limits()
+    except ValueError as exc:
+        print("dsdf-mcp 启动失败：超时参数非法：%s" % exc, file=sys.stderr)
+        return 2
+    _log_payload({"event": "budget_configured",
+                  "metadata_timeout_ms": budget["metadata_timeout_ms"],
+                  "request_deadline_ms": budget["request_deadline_ms"],
+                  "http_socket_timeout_ms": budget["http_socket_timeout_ms"],
+                  "adjustments": budget["adjustments"]})
 
     path = str(args.policy if args.policy is not None
                else os.environ.get("DSDF_POLICY_FILE", DEFAULT_POLICY_FILE)).strip()

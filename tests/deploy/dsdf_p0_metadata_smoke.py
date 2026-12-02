@@ -55,6 +55,12 @@ def run(client, args: argparse.Namespace) -> int:
                  json.dumps({name: health.get(name) for name in
                              ("metadata_timeout_ms", "request_deadline_ms",
                               "tools")}))
+    # 0.7.1: the socket cap is its own parameter and may never be shorter than the
+    # request deadline, otherwise a slow but valid response would be cut short.
+    socket_ms = health.get("http_socket_timeout_ms")
+    client.check("health reports a socket cap >= the request deadline",
+                 isinstance(socket_ms, int) and socket_ms >= BUDGET_MS,
+                 "http_socket_timeout_ms=%s" % socket_ms)
     client.check("health leaks no api key", key not in json.dumps(health))
 
     # -- 1. schema-split listing on the real DWS ---------------------------
@@ -124,6 +130,12 @@ def run(client, args: argparse.Namespace) -> int:
     client.check("describe_table keeps the table comment",
                  bool(described.get("table_comment")),
                  str(described.get("table_comment") or "")[:40])
+    client.check("describe_table resolves comments through one relation OID",
+                 bool(described.get("table_comment"))
+                 and all(row.get("comment") is not None for row in columns),
+                 "columns=%d with_comment=%d" % (
+                     len(columns), len([row for row in columns
+                                        if row.get("comment")])))
     client.check("describe_table reports a complete comment pass",
                  described.get("comment_completed") is True
                  and described.get("comment_incomplete") is False
@@ -132,6 +144,13 @@ def run(client, args: argparse.Namespace) -> int:
                  json.dumps({name: described.get(name) for name in
                              ("comment_completed", "comment_incomplete",
                               "comment_error", "timeouts")}, ensure_ascii=False))
+    # 0.7.1: comments are read through one resolved relation OID, so a non-empty
+    # table comment proves the pg_class/pg_description path works on this DWS.
+    client.check("describe_table reports the effective budgets",
+                 described.get("metadata_timeout_ms") == METADATA_MS
+                 and described.get("deadline_ms") == BUDGET_MS,
+                 "metadata=%s deadline=%s" % (described.get("metadata_timeout_ms"),
+                                              described.get("deadline_ms")))
     client.check("describe_table finishes inside the 30 s request deadline",
                  elapsed < 30 and int(described.get("elapsed_ms") or 0) < BUDGET_MS,
                  "wall=%.2fs reported=%sms" % (elapsed, described.get("elapsed_ms")))

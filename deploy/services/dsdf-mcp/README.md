@@ -44,10 +44,22 @@ JAR、DWS 凭据和私有连接信息不随交付包发布。
 ## 工具元数据行为
 
 - `list_tables` 先查 `information_schema.tables`（不是 pg_class），**一个 schema 一条 SQL**：精确表用 `table_name = ?`/`table_name IN (...)`（100 个/批），只有 `schema.*` 才做按 schema 的分页查询，避免为 3 个精确表扫描整个大 schema。支持 `limit`（默认 500、最大 2000）/`offset`（`schema.*` 的 offset 下推 SQL）、`keyword` SQL 下推，返回 `truncated` 和 `next_offset`。大 schema 请用分页或 keyword，不要一次拉全量。
-- `describe_table` 分两阶段：先查 `information_schema.columns` 返回字段名/类型/可空性，再按 200 列/批查 `pg_catalog.pg_attribute` + `col_description()` 补注释（单表，无大 JOIN，失败回退 `pg_description` 关联）；`schema`/`table` 统一按 DWS 小写标识符查找，因此前端传大写也能命中。无注释时返回空字符串。
-- **元数据超时**：单条元数据查询 10 s（`METADATA_QUERY_TIMEOUT_MS`，不沿用策略里的 `statement_timeout_ms`），整个请求 30 s（`REQUEST_DEADLINE_MS`），同时用 JDBC `socketTimeout` 做客户端兜底，因此 HTTP 响应返回后不会再有查询占着连接。HTTP 层再兜一层：`Handler.timeout = 30`（`HTTP_SOCKET_TIMEOUT_SECONDS`），请求行/请求体读、响应写每次阻塞最多 30 s，空闲 keep-alive 连接 30 s 后关闭，慢客户端或半开连接不会无限占用线程。`/health` 的 `http_socket_timeout_ms` 可核对。
-- **部分结果**：超时时不抛整体错误，返回 `completed`/`incomplete`/`timeouts`（含 `schema`、`table_range`、`columns`、`reason`）与 `next_offset`；`describe_table` 的注释超时只置 `comment_incomplete`/`comment_error`，字段清单照常返回。`/health` 会报告 `metadata_timeout_ms` 与 `request_deadline_ms`。
+- `describe_table` 分两阶段：先查 `information_schema.columns` 返回字段名/类型/可空性，再**每次调用只解析一次表 OID**（`pg_class` + `pg_namespace`），按 200 列/批查单表 `pg_attribute` + `col_description()` 补列注释（失败回退 `pg_attribute` + `pg_description`），表注释按 OID 查 `pg_description`（`objsubid=0`）。**不使用 `to_regclass()`**（内网 DWS 没有这个函数，旧版会返回 `comment_error: function to_regclass(character varying) does not exist`）；`schema`/`table` 统一按 DWS 小写标识符查找，因此前端传大写也能命中。无注释时返回空字符串。
+- **元数据超时**（全部由环境变量控制，正整数，启动时校验/截断）：单条元数据查询 `DSDF_METADATA_QUERY_TIMEOUT_MS`（默认 10000，不沿用策略里的 `statement_timeout_ms`），整个请求 `DSDF_REQUEST_DEADLINE_MS`（默认 30000），HTTP socket 单次读写 `DSDF_HTTP_SOCKET_TIMEOUT_MS`（默认 30000，`Handler.timeout`）。启动时强制 `metadata <= request <= socket`：`metadata` 超过 `request` 会被截断到 `request`，`socket` 小于 `request` 会被提升到 `request`，每次调整都写启动日志 `budget_configured.adjustments`，因此 `/health` 不会出现 100000/30000 这种自相矛盾的值。同时用 JDBC `socketTimeout` 做客户端兜底，HTTP 响应返回后不会再有查询占着连接；空闲 keep-alive 连接到期关闭，慢客户端或半开连接不会无限占用线程。
+- **部分结果**：超时时不抛整体错误，返回 `completed`/`incomplete`/`timeouts`（含 `stage`、`schema`、`table_range`、`columns`、`reason`）与 `next_offset`；`describe_table` 的注释/OID 超时只置 `comment_incomplete`/`comment_error`，字段清单照常返回。`/health` 会报告实际生效的 `metadata_timeout_ms` / `request_deadline_ms` / `http_socket_timeout_ms`。
 - 修改策略或动态策略后必须重启；`list_tables` 的 `limit/offset` 是可选参数，旧调用仍可用但默认最多返回 500 条。
+
+### 预算环境变量（`/etc/dsdf-mcp.env`）
+
+| 变量 | 默认 | 范围 | 说明 |
+|---|---|---|---|
+| `DSDF_METADATA_QUERY_TIMEOUT_MS` | `10000` | `500`–`300000` | 单条元数据查询上限（`SET LOCAL statement_timeout`）；大于 request 时被截断到 request |
+| `DSDF_REQUEST_DEADLINE_MS` | `30000` | `1000`–`600000` | 单次工具调用 / HTTP 请求总预算；`run_select` 的策略 `statement_timeout_ms` 仍按策略，但由该预算封顶 |
+| `DSDF_HTTP_SOCKET_TIMEOUT_MS` | `30000` | `1000`–`600000` | HTTP socket 单次读写阻塞上限（`Handler.timeout`）；小于 request 时被提升到 request |
+
+- 三项都必须是正整数：非数字/≤0 → **启动失败（exit 2）**，不会带着错误预算上线；
+- 越界值截断到边界，`metadata > request` 截断到 `request`，`socket < request` 提升到 `request`，每次调整写入启动日志 `{"event":"budget_configured",...,"adjustments":[...]}`；
+- 改完必须重启（`sudo bash deploy/dev/wsl-dsdf-up.sh up`），`/health` 的 `metadata_timeout_ms` / `request_deadline_ms` / `http_socket_timeout_ms` 显示实际生效值。
 
 ## Phase I 策略（授权范围）
 

@@ -79,18 +79,30 @@ WITH c AS (SELECT * FROM schema_a.table_a) SELECT * FROM c;         -- 拒绝：
 | 工具 | 行为 |
 |---|---|
 | `list_tables` | 先查 `information_schema.tables`（表清单视图），**一个 schema 一条 SQL**：精确表用 `table_name = ?` / `table_name IN (...)`（每批 100 个表名），只有 `schema.*` 才做按 schema 的分页查询；`keyword` 下推 SQL；`limit`（默认 500、最大 2000）/`offset` 分页，`schema.*` 的 offset 下推 SQL；`deny` 在同一条 SQL 内排除（`table_name NOT IN (...)`）+ 最终策略检查双重排除；不校验 row filter |
-| `describe_table` | 两阶段：先查 `information_schema.columns` 拿字段名/类型/可空性（唯一权威结果，单条查询 ≤ 10 s），再查注释；`schema`/`table` 统一按 DWS 小写标识符归一化，大写输入也能找到；`schema` 缺省取 `default_schema`；注释按 200 列一批 `IN (...)` 查 `pg_catalog.pg_attribute` + `col_description()`（单表，不做大 JOIN），失败时回退 `pg_description` 关联；注释超时/报错只标记 `comment_incomplete`/`comment_error`，不影响字段清单；范围外统一返回 `TABLE_OUT_OF_SCOPE`；不校验 row filter |
+| `describe_table` | 两阶段：先查 `information_schema.columns` 拿字段名/类型/可空性（唯一权威结果，单条查询 ≤ `DSDF_METADATA_QUERY_TIMEOUT_MS`），再查注释；`schema`/`table` 统一按 DWS 小写标识符归一化，大写输入也能找到；`schema` 缺省取 `default_schema`；注释阶段**每次调用只解析一次表 OID**（`pg_class` + `pg_namespace`，`nspname=?`/`relname=?`），列注释按 200 列一批查单表 `pg_attribute` + `col_description()`，失败回退 `pg_attribute` + `pg_description`，表注释按 OID 查 `pg_description`（`objsubid=0`）；**不使用 `to_regclass()`**（内网 DWS 无此函数）；注释超时/报错只标记 `comment_incomplete`/`comment_error`，不影响字段清单；范围外统一返回 `TABLE_OUT_OF_SCOPE`；不校验 row filter |
 | `run_select` | 先用 `EXPLAIN (VERBOSE, FORMAT JSON)` 取真实表引用（含 CTE/JOIN/子查询/UNION/视图展开），逐表校验；命中 `row_filters` 时再做必需谓词校验（`ROW_FILTER_NOT_SATISFIED` / `ROW_FILTER_INVALID`）；函数扫描返回 `SQL_FUNCTION_SCAN_NOT_ALLOWED`；计划缺 `Node Type` 或 Scan 无 Relation 时 fail closed |
 
 `run_select` 的有效行数上限 = `min(请求值, limits.max_rows_hard, 1000)`，未传 `max_rows` 时先用 `limits.max_rows`；1000 是代码里的硬上限，任何策略（固定或动态）都不能放大。执行时在当前只读事务内 `SET LOCAL search_path`（策略 schema）与 `SET LOCAL statement_timeout`。返回体固定包含 `row_filter_count`（本次命中的 row filter 数量，0 表示未启用行过滤）。
 
 ### 元数据超时与分批（P0）
 
+三个预算值都是启动参数（正整数；解析失败=拒绝启动，越界=截断到边界并在启动日志 `budget_configured.adjustments` 里说明）：
+
+| 环境变量 | 默认值 | 允许范围 | 说明 |
+|---|---|---|---|
+| `DSDF_METADATA_QUERY_TIMEOUT_MS` | `10000` | `500`–`300000` | `list_tables`/`describe_table` 的**每一条**目录/注释查询上限，`SET LOCAL statement_timeout` 下发，**不沿用策略里的 `statement_timeout_ms`**（策略配 150 s 也只是 `run_select` 的上限） |
+| `DSDF_REQUEST_DEADLINE_MS` | `30000` | `1000`–`600000` | 一次工具调用 = 一个 HTTP 请求，所有元数据查询共享这个预算；预算用尽就不再发起新查询，直接返回已完成部分 |
+| `DSDF_HTTP_SOCKET_TIMEOUT_MS` | `30000` | `1000`–`600000` | `Handler.timeout`（`HTTP_SOCKET_TIMEOUT_SECONDS = ms/1000`），由 `StreamRequestHandler.setup` 作用到已接收的连接：请求行、请求体读取、响应写入每次阻塞最多该值；空闲 keep-alive 连接到期关闭，半开连接/不读响应的客户端不再长期占用线程 |
+
+两条不变量由启动代码强制，不留给运维自己配：
+
+- **metadata ≤ request**：`DSDF_METADATA_QUERY_TIMEOUT_MS` 大于 `DSDF_REQUEST_DEADLINE_MS` 时按 request 截断（`/health` 不会再出现 100000/30000 这种自相矛盾的值）；
+- **socket ≥ request**：`DSDF_HTTP_SOCKET_TIMEOUT_MS` 小于 request 时提升到 request，避免一个「慢但正常」的响应在写入时被提前截断。
+
+`/health` 的 `metadata_timeout_ms` / `request_deadline_ms` / `http_socket_timeout_ms` 就是**实际生效值**。其余机制：
+
 | 约束 | 值 | 说明 |
 |---|---|---|
-| 单条元数据查询 | `METADATA_QUERY_TIMEOUT_MS = 10000` | `list_tables`/`describe_table` 的每一条目录/注释查询上限 10 s，`SET LOCAL statement_timeout` 下发，**不再沿用策略里的 `statement_timeout_ms`**（策略配 150 s 也只是 `run_select` 的上限） |
-| 单次请求总预算 | `REQUEST_DEADLINE_MS = 30000` | 一次工具调用 = 一个 HTTP 请求，所有元数据查询共享 30 s；预算用尽就不再发起新查询，直接返回已完成部分 |
-| HTTP socket 读写 | `HTTP_SOCKET_TIMEOUT_SECONDS = 30` | `Handler.timeout`，由 `StreamRequestHandler.setup` 作用到已接收的连接：请求行、请求体读取、响应写入每次阻塞最多 30 s；空闲 keep-alive 连接 30 s 后关闭，半开连接/不读响应的客户端不再长期占用线程。`/health` 返回 `http_socket_timeout_ms` |
 | 客户端兜底 | JDBC `socketTimeout` | 连接串追加 `?socketTimeout=<剩余预算+3s>`；服务端已取消、socket 卡住时驱动自己放弃，不会在 HTTP 响应返回后继续占线程 |
 | 精确表分批 | `LIST_TABLE_BATCH = 100` | 每批 100 个表名；某批超时就二分（100→50→…→1），单表仍超时则记录 `timeouts`，其余表照常返回 |
 | 通配 schema 降级 | 表名前缀分桶 | `schema.*` 单条分页查询超时后，按 `["","a")…["z","{")` 分桶继续查，已拿到的部分照常返回 |
@@ -159,8 +171,10 @@ WITH c AS (SELECT * FROM schema_a.table_a) SELECT * FROM c;         -- 拒绝：
 
 补充说明：
 
-- `timeouts[].reason`：`statement_timeout`（服务端取消）、`socket_timeout`（驱动放弃）、`metadata_budget_exhausted`（30 s 预算用尽）、`offset_unreachable`（降级模式下 offset 超出可扫描范围）、`offset_unverified`（前序查询不完整，无法可靠定位 offset）；
-- 字段清单本身（`information_schema.columns`）超时会让 `describe_table` 返回 `METADATA_TIMEOUT`（此时没有任何可信字段信息）；注释阶段超时**不会**让工具失败；
+- `timeouts[].reason`：`statement_timeout`（服务端取消）、`socket_timeout`（驱动放弃）、`metadata_budget_exhausted`（请求预算用尽）、`offset_unreachable`（降级模式下 offset 超出可扫描范围）、`offset_unverified`（前序查询不完整，无法可靠定位 offset）；
+- `timeouts[].stage`：`table_list` / `table_oid`（`describe_table` 解析表 OID）/ `column_comment` / `table_comment`；
+- 字段清单本身（`information_schema.columns`）超时会让 `describe_table` 返回 `METADATA_TIMEOUT`（此时没有任何可信字段信息）；注释阶段（含 OID 解析）超时/报错**不会**让工具失败，只在 `comment_incomplete`/`comment_error` 中体现，`columns[].name/data_type/is_nullable` 照常返回；
+- 表注释按 OID 查 `pg_description`（`objoid=<oid>`、`objsubid=0`、`classoid='pg_class'::regclass`）；若该引擎不接受 `regclass` 转换，会自动用 `pg_class`/`pg_namespace` 子查询取 `pg_class` 的 OID 重试一次（列注释回退路径同样不带 `regclass`）；
 - 38k 表的大 schema 请用 `limit/offset` 分页或 `keyword` 过滤，不要试图一次拉全量；
 - 策略的 `allow/deny`、ticket、API key、只读边界都没有因为分批而变化：每个批次的 SQL 仍只查一个 schema，最终结果仍过 `policy.is_allowed`。
 
@@ -256,14 +270,16 @@ request_scope_ticket(policy_id, reason?) -> {ok, ticket, policy_id, policy_versi
 curl -fsS http://127.0.0.1:8772/health
 # {"ok":true,"server":"dsdf-mcp","tools":4,"policy_version":1,
 #  "policy_file":"/etc/dsdf-mcp-policy.json","api_key_required":true,
-#  "dynamic_policy_count":1,"ticket_enabled":true,"context_header_enabled":true}
+#  "dynamic_policy_count":1,"ticket_enabled":true,"context_header_enabled":true,
+#  "metadata_timeout_ms":10000,"request_deadline_ms":30000,"http_socket_timeout_ms":30000}
 ```
 
-`policy_version` / `policy_file` 用于识别“前端命中的是不是新进程”：若 `/health` 没有这两个字段，说明端口上还是旧代码进程，需要按 `deploy/dev/wsl-dsdf-up.sh up` 清理旧监听后重启。`api_key_required` / `dynamic_policy_count` / `ticket_enabled` / `context_header_enabled` 是 Phase II 的布尔/计数状态，**不泄露任何密钥**（`ticket_enabled` 只取决于 `DSDF_TICKET_SECRET`）。
+`policy_version` / `policy_file` 用于识别“前端命中的是不是新进程”：若 `/health` 没有这两个字段，说明端口上还是旧代码进程，需要按 `deploy/dev/wsl-dsdf-up.sh up` 清理旧监听后重启。`api_key_required` / `dynamic_policy_count` / `ticket_enabled` / `context_header_enabled` 是 Phase II 的布尔/计数状态，**不泄露任何密钥**（`ticket_enabled` 只取决于 `DSDF_TICKET_SECRET`）。`metadata_timeout_ms` / `request_deadline_ms` / `http_socket_timeout_ms` 是**启动时生效**的三个预算值（见上一节）：改了环境变量必须重启才会变，且永远是 `metadata <= request <= socket`。
 
 stdout（systemd `StandardOutput` → `/var/log/dsdf-mcp.log`）每次启动/调用输出 JSON 行：
 
 ```json
+{"event":"budget_configured","metadata_timeout_ms":10000,"request_deadline_ms":30000,"http_socket_timeout_ms":30000,"adjustments":[]}
 {"event":"policy_loaded","policy_file":"/etc/dsdf-mcp-policy.json","version":1,"allowed_schemas":["diag"],"row_filters":[],"limits":{"max_rows":200,"max_rows_hard":1000,"statement_timeout_ms":15000}}
 {"event":"security_configured","api_key_required":true,"ticket_enabled":true,"context_header_enabled":true,"ticket_max_ttl":900}
 {"event":"dynamic_policies_loaded","file":"/etc/dsdf-mcp-dynamic-policies.json","count":1,"policies":[{"id":"dyn_public_agents_readonly","version":1,"enabled":true,"ttl_seconds":600,"subjects":{"tenant_ids":1,"user_ids":0,"session_ids":0,"agent_ids":0,"roles":0},"scope_hash":"sha256:…"}]}
@@ -287,6 +303,9 @@ stdout（systemd `StandardOutput` → `/var/log/dsdf-mcp.log`）每次启动/调
 | `DSDF_JDBC_DRIVER` | 默认 `org.postgresql.Driver` |
 | `DSDF_JDBC_JAR` | PostgreSQL JDBC JAR 的绝对路径；JAR 由现场提供，不随包发布 |
 | `DSDF_POLICY_FILE` | 固定策略文件路径，默认 `/etc/dsdf-mcp-policy.json` |
+| `DSDF_METADATA_QUERY_TIMEOUT_MS` | 单条元数据查询上限（毫秒），默认 `10000`，范围 `500`–`300000`；超过 `DSDF_REQUEST_DEADLINE_MS` 时按 request 截断 |
+| `DSDF_REQUEST_DEADLINE_MS` | 单次工具调用的总预算（毫秒），默认 `30000`，范围 `1000`–`600000` |
+| `DSDF_HTTP_SOCKET_TIMEOUT_MS` | HTTP socket 单次读写阻塞上限（毫秒），默认 `30000`，范围 `1000`–`600000`；小于 request 时提升到 request |
 | `DSDF_API_KEY` | Phase II 服务凭证；非空时每个请求必须带 `X-DSDF-API-Key` header 或 `api_key` 工具参数（常量时间比较），空=Phase I 兼容 |
 | `DSDF_CONTEXT_SECRET` | 可选：`X-Bodhi-Context` 验签密钥（未来 WeKnora 补丁）；空=只走工具参数路径（参数不验签） |
 | `DSDF_TICKET_SECRET` | ticket HMAC 密钥；非空即启用 `request_scope_ticket`（不再需要 context 密钥） |

@@ -168,10 +168,16 @@ class MetadataDB:
     ``fail`` maps a SQL marker to an exception, an error string or a callable
     ``(db, sql, params) -> exception|None``; matching statements raise instead of
     returning rows, which is how timeouts are simulated.
+
+    Metadata contracts (0.7.1): ``describe_table`` resolves the relation OID once
+    (``_TABLE_OID_SQL``, params ``schema, table``) and then reads comments from
+    single-table ``pg_attribute``/``pg_description`` queries whose only parameters
+    are the column names of the batch — the OID travels as an integer literal.
+    ``oid`` simulates the resolved relation OID; ``0`` simulates "not found".
     """
 
     def __init__(self, tables=None, *, columns=None, comments=None,
-                 table_comment="", fail=None, table_type="BASE TABLE"):
+                 table_comment="", fail=None, table_type="BASE TABLE", oid=16384):
         self.tables = {name: sorted(items) for name, items in (tables or {}).items()}
         self.columns = columns if columns is not None else [
             {"column_name": "id", "data_type": "integer",
@@ -179,6 +185,7 @@ class MetadataDB:
         self.comments = dict(comments or {})
         self.table_comment = table_comment
         self.table_type = table_type
+        self.oid = oid
         self.fail = dict(fail or {})
         self.calls = []
 
@@ -204,13 +211,17 @@ class MetadataDB:
         self._maybe_fail(sql, params)
         if "information_schema.columns" in sql:
             return [dict(row) for row in self.columns]
-        if "col_description" in sql or "pg_description" in sql:
-            # Single-table comment query: one regclass argument + column names.
-            wanted = params[1:]
+        if "pg_catalog.pg_attribute" in sql:
+            # Single-table comment query: the relation OID is inlined, so the
+            # only bound parameters are the column names of this batch.
             return [{"column_name": name, "comment": self.comments.get(name, "")}
-                    for name in sorted(wanted)]
-        if "obj_description" in sql:
+                    for name in sorted(str(item) for item in params)]
+        if "objsubid = 0" in sql:
+            # Table comment: pg_description row of the relation itself.
             return [{"table_comment": self.table_comment}]
+        if "FROM pg_catalog.pg_class" in sql:
+            # The single relation-OID lookup of one describe_table call.
+            return [] if not self.oid else [{"table_oid": str(self.oid)}]
         return self._list_rows(sql, params)
 
     def _list_rows(self, sql, params):
@@ -579,7 +590,14 @@ def test_describe_table_lowercases_names_and_returns_comments(monkeypatch, tmp_p
     assert "col_description" not in phase1["sql"]
     assert phase1["params"] == ("analytics", "fact_sales")
     assert phase1["kwargs"]["statement_timeout_ms"] == 10000
-    assert "col_description" in db.calls[1]["sql"]
+    # Phase 2 resolves the relation OID exactly once, then reads comments by OID.
+    assert "AS table_oid" in db.calls[1]["sql"]
+    assert db.calls[1]["params"] == ("analytics", "fact_sales")
+    comment_sql = db.calls[2]["sql"]
+    assert "col_description" in comment_sql
+    assert "attrelid = %d" % db.oid in comment_sql
+    assert "to_regclass" not in comment_sql and "regclass" not in comment_sql
+    assert "JOIN" not in comment_sql
 
 
 def test_describe_table_batches_column_comments(monkeypatch, tmp_path):
@@ -598,10 +616,14 @@ def test_describe_table_batches_column_comments(monkeypatch, tmp_path):
     assert result["columns"][-1]["comment"] == "最后一列"
     assert result["comment_incomplete"] is False
     batches = db.sql_calls("col_description")
-    assert [len(call["params"]) - 1 for call in batches] == [200, 200, 50]
-    assert all(call["params"][:1] == ("analytics.fact_sales",) for call in batches)
+    assert [len(call["params"]) for call in batches] == [200, 200, 50]
+    # The OID is inlined as an integer literal; only the column names are bound.
+    assert all("attrelid = %d" % db.oid in call["sql"] for call in batches)
+    assert all("regclass" not in call["sql"] for call in batches)
     assert all("JOIN" not in call["sql"] for call in batches)
     assert all(call["kwargs"]["statement_timeout_ms"] == 10000 for call in batches)
+    # 450 columns still cost exactly one OID resolution, not one per batch.
+    assert len(db.sql_calls("AS table_oid")) == 1
 
 
 def test_describe_table_comment_timeout_keeps_the_columns(monkeypatch, tmp_path):
