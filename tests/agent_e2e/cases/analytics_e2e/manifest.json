@@ -1,0 +1,70 @@
+{
+ "version": "1.0",
+ "task": "task_0004",
+ "purpose": "空 analytics KB → 克隆智能问数 → 6 标准场景（3 空库 + 3 增量）→ 后建 2 层维度再挂接 → 与修复后 bodhi KB 基线比对",
+ "requires_env": {
+  "BODHI_RUN_ANALYTICS_E2E": "1 才跑 live；缺省全部 skip",
+  "BODHI_RUN_ANALYTICS_AGENT_E2E": "1 才跑克隆智能体只读会话（可选）",
+  "BODHI_DB_NAME": "必须是独立克隆库（如 WeKnora_e2e）；生产 WeKnora 一律拒绝写入",
+  "BODHI_ANALYTICS_E2E_MCP_URL": "指向克隆库的 bodhi-mcp；禁止 8765 生产端口",
+  "BODHI_ANALYTICS_E2E_ADMIN_URL": "指向克隆库的 analytics-admin；禁止 8781 生产端口",
+  "BODHI_ANALYTICS_E2E_KB_ID": "空 E2E 知识库 id（可缺省，按 kb.name 反查）"
+ },
+ "isolation": {
+  "production_db_name": "WeKnora",
+  "db_name_pattern": "(?i)(e2e|_test|test_|staging)",
+  "rule": "生产库/生产 KB/生产 MCP/生产 admin 永不写入；ID 一律 e2e_ 前缀"
+ },
+ "kb": {
+  "name": "analytics-E2E",
+  "source_name": "bodhi运行监控分析",
+  "name_pattern": "(?i)e2e",
+  "task_page_slug": "bpmn/task/从标准取数场景提取语义层",
+  "must_start_with_only_task_page": true
+ },
+ "agent": {
+  "source_name": "智能问数（智能体运行状态监控）",
+  "clone_name": "智能问数-E2E",
+  "prompt_scope": "domain_kb: analytics-E2E | work_kb: analytics-E2E"
+ },
+ "services": {
+  "analytics_service_id": "svc_postgresql",
+  "service_name": "agent_diag",
+  "database_type": "postgresql",
+  "platform_bodhi_name": "bodhi_ontology",
+  "platform_analytics_sql_name": "agent_diag"
+ },
+ "fact": {
+  "fact_id": "e2e_fact_agent_tool_call",
+  "code": "agent_tool_call",
+  "name": "E2E工具调用事实",
+  "grain": "session_id + message_id + tool_call_id",
+  "table": {
+   "schema": "diag",
+   "table": "agent_tool_call_fact",
+   "table_id": "tool_call_fact",
+   "role": "primary",
+   "grain_keys": ["session_id", "message_id", "tool_call_id"]
+  }
+ },
+ "tool_contract": {
+  "required": ["scenario_save", "scenario_semantic_validate",
+               "scenario_semantic_plan", "scenario_semantic_apply"],
+  "optional_batch": ["scenario_ids"],
+  "note": "batch scenario_ids 未落前，batch 断言 skip（task_0003）"
+ },
+ "phases": [
+  {"id": "group_a", "scenarios": ["e2e_sc_a1", "e2e_sc_a2", "e2e_sc_a3"],
+   "expect": "空库：A1 建 fact/fact_table/binding/scenario_fact，A2/A3 复用事实并增量补语义"},
+  {"id": "group_b", "scenarios": ["e2e_sc_b1", "e2e_sc_b2", "e2e_sc_b3"],
+   "expect": "增量：1 层工具维度先建，B1/B2 挂维度链接 + 新字段；B3 等 2 层维度后建再 re-plan"},
+  {"id": "late_dimension", "dimension": "e2e_dim_tool_category_2level",
+   "expect": "6 场景之后单独建 2 层维度，再 re-plan e2e_sc_b3 生成 fact_dimension"},
+  {"id": "baseline_diff", "expect": "与 golden/analytics_semantics_baseline.json 比对，expected/regression 分类"}
+ ],
+ "cleanup": {
+  "prefix": "e2e_",
+  "kb_slug_prefixes": ["analytics/", "agent/mcpservice/"],
+  "rule": "teardown 先删 E2E KB 内投影页，再按 e2e_ 前缀删配置行；最终计数必须为 0"
+ }
+}

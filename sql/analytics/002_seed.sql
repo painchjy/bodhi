@@ -69,14 +69,14 @@ SET code = EXCLUDED.code, name = EXCLUDED.name, description = EXCLUDED.descripti
 
 -- 事实对象的物理事实表组成（列级映射仍在 field_mapping）
 INSERT INTO analytics.fact_table
-(fact_id, table_id, source_schema, source_table, is_primary, grain_keys, sort_order, status) VALUES
-('fact_agent_turn', 'turn_fact', 'diag', 'agent_turn_fact', true,
+(fact_id, table_id, source_schema, source_table, role, grain_keys, sort_order, status) VALUES
+('fact_agent_turn', 'turn_fact', 'diag', 'agent_turn_fact', 'primary',
  '["session_id", "message_id"]'::jsonb, 10, 'active'),
-('fact_agent_tool_call', 'tool_call_fact', 'diag', 'agent_tool_call_fact', true,
+('fact_agent_tool_call', 'tool_call_fact', 'diag', 'agent_tool_call_fact', 'primary',
  '["session_id", "message_id", "tool_call_id"]'::jsonb, 10, 'active')
 ON CONFLICT (fact_id, table_id) DO UPDATE
 SET source_schema = EXCLUDED.source_schema, source_table = EXCLUDED.source_table,
-    is_primary = EXCLUDED.is_primary, grain_keys = EXCLUDED.grain_keys,
+    role = EXCLUDED.role, grain_keys = EXCLUDED.grain_keys,
     sort_order = EXCLUDED.sort_order, status = EXCLUDED.status;
 
 -- ---------- 5. 事实 → 维度（语义键；物理映射不在本表）----------
@@ -101,53 +101,49 @@ SET key_code = EXCLUDED.key_code, role = EXCLUDED.role,
 -- ---------- 6. 基础指标 ----------
 INSERT INTO analytics.base_metric
 (metric_id, fact_id, code, name, description, data_type, unit, aggregation, additivity,
- filter_expression, format, sort_order, status) VALUES
+ filter_expression, sort_order, status) VALUES
 ('bm_agent_turn_count', 'fact_agent_turn', 'turn_count', '轮次数',
- '按轮次计数；一行一个轮次。', 'integer', '次', 'count', 'additive', '', '#,##0', 10, 'active'),
+ '按轮次计数；一行一个轮次。', 'integer', '次', 'count', 'additive', '', 10, 'active'),
 ('bm_turn_input_tokens', 'fact_agent_turn', 'input_tokens', '输入 Token',
- '输入的 token 数；可加。', 'integer', 'token', 'sum', 'additive', '', '#,##0', 20, 'active'),
+ '输入的 token 数；可加。', 'integer', 'token', 'sum', 'additive', '', 20, 'active'),
 ('bm_turn_output_tokens', 'fact_agent_turn', 'output_tokens', '输出 Token',
- '输出的 token 数；可加。', 'integer', 'token', 'sum', 'additive', '', '#,##0', 30, 'active'),
+ '输出的 token 数；可加。', 'integer', 'token', 'sum', 'additive', '', 30, 'active'),
 ('bm_turn_latency_ms', 'fact_agent_turn', 'latency_ms', '轮次耗时',
- '轮次端到端耗时；不可加，按 avg 计算。', 'numeric', 'ms', 'avg', 'non_additive', '', '#,##0', 40, 'active'),
+ '轮次端到端耗时；不可加，按 avg 计算。', 'numeric', 'ms', 'avg', 'non_additive', '', 40, 'active'),
 ('bm_tool_call_count', 'fact_agent_tool_call', 'tool_call_count', '工具调用次数',
- '按工具调用计数。', 'integer', '次', 'count', 'additive', '', '#,##0', 10, 'active'),
+ '按工具调用计数。', 'integer', '次', 'count', 'additive', '', 10, 'active'),
 ('bm_tool_error_count', 'fact_agent_tool_call', 'tool_error_count', '工具失败次数',
- '只统计 status=error 的调用。', 'integer', '次', 'count', 'additive', $q$status = 'error'$q$, '#,##0', 20, 'active'),
+ '只统计 status=error 的调用。', 'integer', '次', 'count', 'additive', $q$status = 'error'$q$, 20, 'active'),
 ('bm_tool_latency_ms', 'fact_agent_tool_call', 'tool_latency_ms', '工具耗时',
- '单次工具调用耗时；不可加，按 avg 计算。', 'numeric', 'ms', 'avg', 'non_additive', '', '#,##0', 30, 'active'),
+ '单次工具调用耗时；不可加，按 avg 计算。', 'numeric', 'ms', 'avg', 'non_additive', '', 30, 'active'),
 ('bm_tool_retry_count', 'fact_agent_tool_call', 'tool_retry_count', '工具重试次数',
- '工具调用重试次数；可加。', 'integer', '次', 'sum', 'additive', '', '#,##0', 40, 'active')
+ '工具调用重试次数；可加。', 'integer', '次', 'sum', 'additive', '', 40, 'active')
 ON CONFLICT (metric_id) DO UPDATE
 SET code = EXCLUDED.code, name = EXCLUDED.name, description = EXCLUDED.description,
     data_type = EXCLUDED.data_type, unit = EXCLUDED.unit, aggregation = EXCLUDED.aggregation,
     additivity = EXCLUDED.additivity, filter_expression = EXCLUDED.filter_expression,
-    format = EXCLUDED.format, sort_order = EXCLUDED.sort_order, status = EXCLUDED.status;
+    sort_order = EXCLUDED.sort_order, status = EXCLUDED.status;
 
 -- ---------- 7. 派生指标（与基础指标分表）----------
 INSERT INTO analytics.derived_metric
 (metric_id, fact_id, code, name, description, expression_language, expression,
- unit, format, dependencies, sort_order, status) VALUES
+ unit, sort_order, status) VALUES
 ('dm_turn_avg_tokens', 'fact_agent_turn', 'avg_tokens_per_turn', '轮次平均 Token',
  '每轮输入+输出的平均值；依赖两个基础指标。', 'pseudo',
  'avg(prompt_tokens + completion_tokens)',
- 'token', '#,##0.0',
- '["bm_turn_input_tokens", "bm_turn_output_tokens"]'::jsonb, 10, 'active'),
+ 'token', 10, 'active'),
 ('dm_tool_success_rate', 'fact_agent_tool_call', 'tool_success_rate', '工具成功率',
  '1 - 失败次数 / 调用次数；依赖两个基础指标。', 'pseudo',
  '1 - tool_error_count / tool_call_count',
- '%', '0.0%',
- '["bm_tool_error_count", "bm_tool_call_count"]'::jsonb, 20, 'active'),
+ '%', 20, 'active'),
 ('dm_tool_avg_latency', 'fact_agent_tool_call', 'tool_avg_latency_ms', '工具平均耗时',
  '工具调用耗时的平均值；依赖基础指标 tool_latency_ms。', 'pseudo',
  'avg(tool_latency_ms)',
- 'ms', '#,##0',
- '["bm_tool_latency_ms"]'::jsonb, 30, 'active')
+ 'ms', 30, 'active')
 ON CONFLICT (metric_id) DO UPDATE
 SET code = EXCLUDED.code, name = EXCLUDED.name, description = EXCLUDED.description,
     expression_language = EXCLUDED.expression_language, expression = EXCLUDED.expression,
-    unit = EXCLUDED.unit, format = EXCLUDED.format, dependencies = EXCLUDED.dependencies,
-    sort_order = EXCLUDED.sort_order, status = EXCLUDED.status;
+    unit = EXCLUDED.unit, sort_order = EXCLUDED.sort_order, status = EXCLUDED.status;
 
 -- ---------- 8. 非指标字段 ----------
 INSERT INTO analytics.fact_field
@@ -190,107 +186,104 @@ SET service_name = EXCLUDED.service_name, database_type = EXCLUDED.database_type
 
 -- ---------- 10. 绑定 ----------
 INSERT INTO analytics.binding
-(binding_id, object_type, object_id, service_id, binding_type, tool_name, status, metadata_hash) VALUES
-('bind_fact_agent_turn', 'fact', 'fact_agent_turn', 'svc_postgresql', 'self_service', '', 'active',
- '{"diag.agent_turn": "sha256:example"}'::jsonb),
-('bind_fact_agent_tool_call', 'fact', 'fact_agent_tool_call', 'svc_postgresql', 'self_service', '', 'active',
- '{"diag.agent_tool_call": "sha256:example"}'::jsonb)
+(binding_id, object_type, object_id, service_id, binding_type, tool_name, status) VALUES
+('bind_fact_agent_turn', 'fact', 'fact_agent_turn', 'svc_postgresql', 'self_service', '', 'active'),
+('bind_fact_agent_tool_call', 'fact', 'fact_agent_tool_call', 'svc_postgresql', 'self_service', '', 'active')
 ON CONFLICT (binding_id) DO UPDATE
 SET object_type = EXCLUDED.object_type, object_id = EXCLUDED.object_id,
     service_id = EXCLUDED.service_id, binding_type = EXCLUDED.binding_type,
-    tool_name = EXCLUDED.tool_name, status = EXCLUDED.status,
-    metadata_hash = EXCLUDED.metadata_hash;
+    tool_name = EXCLUDED.tool_name, status = EXCLUDED.status;
 
 -- ---------- 11. 字段映射：AgentTurnFact ----------
 INSERT INTO analytics.field_mapping
 (mapping_id, binding_id, semantic_kind, semantic_id, source_type, source_schema,
- source_table, source_column, data_type, aggregation, expression, sort_order, note, status) VALUES
+ source_table, source_column, data_type, aggregation, expression, sort_order, status) VALUES
 ('map_turn_session', 'bind_fact_agent_turn', 'non_metric_field', 'ff_turn_session_id',
- 'mcp_table', 'diag', 'agent_turn', 'session_id', 'text', '', '', 10, '轮次会话键', 'active'),
+ 'mcp_table', 'diag', 'agent_turn', 'session_id', 'text', '', '', 10, 'active'),
 ('map_turn_turn', 'bind_fact_agent_turn', 'non_metric_field', 'ff_turn_turn_id',
- 'mcp_table', 'diag', 'agent_turn', 'turn_id', 'text', '', '', 20, '轮次键', 'active'),
+ 'mcp_table', 'diag', 'agent_turn', 'turn_id', 'text', '', '', 20, 'active'),
 ('map_turn_agent', 'bind_fact_agent_turn', 'non_metric_field', 'ff_turn_agent_name',
- 'mcp_table', 'diag', 'agent_turn', 'agent_name', 'text', '', '', 30, 'Agent 维度', 'active'),
+ 'mcp_table', 'diag', 'agent_turn', 'agent_name', 'text', '', '', 30, 'active'),
 ('map_turn_model', 'bind_fact_agent_turn', 'non_metric_field', 'ff_turn_model_name',
- 'mcp_table', 'diag', 'agent_turn_fact', 'model_id', 'text', '', '', 40, '模型维度', 'active'),
+ 'mcp_table', 'diag', 'agent_turn_fact', 'model_id', 'text', '', '', 40, 'active'),
 ('map_turn_status', 'bind_fact_agent_turn', 'non_metric_field', 'ff_turn_status',
- 'mcp_table', 'diag', 'agent_turn', 'status', 'text', '', '', 50, '轮次状态', 'active'),
+ 'mcp_table', 'diag', 'agent_turn', 'status', 'text', '', '', 50, 'active'),
 ('map_turn_error', 'bind_fact_agent_turn', 'non_metric_field', 'ff_turn_error_code',
- 'mcp_table', 'diag', 'agent_turn', 'error_code', 'text', '', '', 60, '错误码', 'active'),
+ 'mcp_table', 'diag', 'agent_turn', 'error_code', 'text', '', '', 60, 'active'),
 ('map_turn_count', 'bind_fact_agent_turn', 'base_metric', 'bm_agent_turn_count',
- 'mcp_table', 'diag', 'agent_turn', 'turn_id', 'text', 'count', '', 70, '轮次计数', 'active'),
+ 'mcp_table', 'diag', 'agent_turn', 'turn_id', 'text', 'count', '', 70, 'active'),
 ('map_turn_input', 'bind_fact_agent_turn', 'base_metric', 'bm_turn_input_tokens',
- 'mcp_table', 'diag', 'agent_turn', 'input_tokens', 'integer', 'sum', '', 80, '输入 token', 'active'),
+ 'mcp_table', 'diag', 'agent_turn', 'input_tokens', 'integer', 'sum', '', 80, 'active'),
 ('map_turn_output', 'bind_fact_agent_turn', 'base_metric', 'bm_turn_output_tokens',
- 'mcp_table', 'diag', 'agent_turn', 'output_tokens', 'integer', 'sum', '', 90, '输出 token', 'active'),
+ 'mcp_table', 'diag', 'agent_turn', 'output_tokens', 'integer', 'sum', '', 90, 'active'),
 ('map_turn_latency', 'bind_fact_agent_turn', 'base_metric', 'bm_turn_latency_ms',
- 'mcp_table', 'diag', 'agent_turn', 'latency_ms', 'numeric', 'avg', '', 100, '轮次耗时', 'active')
+ 'mcp_table', 'diag', 'agent_turn', 'latency_ms', 'numeric', 'avg', '', 100, 'active')
 ON CONFLICT (mapping_id) DO UPDATE
 SET binding_id = EXCLUDED.binding_id, semantic_kind = EXCLUDED.semantic_kind,
     semantic_id = EXCLUDED.semantic_id, source_type = EXCLUDED.source_type,
     source_schema = EXCLUDED.source_schema, source_table = EXCLUDED.source_table,
     source_column = EXCLUDED.source_column, data_type = EXCLUDED.data_type,
     aggregation = EXCLUDED.aggregation, expression = EXCLUDED.expression,
-    sort_order = EXCLUDED.sort_order, note = EXCLUDED.note, status = EXCLUDED.status;
+    sort_order = EXCLUDED.sort_order, status = EXCLUDED.status;
 
 -- ---------- 12. 字段映射：AgentToolCallFact ----------
 INSERT INTO analytics.field_mapping
 (mapping_id, binding_id, semantic_kind, semantic_id, source_type, source_schema,
- source_table, source_column, data_type, aggregation, expression, sort_order, note, status) VALUES
+ source_table, source_column, data_type, aggregation, expression, sort_order, status) VALUES
 ('map_tool_session', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_session_id',
- 'mcp_table', 'diag', 'agent_tool_call', 'session_id', 'text', '', '', 10, '会话键', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call', 'session_id', 'text', '', '', 10, 'active'),
 ('map_tool_turn', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_turn_id',
- 'mcp_table', 'diag', 'agent_tool_call', 'turn_id', 'text', '', '', 20, '轮次键', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call', 'turn_id', 'text', '', '', 20, 'active'),
 ('map_tool_call_id', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_call_id',
- 'mcp_table', 'diag', 'agent_tool_call', 'tool_call_id', 'text', '', '', 30, '调用键', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call', 'tool_call_id', 'text', '', '', 30, 'active'),
 ('map_tool_name', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_name',
- 'mcp_table', 'diag', 'agent_tool_call', 'tool_name', 'text', '', '', 40, '工具维度', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call', 'tool_name', 'text', '', '', 40, 'active'),
 ('map_tool_category', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_category',
- 'mcp_table', 'diag', 'agent_tool_call', 'tool_category', 'text', '', '', 50, '工具大类', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call', 'tool_category', 'text', '', '', 50, 'active'),
 ('map_tool_subcategory', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_subcategory',
- 'mcp_table', 'diag', 'agent_tool_call', 'tool_subcategory', 'text', '', '', 60, '工具小类', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call', 'tool_subcategory', 'text', '', '', 60, 'active'),
 ('map_tool_status', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_status',
- 'mcp_table', 'diag', 'agent_tool_call', 'status', 'text', '', '', 70, '调用状态', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call', 'status', 'text', '', '', 70, 'active'),
 ('map_tool_error', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_error_code',
- 'mcp_table', 'diag', 'agent_tool_call', 'error_code', 'text', '', '', 80, '错误码', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call', 'error_code', 'text', '', '', 80, 'active'),
 ('map_tool_call_count', 'bind_fact_agent_tool_call', 'base_metric', 'bm_tool_call_count',
- 'mcp_table', 'diag', 'agent_tool_call', 'tool_call_id', 'text', 'count', '', 90, '调用次数', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call', 'tool_call_id', 'text', 'count', '', 90, 'active'),
 ('map_tool_error_count', 'bind_fact_agent_tool_call', 'base_metric', 'bm_tool_error_count',
- 'mcp_table', 'diag', 'agent_tool_call', 'tool_call_id', 'text', 'count', $q$status = 'error'$q$, 100, '失败次数', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call', 'tool_call_id', 'text', 'count', $q$status = 'error'$q$, 100, 'active'),
 ('map_tool_latency', 'bind_fact_agent_tool_call', 'base_metric', 'bm_tool_latency_ms',
- 'mcp_table', 'diag', 'agent_tool_call', 'latency_ms', 'numeric', 'avg', '', 110, '工具耗时', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call', 'latency_ms', 'numeric', 'avg', '', 110, 'active'),
 ('map_tool_retry', 'bind_fact_agent_tool_call', 'base_metric', 'bm_tool_retry_count',
- 'mcp_table', 'diag', 'agent_tool_call', 'retry_count', 'integer', 'sum', '', 120, '重试次数', 'active')
+ 'mcp_table', 'diag', 'agent_tool_call', 'retry_count', 'integer', 'sum', '', 120, 'active')
 ON CONFLICT (mapping_id) DO UPDATE
 SET binding_id = EXCLUDED.binding_id, semantic_kind = EXCLUDED.semantic_kind,
     semantic_id = EXCLUDED.semantic_id, source_type = EXCLUDED.source_type,
     source_schema = EXCLUDED.source_schema, source_table = EXCLUDED.source_table,
     source_column = EXCLUDED.source_column, data_type = EXCLUDED.data_type,
     aggregation = EXCLUDED.aggregation, expression = EXCLUDED.expression,
-    sort_order = EXCLUDED.sort_order, note = EXCLUDED.note, status = EXCLUDED.status;
+    sort_order = EXCLUDED.sort_order, status = EXCLUDED.status;
 
 -- ---------- 13. 维度物理映射见 008（binding + field_mapping）----------
 
 -- ---------- 14. 枚举映射 ----------
 INSERT INTO analytics.enum_mapping
 (enum_id, binding_id, semantic_kind, semantic_id, semantic_value, semantic_label,
- source_schema, source_table, source_column, physical_value, physical_label, status) VALUES
+ source_schema, source_table, source_column, physical_value, status) VALUES
 ('enum_turn_status_ok', 'bind_fact_agent_turn', 'non_metric_field', 'ff_turn_status',
- 'success', '成功', 'diag', 'agent_turn', 'status', 'succeeded', '成功', 'active'),
+ 'success', '成功', 'diag', 'agent_turn', 'status', 'succeeded', 'active'),
 ('enum_turn_status_err', 'bind_fact_agent_turn', 'non_metric_field', 'ff_turn_status',
- 'error', '失败', 'diag', 'agent_turn', 'status', 'failed', '失败', 'active'),
+ 'error', '失败', 'diag', 'agent_turn', 'status', 'failed', 'active'),
 ('enum_tool_status_ok', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_status',
- 'success', '成功', 'diag', 'agent_tool_call', 'status', 'succeeded', '成功', 'active'),
+ 'success', '成功', 'diag', 'agent_tool_call', 'status', 'succeeded', 'active'),
 ('enum_tool_status_err', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_status',
- 'error', '失败', 'diag', 'agent_tool_call', 'status', 'failed', '失败', 'active'),
+ 'error', '失败', 'diag', 'agent_tool_call', 'status', 'failed', 'active'),
 ('enum_tool_err_timeout', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_error_code',
- 'timeout', '超时', 'diag', 'agent_tool_call', 'error_code', 'TO', '超时', 'active')
+ 'timeout', '超时', 'diag', 'agent_tool_call', 'error_code', 'TO', 'active')
 ON CONFLICT (enum_id) DO UPDATE
 SET binding_id = EXCLUDED.binding_id, semantic_kind = EXCLUDED.semantic_kind,
     semantic_id = EXCLUDED.semantic_id, semantic_value = EXCLUDED.semantic_value,
     semantic_label = EXCLUDED.semantic_label, source_schema = EXCLUDED.source_schema,
     source_table = EXCLUDED.source_table, source_column = EXCLUDED.source_column,
-    physical_value = EXCLUDED.physical_value, physical_label = EXCLUDED.physical_label,
+    physical_value = EXCLUDED.physical_value,
     status = EXCLUDED.status;
 
 -- ---------- 15. 标准取数场景 ----------

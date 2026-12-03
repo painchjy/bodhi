@@ -79,8 +79,6 @@ CREATE TABLE IF NOT EXISTS analytics.dimension_table (
     table_id       text NOT NULL,
     source_schema  text NOT NULL DEFAULT '',
     source_table   text NOT NULL,
-    table_role     text NOT NULL DEFAULT 'base'
-                   CHECK (table_role IN ('base', 'view')),
     sort_order     integer NOT NULL DEFAULT 0,
     status         text NOT NULL DEFAULT 'active'
                    CHECK (status IN ('active', 'inactive')),
@@ -138,7 +136,8 @@ CREATE TABLE IF NOT EXISTS analytics.fact_table (
     table_id       text NOT NULL,
     source_schema  text NOT NULL DEFAULT '',
     source_table   text NOT NULL,
-    is_primary     boolean NOT NULL DEFAULT false,
+    role           text NOT NULL DEFAULT 'secondary'
+                   CHECK (role IN ('primary', 'secondary', 'detail')),
     grain_keys     jsonb NOT NULL DEFAULT '[]'::jsonb,
     sort_order     integer NOT NULL DEFAULT 0,
     status         text NOT NULL DEFAULT 'active'
@@ -149,7 +148,8 @@ CREATE TABLE IF NOT EXISTS analytics.fact_table (
     UNIQUE (fact_id, source_schema, source_table)
 );
 
-COMMENT ON TABLE analytics.fact_table IS '事实对象的物理事实表组成：一个 Fact 可由多张事实表 JOIN；只登记表/主表/粒度，列级映射仍在 field_mapping。';
+COMMENT ON TABLE analytics.fact_table IS '事实对象的物理事实表组成：一个 Fact 可由多张事实表 JOIN；role=primary/secondary/detail 标识主表/副表/明细表；只登记表/角色/粒度，列级映射仍在 field_mapping。';
+COMMENT ON COLUMN analytics.fact_table.role IS '表角色：primary=主事实表（每事实最多一张 active）；secondary=参与 JOIN 的副事实表；detail=明细表。';
 
 -- ============================================================
 -- 3. 指标：基础与派生分表
@@ -166,8 +166,13 @@ CREATE TABLE IF NOT EXISTS analytics.base_metric (
                        CHECK (aggregation IN ('sum', 'count', 'count_distinct', 'avg', 'min', 'max', 'none')),
     additivity         text NOT NULL DEFAULT 'additive'
                        CHECK (additivity IN ('additive', 'semi_additive', 'non_additive')),
+    additivity_scope   jsonb NOT NULL DEFAULT '{}'::jsonb,
+    measure_field_id   text,
+    measure_expression text NOT NULL DEFAULT '',
     filter_expression  text NOT NULL DEFAULT '',
-    format             text NOT NULL DEFAULT '',
+    filter_description text NOT NULL DEFAULT '',
+    metric_grain       text NOT NULL DEFAULT '',
+    synonyms           jsonb NOT NULL DEFAULT '[]'::jsonb,
     sort_order         integer NOT NULL DEFAULT 0,
     status             text NOT NULL DEFAULT 'active'
                        CHECK (status IN ('active', 'inactive')),
@@ -188,8 +193,8 @@ CREATE TABLE IF NOT EXISTS analytics.derived_metric (
                         CHECK (expression_language IN ('pseudo', 'sql')),
     expression          text NOT NULL,
     unit                text NOT NULL DEFAULT '',
-    format              text NOT NULL DEFAULT '',
-    dependencies        jsonb NOT NULL DEFAULT '[]'::jsonb,
+    metric_grain        text NOT NULL DEFAULT '',
+    synonyms            jsonb NOT NULL DEFAULT '[]'::jsonb,
     sort_order          integer NOT NULL DEFAULT 0,
     status              text NOT NULL DEFAULT 'active'
                         CHECK (status IN ('active', 'inactive')),
@@ -198,7 +203,7 @@ CREATE TABLE IF NOT EXISTS analytics.derived_metric (
     UNIQUE (fact_id, code)
 );
 
-COMMENT ON TABLE analytics.derived_metric IS '派生指标：计算语言 + 计算逻辑；不映射物理字段；dependencies 记录依赖的基础指标/字段。';
+COMMENT ON TABLE analytics.derived_metric IS '派生指标：计算语言 + 计算逻辑；不映射物理字段；不复存依赖清单（依赖由 expression 表达）。';
 
 CREATE TABLE IF NOT EXISTS analytics.fact_field (
     field_id       text PRIMARY KEY,
@@ -209,6 +214,14 @@ CREATE TABLE IF NOT EXISTS analytics.fact_field (
     data_type      text NOT NULL DEFAULT 'text',
     role           text NOT NULL DEFAULT 'display'
                    CHECK (role IN ('key', 'filter', 'display', 'attribute')),
+    semantic_role  text NOT NULL DEFAULT 'descriptive'
+                   CHECK (semantic_role IN
+                          ('grain_key', 'dimension_key', 'measure',
+                           'descriptive', 'filter', 'timestamp')),
+    unit           text NOT NULL DEFAULT '',
+    synonyms       jsonb NOT NULL DEFAULT '[]'::jsonb,
+    is_nullable    boolean NOT NULL DEFAULT true,
+    value_domain   text NOT NULL DEFAULT '',
     is_enum        boolean NOT NULL DEFAULT false,
     sort_order     integer NOT NULL DEFAULT 0,
     status         text NOT NULL DEFAULT 'active'
@@ -237,7 +250,8 @@ CREATE TABLE IF NOT EXISTS analytics.mcp_service (
     updated_at    timestamptz NOT NULL DEFAULT now()
 );
 
-COMMENT ON TABLE analytics.mcp_service IS '自助取数 MCP 服务扩展：service_id 对应 WeKnora mcp_services.id；database_type 供智能体适配 SQL 方言；hetu=河图。';
+COMMENT ON TABLE analytics.mcp_service IS '自助取数 MCP 服务扩展：service_id 对应 WeKnora mcp_services.id；service_name 唯一（平台服务按 name 关联）；database_type 供智能体适配 SQL 方言；hetu=河图。';
+COMMENT ON COLUMN analytics.mcp_service.service_name IS '平台 mcp_services.name；唯一，平台 id 按 name 子查询推导，不落库。';
 
 -- ============================================================
 -- 5. 绑定 / 字段映射 / 枚举映射（只供管理界面）
@@ -251,7 +265,6 @@ CREATE TABLE IF NOT EXISTS analytics.binding (
     tool_name      text NOT NULL DEFAULT '',
     status         text NOT NULL DEFAULT 'active'
                    CHECK (status IN ('active', 'inactive')),
-    metadata_hash  jsonb NOT NULL DEFAULT '{}'::jsonb,
     created_at     timestamptz NOT NULL DEFAULT now(),
     updated_at     timestamptz NOT NULL DEFAULT now(),
     UNIQUE (object_type, object_id, service_id, binding_type, tool_name)
@@ -274,7 +287,6 @@ CREATE TABLE IF NOT EXISTS analytics.field_mapping (
     aggregation    text NOT NULL DEFAULT '',
     expression     text NOT NULL DEFAULT '',
     sort_order     integer NOT NULL DEFAULT 0,
-    note           text NOT NULL DEFAULT '',
     status         text NOT NULL DEFAULT 'active'
                    CHECK (status IN ('active', 'inactive')),
     UNIQUE (binding_id, semantic_kind, semantic_id)
@@ -294,7 +306,6 @@ CREATE TABLE IF NOT EXISTS analytics.enum_mapping (
     source_table   text NOT NULL DEFAULT '',
     source_column  text NOT NULL DEFAULT '',
     physical_value text NOT NULL,
-    physical_label text NOT NULL DEFAULT '',
     status         text NOT NULL DEFAULT 'active'
                    CHECK (status IN ('active', 'inactive')),
     UNIQUE (binding_id, semantic_kind, semantic_id, semantic_value)
@@ -312,19 +323,20 @@ CREATE TABLE IF NOT EXISTS analytics.scenario (
     service_id     text REFERENCES analytics.mcp_service(service_id) ON DELETE SET NULL,
     source_locator text NOT NULL DEFAULT '',
     source_sql     text NOT NULL DEFAULT '',
-    semantic_json  jsonb NOT NULL DEFAULT '{}'::jsonb,
+    sql_semantics  jsonb NOT NULL DEFAULT '{}'::jsonb,
     status         text NOT NULL DEFAULT 'active'
                    CHECK (status IN ('active', 'inactive')),
     created_at     timestamptz NOT NULL DEFAULT now(),
     updated_at     timestamptz NOT NULL DEFAULT now()
 );
 
--- 兼容已存在的旧库：001 必须能在 semantic_json 加入前升级，不能只靠 CREATE TABLE。
+-- 兼容已存在的旧库：001 必须能在 sql_semantics 加入前升级，不能只靠 CREATE TABLE。
+-- 旧库若仍是 v1.4 的旧列名，先由 017_scenario_sql_semantics.sql 迁移。
 ALTER TABLE analytics.scenario
-    ADD COLUMN IF NOT EXISTS semantic_json jsonb NOT NULL DEFAULT '{}'::jsonb;
+    ADD COLUMN IF NOT EXISTS sql_semantics jsonb NOT NULL DEFAULT '{}'::jsonb;
 
-COMMENT ON TABLE analytics.scenario IS '标准取数场景/建模起点：来源定位、原始 SQL、完整语义 JSON、说明；明细 join/filter 见子表。';
-COMMENT ON COLUMN analytics.scenario.semantic_json IS '完整 SQL 语义定义：{version, answers, definitions}；answers 供 scenario_semantic_plan/apply 直接复用。';
+COMMENT ON TABLE analytics.scenario IS '标准取数场景/建模起点：来源定位、原始 SQL、sql_semantics 语义 JSON、说明；明细 join/filter 见子表。';
+COMMENT ON COLUMN analytics.scenario.sql_semantics IS '完整 SQL 语义定义：{version, answers, definitions}；answers 供 scenario_semantic_plan/apply 直接复用；页面属性为 analytics:sqlSemantics。';
 
 CREATE TABLE IF NOT EXISTS analytics.scenario_join (
     scenario_id    text NOT NULL REFERENCES analytics.scenario(scenario_id) ON DELETE CASCADE,
@@ -376,8 +388,9 @@ CREATE INDEX IF NOT EXISTS ix_dimension_attr_dim ON analytics.dimension_attribut
 CREATE INDEX IF NOT EXISTS ix_dimension_table_dim ON analytics.dimension_table(dimension_id);
 CREATE INDEX IF NOT EXISTS ix_fact_dimension_dim ON analytics.fact_dimension(dimension_id);
 CREATE INDEX IF NOT EXISTS ix_fact_table_fact ON analytics.fact_table(fact_id);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_fact_table_primary
-    ON analytics.fact_table(fact_id) WHERE is_primary;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_fact_table_primary_role
+    ON analytics.fact_table(fact_id)
+ WHERE role = 'primary' AND status = 'active';
 CREATE INDEX IF NOT EXISTS ix_base_metric_fact ON analytics.base_metric(fact_id);
 CREATE INDEX IF NOT EXISTS ix_derived_metric_fact ON analytics.derived_metric(fact_id);
 CREATE INDEX IF NOT EXISTS ix_fact_field_fact ON analytics.fact_field(fact_id);
@@ -386,6 +399,7 @@ CREATE INDEX IF NOT EXISTS ix_field_mapping_binding ON analytics.field_mapping(b
 CREATE INDEX IF NOT EXISTS ix_enum_mapping_binding ON analytics.enum_mapping(binding_id);
 CREATE INDEX IF NOT EXISTS ix_scenario_service ON analytics.scenario(service_id);
 CREATE INDEX IF NOT EXISTS ix_scenario_fact_fact ON analytics.scenario_fact(fact_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_mcp_service_name ON analytics.mcp_service(service_name);
 
 -- ---------- updated_at 触发器 ----------
 DROP TRIGGER IF EXISTS trg_dimension_table_updated ON analytics.dimension_table;
@@ -458,15 +472,21 @@ SELECT fd.fact_id,
   JOIN analytics.dimension d ON d.dimension_id = fd.dimension_id;
 
 -- 指标目录：基础指标 + 派生指标（派生指标带计算语言与计算逻辑）
-CREATE OR REPLACE VIEW analytics.v_metric_catalog AS
-SELECT b.fact_id, b.metric_id, b.code, b.name, 'base'::text AS metric_kind,
-       b.aggregation AS calculation, NULL::text AS expression_language,
-       b.filter_expression AS expression, b.unit, b.format, b.sort_order, b.status
+-- 先 DROP 再 CREATE：旧库的 v_metric_catalog 列序不同，CREATE OR REPLACE 不能改名。
+DROP VIEW IF EXISTS analytics.v_metric_catalog CASCADE;
+CREATE VIEW analytics.v_metric_catalog AS
+SELECT b.fact_id, b.metric_id, b.code, b.name, b.description,
+       'base'::text AS metric_kind, b.aggregation AS calculation,
+       NULL::text AS expression_language, b.measure_expression AS expression,
+       b.filter_expression, b.additivity, b.unit, b.metric_grain,
+       b.synonyms, b.sort_order, b.status
   FROM analytics.base_metric b
 UNION ALL
-SELECT d.fact_id, d.metric_id, d.code, d.name, 'derived'::text AS metric_kind,
-       NULL::text AS calculation, d.expression_language, d.expression,
-       d.unit, d.format, d.sort_order, d.status
+SELECT d.fact_id, d.metric_id, d.code, d.name, d.description,
+       'derived'::text AS metric_kind, NULL::text AS calculation,
+       d.expression_language, d.expression, ''::text AS filter_expression,
+       'non_additive'::text AS additivity, d.unit, d.metric_grain,
+       d.synonyms, d.sort_order, d.status
   FROM analytics.derived_metric d;
 
 -- 维度规格：维度 + 成员键 + 层级公式 + 属性 + 使用它的事实（纯语义）
@@ -503,7 +523,7 @@ SELECT f.fact_id, f.code, f.name, f.description, f.grain, f.status,
 -- 绑定明细：binding + 字段映射 + 枚举映射（只给管理界面）
 CREATE OR REPLACE VIEW analytics.v_binding_detail AS
 SELECT b.binding_id, b.object_type, b.object_id, b.service_id, s.service_name,
-       s.database_type, b.binding_type, b.tool_name, b.status, b.metadata_hash,
+       s.database_type, b.binding_type, b.tool_name, b.status,
        (SELECT coalesce(jsonb_agg(to_jsonb(m) ORDER BY m.sort_order, m.mapping_id), '[]'::jsonb)
           FROM analytics.field_mapping m
          WHERE m.binding_id = b.binding_id) AS field_mappings,
@@ -525,7 +545,7 @@ SELECT sf.scenario_id, sc.name AS scenario_name,
 -- 场景明细：语义来源 + 公共 MCP 服务 + 关联路径 + 固定筛选
 CREATE OR REPLACE VIEW analytics.v_scenario_detail AS
 SELECT s.scenario_id, s.name, s.description, s.service_id, sc.service_name,
-       sc.database_type, s.source_locator, s.source_sql, s.semantic_json, s.status,
+       sc.database_type, s.source_locator, s.source_sql, s.sql_semantics, s.status,
        (SELECT coalesce(jsonb_agg(to_jsonb(j) ORDER BY j.seq), '[]'::jsonb)
           FROM analytics.scenario_join j
          WHERE j.scenario_id = s.scenario_id) AS joins,

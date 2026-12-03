@@ -299,6 +299,39 @@ def _mapping_services(object_type: str, object_id: str) -> list[dict]:
         % (_q(object_type), _q(object_id)))
 
 
+def _fact_trace_spec(fact_id: str) -> dict:
+    """019 归因投影；旧库尚未执行 019 时返回空，不影响事实页。"""
+    try:
+        relations = ke_db.psql_csv(
+            "SELECT * FROM analytics.v_fact_relation "
+            " WHERE from_fact_id=%s AND status='active' "
+            " ORDER BY relation_id" % _q(fact_id))
+        traces = ke_db.psql_csv(
+            "SELECT * FROM analytics.v_metric_trace "
+            " WHERE fact_id=%s AND status='active' "
+            " ORDER BY metric_name, trace_id" % _q(fact_id))
+        operands = ke_db.psql_csv(
+            "SELECT o.derived_metric_id, dm.name AS derived_name, o.ordinal, "
+            "       o.operand_metric_id, o.operand_kind, o.operand_role, "
+            "       o.coefficient, o.expression_piece, "
+            "       COALESCE(bm.name, dm2.name, o.operand_metric_id) AS operand_name "
+            "  FROM analytics.derived_metric_operand o "
+            "  JOIN analytics.derived_metric dm ON dm.metric_id=o.derived_metric_id "
+            "  LEFT JOIN analytics.base_metric bm "
+            "    ON o.operand_kind='base_metric' AND bm.metric_id=o.operand_metric_id "
+            "  LEFT JOIN analytics.derived_metric dm2 "
+            "    ON o.operand_kind='derived_metric' AND dm2.metric_id=o.operand_metric_id "
+            " WHERE dm.fact_id=%s ORDER BY dm.name, o.ordinal" % _q(fact_id))
+    except Exception:  # noqa: BLE001
+        return {"relations": [], "traces": [], "operands": []}
+    for row in relations:
+        row["join_keys"] = _json(row.get("join_keys"), [])
+    for row in traces:
+        row["join_keys"] = _json(row.get("join_keys"), [])
+        row["path"] = _json(row.get("path"), [])
+    return {"relations": relations, "traces": traces, "operands": operands}
+
+
 def fact_spec(fact_id: str) -> dict:
     rows = ke_db.psql_csv(
         "SELECT * FROM analytics.v_fact_spec WHERE fact_id = %s LIMIT 1" % _q(fact_id))
@@ -307,6 +340,7 @@ def fact_spec(fact_id: str) -> dict:
     spec = dict(rows[0])
     for key in ("base_metrics", "derived_metrics", "fact_fields", "dimensions"):
         spec[key] = _json(spec.get(key), [])
+    spec.update(_fact_trace_spec(fact_id))
     spec["scenarios"] = ke_db.psql_csv(
         "SELECT scenario_id, scenario_name, sort_order, note, status "
         "  FROM analytics.v_scenario_fact WHERE fact_id=%s AND status='active' "
@@ -343,7 +377,7 @@ def scenario_spec(scenario_id: str) -> dict:
     spec = dict(rows[0])
     for key in ("joins", "filters", "facts", "common_services"):
         spec[key] = _json(spec.get(key), [])
-    spec["semantic_json"] = _json(spec.get("semantic_json"), {})
+    spec["sql_semantics"] = _json(spec.get("sql_semantics"), {})
     return spec
 
 
@@ -370,20 +404,20 @@ def _load_fact_match_profiles() -> list[dict]:
         "SELECT f.fact_id, f.code, f.name, f.description, f.grain "
         "  FROM analytics.fact f WHERE f.status='active' ORDER BY f.fact_id")
     tables = ke_db.psql_csv(
-        "SELECT fact_id, table_id, source_schema, source_table, is_primary "
+        "SELECT fact_id, table_id, source_schema, source_table, role "
         "  FROM analytics.fact_table WHERE status='active' "
         " ORDER BY fact_id, sort_order, table_id")
     catalog = ke_db.psql_csv(
         "SELECT b.fact_id, 'base_metric' AS kind, b.metric_id AS item_id, "
         "       b.code, b.name, b.description, b.aggregation AS role, "
-        "       b.filter_expression AS extra FROM analytics.base_metric b "
-        " WHERE b.status='active' UNION ALL "
+        "       b.filter_expression AS extra, b.synonyms "
+        "  FROM analytics.base_metric b WHERE b.status='active' UNION ALL "
         "SELECT d.fact_id, 'derived_metric', d.metric_id, d.code, d.name, "
-        "       d.description, d.expression_language, d.expression "
+        "       d.description, d.expression_language, d.expression, d.synonyms "
         "  FROM analytics.derived_metric d WHERE d.status='active' UNION ALL "
         "SELECT x.fact_id, 'fact_field', x.field_id, x.code, x.name, "
-        "       x.description, x.role, x.data_type FROM analytics.fact_field x "
-        " WHERE x.status='active'")
+        "       x.description, x.role, x.data_type, x.synonyms "
+        "  FROM analytics.fact_field x WHERE x.status='active'")
     dimensions = ke_db.psql_csv(
         "SELECT fact_id, dimension_id, dimension_name, dimension_code, "
         "       coalesce(level_names::text, '[]') AS level_names "
@@ -413,7 +447,8 @@ def _load_fact_match_profiles() -> list[dict]:
         if not profile:
             continue
         text = " ".join(_s(row.get(k)) for k in
-                        ("kind", "code", "name", "description", "role", "extra"))
+                        ("kind", "code", "name", "description", "role", "extra",
+                         "synonyms"))
         item = dict(row, match_text=text)
         # 指标词可能命中 base/derived metric，也可能命中事实字段
         # （用户用字段名表达指标）；因此 metrics 组同时收录 fact_field。
@@ -552,7 +587,7 @@ def fact_match(metrics: Any = None, fact_tables: Any = None, intent: Any = "",
                 {"table_id": t.get("table_id"),
                  "source_schema": t.get("source_schema"),
                  "source_table": t.get("source_table"),
-                 "is_primary": t.get("is_primary")}
+                 "role": t.get("role")}
                 for t in profile.get("fact_tables") or []],
             "score": scored.get("score", 0.0),
             "strong_hits": scored.get("strong_hits", 0),
@@ -581,8 +616,51 @@ def fact_match(metrics: Any = None, fact_tables: Any = None, intent: Any = "",
     }
 
 
+def _synonyms_text(value: Any) -> str:
+    """把 synonyms JSON/列表渲染成正文可读文本。"""
+    items = _json(value, [])
+    if isinstance(items, dict):
+        items = list(items.values())
+    if not isinstance(items, (list, tuple, set)):
+        items = [items]
+    out: list[str] = []
+    for item in items:
+        text = _s(item).strip()
+        if text and text not in out:
+            out.append(text)
+    return "、".join(out) or "—"
+
+
+def _join_keys_text(value: Any) -> str:
+    items = _json(value, [])
+    if not isinstance(items, (list, tuple)):
+        return "—"
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        left = _s(item.get("from_field"))
+        right = _s(item.get("to_field"))
+        if left and right:
+            out.append("%s = %s" % (left, right))
+    return "；".join(out) or "—"
+
+
+def _metric_formula(metric: dict) -> str:
+    """把 aggregation + measure_expression 还原成可读公式（不拼物理表名）。"""
+    agg = _s(metric.get("aggregation")).lower()
+    expr = _s(metric.get("measure_expression"))
+    if not expr:
+        expr = _s(metric.get("measure_field_id")) or "—"
+    if agg == "count_distinct":
+        return "count(distinct %s)" % expr
+    if agg in ("sum", "avg", "min", "max", "count"):
+        return "%s(%s)" % (agg, expr)
+    return agg or "—"
+
+
 def render_fact_page(spec: dict) -> str:
-    """事实页：基础指标/派生指标/非指标字段/维度键，四节分开。"""
+    """事实页：粒度键/维度/指标/描述字段；指标带业务定义与计算口径。"""
     lines = ["# 事实：%s" % _s(spec.get("name") or spec.get("fact_id")),
              "",
              "- 粒度：%s" % _s(spec.get("grain") or "（未填写）"),
@@ -603,13 +681,28 @@ def render_fact_page(spec: dict) -> str:
         lines += ["- 说明：%s" % _s(spec["description"])]
     lines.append("")
 
+    grain_keys = [x.strip() for x in
+                  re.split(r"[,+]", _s(spec.get("grain"))) if x.strip()]
+    lines += ["## 粒度键", ""]
+    if grain_keys:
+        lines += _table(["粒度键"], [[g] for g in grain_keys])
+    else:
+        lines.append("（未填写）")
+    lines.append("")
+
     lines += ["## 基础指标", ""]
     base = spec.get("base_metrics") or []
     if base:
-        lines += _table(["指标", "编码", "聚合", "单位", "口径/过滤", "说明"], [
-            [m.get("name"), m.get("code"), m.get("aggregation"), m.get("unit"),
-             m.get("filter_expression") or "—", m.get("description")]
-            for m in base])
+        lines += _table(
+            ["指标", "同义词/别名", "业务定义", "公式", "单位", "聚合", "可加性",
+             "过滤/口径", "编码"], [
+                [m.get("name"), _synonyms_text(m.get("synonyms")),
+                 m.get("description"),
+                 "`%s`" % _cell(_metric_formula(m)), m.get("unit"),
+                 m.get("aggregation"), m.get("additivity"),
+                 m.get("filter_description") or m.get("filter_expression") or "—",
+                 m.get("code")]
+                for m in base])
     else:
         lines.append("（无）")
     lines.append("")
@@ -617,21 +710,79 @@ def render_fact_page(spec: dict) -> str:
     lines += ["## 派生指标", ""]
     derived = spec.get("derived_metrics") or []
     if derived:
-        lines += _table(["指标", "编码", "计算语言", "计算逻辑", "单位", "说明"], [
-            [m.get("name"), m.get("code"), m.get("expression_language"),
-             "`%s`" % _cell(m.get("expression")), m.get("unit"), m.get("description")]
+        lines += _table(["指标", "同义词/别名", "业务定义", "计算逻辑", "单位", "编码"], [
+            [m.get("name"), _synonyms_text(m.get("synonyms")),
+             m.get("description"), "`%s`" % _cell(m.get("expression")),
+             m.get("unit"), m.get("code")]
             for m in derived])
     else:
         lines.append("（无）")
     lines.append("")
 
-    lines += ["## 非指标字段", ""]
+    relations = spec.get("relations") or []
+    traces = spec.get("traces") or []
+    lines += ["## 溯源关系", ""]
+    if relations:
+        lines += _table(
+            ["指标事实", "明细事实", "关系", "基数", "join keys", "聚合说明", "证据场景", "置信度"], [
+                [r.get("from_fact_name"), r.get("to_fact_name"),
+                 r.get("relation_type"), r.get("cardinality"),
+                 _join_keys_text(r.get("join_keys")),
+                 r.get("aggregation_note") or "—",
+                 r.get("source_scenario_id") or "—",
+                 r.get("confidence")]
+                for r in relations])
+    else:
+        lines.append("（无）")
+    lines.append("")
+    lines += ["## 指标溯源", ""]
+    if traces:
+        lines += _table(
+            ["指标", "指标类型", "明细事实", "明细字段", "明细聚合", "证据场景", "置信度"], [
+                [t.get("metric_name"), t.get("metric_kind"),
+                 t.get("detail_fact_name"), t.get("detail_field_code") or "—",
+                 "`%s`" % _cell(t.get("aggregation_expression")),
+                 t.get("scenario_id") or "—", t.get("confidence")]
+                for t in traces])
+    else:
+        lines.append("（无）")
+    lines.append("")
+    operands = spec.get("operands") or []
+    lines += ["## 运算数", ""]
+    if operands:
+        lines += _table(["派生指标", "运算数", "类型", "角色", "系数"], [
+            [o.get("derived_name"), o.get("operand_name"), o.get("operand_kind"),
+             o.get("operand_role"), o.get("coefficient")]
+            for o in operands])
+    else:
+        lines.append("（无）")
+    lines.append("")
+
     fields = spec.get("fact_fields") or []
-    if fields:
-        lines += _table(["字段", "编码", "类型", "用途", "枚举", "说明"], [
-            [f.get("name"), f.get("code"), f.get("data_type"), f.get("role"),
+    measure_fields = [f for f in fields
+                      if _s(f.get("semantic_role")) == "measure"]
+    desc_fields = [f for f in fields
+                   if _s(f.get("semantic_role")) != "measure"]
+    lines += ["## 度量字段", ""]
+    if measure_fields:
+        lines += _table(["字段", "同义词/别名", "编码", "类型", "单位", "说明"], [
+            [f.get("name"), _synonyms_text(f.get("synonyms")),
+             f.get("code"), f.get("data_type"),
+             f.get("unit") or "—", f.get("description")]
+            for f in measure_fields])
+    else:
+        lines.append("（无）")
+    lines.append("")
+
+    lines += ["## 描述字段", ""]
+    if desc_fields:
+        lines += _table(["字段", "同义词/别名", "编码", "类型", "语义角色",
+                         "单位", "枚举", "说明"], [
+            [f.get("name"), _synonyms_text(f.get("synonyms")),
+             f.get("code"), f.get("data_type"),
+             f.get("semantic_role") or f.get("role"), f.get("unit") or "—",
              "是" if f.get("is_enum") else "否", f.get("description")]
-            for f in fields])
+            for f in desc_fields])
     else:
         lines.append("（无）")
     lines.append("")
@@ -869,6 +1020,16 @@ def _semantic_edges() -> list[tuple]:
         edges.append(("analytics/scenario/%s" % r["scenario_id"],
                       "analytics:scenarioUsesMcpService",
                       _service_slug(r["service_name"])))
+    try:
+        relation_rows = ke_db.psql_csv(
+            "SELECT from_fact_code, to_fact_code FROM analytics.v_fact_relation "
+            " WHERE status='active'")
+        for r in relation_rows:
+            edges.append(("analytics/fact/%s" % r["from_fact_code"],
+                          "analytics:factRelation",
+                          "analytics/fact/%s" % r["to_fact_code"]))
+    except Exception:  # noqa: BLE001
+        pass
     edges.extend(_binding_service_edges())
     return edges
 
@@ -919,9 +1080,9 @@ def _page_of(kind: str, spec: dict) -> dict:
         content = ""
         attrs = {
             "analytics:sqlStatement": _s(spec.get("source_sql")),
-            "analytics:semanticJson": (
-                json.dumps(spec.get("semantic_json") or {}, ensure_ascii=False, indent=2)
-                if spec.get("semantic_json") else ""),
+            "analytics:sqlSemantics": (
+                json.dumps(spec.get("sql_semantics") or {}, ensure_ascii=False, indent=2)
+                if spec.get("sql_semantics") else ""),
             "skos:note": render_scenario_note(spec),
         }
     else:
@@ -1267,7 +1428,7 @@ def mapping_lookup(mapping_object_type: str = "", mapping_object_id: str = "",
     mapping_error = ""
     if typ == "fact":
         fact_tables = ke_db.psql_csv(
-            "SELECT table_id, source_schema, source_table, is_primary, grain_keys::text "
+            "SELECT table_id, source_schema, source_table, role, grain_keys::text "
             "  FROM analytics.fact_table WHERE fact_id=%s AND status='active' "
             " ORDER BY sort_order, table_id" % _q(resolved))
         keys = {(str(t.get("source_schema") or ""), str(t.get("source_table") or ""))

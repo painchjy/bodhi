@@ -2,7 +2,7 @@
 
 与 roundtrip 测试的区别：这里不直接调用 MCP 工具，而是把任务交给「智能问数」
 智能体；只把 scenario_id 交给它，语义名称/单位/字段类型来自场景
-semantic_json.answers，验证它真的走 validate → plan → apply(confirm=true,
+sql_semantics.answers，验证它真的走 validate → plan → apply(confirm=true,
 dry_run=false)，并且写回 analytics 语义层与场景 wiki 页。
 """
 from __future__ import annotations
@@ -46,7 +46,7 @@ def test_agent_session_golden_apply(fact, scenario, golden_name):
 请按任务页 `bpmn/task/从标准取数场景提取语义层` 的 skos:note 执行：
 选任务并读任务页 → {VALIDATE} → 用场景绑定服务执行原 SQL 验证 →
 `{PLAN}`(scenario_id="{scenario}", fact_id="{fact}")。
-场景 `semantic_json.answers` 已包含完整中文名称/单位/字段类型/枚举，**不要**
+场景 `sql_semantics.answers` 已包含完整中文名称/单位/字段类型/枚举，**不要**
 再向用户追问，也不要在 plan 参数里重复传 answers。
 用户已确认：拿到 plan_id 后先 dry_run=true 展示 diff，再立即调用
 `{APPLY}`(scenario_id="{scenario}", kb_id="{kb}", plan_id=同一次 plan_id,
@@ -83,7 +83,7 @@ validation.mapping.status、validation.scenario.ok、validation.converged。
         attrs = (meta.get("ontology") or {}).get("attributes") or meta.get("attributes") or {}
         assert "## 固定筛选" in content and "## 关联路径" in content, content[:500]
         assert attrs.get("analytics:sqlStatement"), attrs.keys()
-        semantic = json.loads(attrs.get("analytics:semanticJson") or "{}")
+        semantic = json.loads(attrs.get("analytics:sqlSemantics") or "{}")
         assert semantic.get("version") == 1 and semantic.get("definitions"), semantic.keys()
         assert "skos:note" in attrs, attrs.keys()
     finally:

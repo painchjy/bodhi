@@ -13,8 +13,6 @@ CREATE TABLE IF NOT EXISTS analytics.dimension_table (
     table_id       text NOT NULL,
     source_schema  text NOT NULL DEFAULT '',
     source_table   text NOT NULL,
-    table_role     text NOT NULL DEFAULT 'base'
-                   CHECK (table_role IN ('base', 'view')),
     sort_order     integer NOT NULL DEFAULT 0,
     status         text NOT NULL DEFAULT 'active'
                    CHECK (status IN ('active', 'inactive')),
@@ -33,14 +31,14 @@ CREATE TRIGGER trg_dimension_table_updated BEFORE UPDATE ON analytics.dimension_
 FOR EACH ROW EXECUTE FUNCTION analytics.touch_updated_at();
 
 INSERT INTO analytics.dimension_table
-(dimension_id, table_id, source_schema, source_table, table_role, sort_order, status) VALUES
-('dim_tool_category_1level', 'tool_dimension', 'diag', 'tool_dimension', 'base', 10, 'active'),
-('dim_tool_category_1level', 'tool_dimension_all', 'diag', 'tool_dimension_all', 'view', 20, 'active'),
-('dim_tool_category_2level', 'tool_problem_dimension', 'diag', 'tool_problem_dimension', 'base', 10, 'active'),
-('dim_tool_category_2level', 'tool_problem_dimension_all', 'diag', 'tool_problem_dimension_all', 'view', 20, 'active')
+(dimension_id, table_id, source_schema, source_table, sort_order, status) VALUES
+('dim_tool_category_1level', 'tool_dimension', 'diag', 'tool_dimension', 10, 'active'),
+('dim_tool_category_1level', 'tool_dimension_all', 'diag', 'tool_dimension_all', 20, 'active'),
+('dim_tool_category_2level', 'tool_problem_dimension', 'diag', 'tool_problem_dimension', 10, 'active'),
+('dim_tool_category_2level', 'tool_problem_dimension_all', 'diag', 'tool_problem_dimension_all', 20, 'active')
 ON CONFLICT (dimension_id, table_id) DO UPDATE
 SET source_schema = EXCLUDED.source_schema, source_table = EXCLUDED.source_table,
-    table_role = EXCLUDED.table_role, sort_order = EXCLUDED.sort_order,
+    sort_order = EXCLUDED.sort_order,
     status = EXCLUDED.status;
 
 COMMIT;

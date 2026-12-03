@@ -73,6 +73,9 @@ def main() -> int:
     rel = URIRef(str(A) + "factUsesDimension")
     domain_ok = (rel, RDFS.domain, URIRef(str(A) + "Fact")) in g
     range_ok = (rel, RDFS.range, URIRef(str(A) + "Dimension")) in g
+    fact_rel = URIRef(str(A) + "factRelation")
+    fact_rel_domain = (fact_rel, RDFS.domain, URIRef(str(A) + "Fact")) in g
+    fact_rel_range = (fact_rel, RDFS.range, URIRef(str(A) + "Fact")) in g
     svc_rel = URIRef(str(A) + "objectUsesMcpService")
     svc_domain_ok = (svc_rel, RDFS.domain, URIRef("http://example.org/bpmn#DataObject")) in g
     svc_range_ok = (svc_rel, RDFS.range, URIRef("http://example.org/agent#MCPService")) in g
@@ -94,16 +97,18 @@ def main() -> int:
     checks = {
         "类 = Dimension/Fact/StandardQueryScenario/AnalysisCase（缺：%s）" % (missing_classes or "无"): not missing_classes,
         "对象属性（实际 %s）" % sorted(obj_props): obj_props == {
-            "factUsesDimension", "objectUsesMcpService", "scenarioBasedOnFact",
+            "factUsesDimension", "factRelation", "objectUsesMcpService",
+            "scenarioBasedOnFact",
             "scenarioUsesMcpService", "caseUsesFact", "caseUsesDimension",
             "caseUsesMcpService"},
         "数据属性 = grain/sql/semantic/databaseType/mapping*（实际 %s）" % sorted(data_props):
-            data_props == {"grain", "sqlStatement", "semanticJson", "databaseType",
+            data_props == {"grain", "sqlStatement", "sqlSemantics", "databaseType",
                            "mappingObjectType", "mappingObjectId", "mappingServiceId",
                            "platformMcpServiceId"},
         "工具调用事实挂 2 个工具分类维度；轮次事实不挂（实际 %s）" % by_fact: path_ok,
         "factUsesDimension domain=Fact": domain_ok,
         "factUsesDimension range=Dimension": range_ok,
+        "factRelation domain=range=Fact": fact_rel_domain and fact_rel_range,
         "objectUsesMcpService domain=DataObject": svc_domain_ok,
         "objectUsesMcpService range=MCPService": svc_range_ok,
         "Scenario 来源 Fact + 使用 MCP 服务": case_domain_ok,

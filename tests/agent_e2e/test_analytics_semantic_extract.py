@@ -359,7 +359,10 @@ COMMIT;
         assert plan.get("ready_to_apply") is False
         assert plan.get("target_fact") is None
         assert plan.get("target_source") == "create"
-        assert any(q.get("kind") == "fact_label" for q in plan["questions"])
+        # 新事实名称/粒度按场景名与 SQL 声明兜底：不再追问 fact_label，只回非阻断 bootstrap
+        assert not any(q.get("kind") == "fact_label" for q in plan["questions"])
+        assert any(q.get("kind") == "fact_bootstrap" and not q.get("blocking")
+                   for q in plan["questions"]), plan["questions"]
         assert not any(q.get("kind") == "label" and q.get("code") == "turns"
                        for q in plan["questions"])
 
@@ -395,10 +398,10 @@ COMMIT;
             % ke_db.sql_str(fact))
         assert fact_row and fact_row[0]["name"] == "Agent轮次事实"
         tables = ke_db.psql_csv(
-            "SELECT source_schema, source_table, is_primary FROM analytics.fact_table "
+            "SELECT source_schema, source_table, role FROM analytics.fact_table "
             "WHERE fact_id=%s AND status='active'" % ke_db.sql_str(fact))
         assert tables and tables[0]["source_table"] == "agent_turn_fact"
-        assert tables[0]["is_primary"] in (True, "t", "true")
+        assert tables[0]["role"] == "primary"
         metrics = {r["code"] for r in ke_db.psql_csv(
             "SELECT code FROM analytics.base_metric WHERE fact_id=%s AND status='active'"
             % ke_db.sql_str(fact))}
@@ -452,3 +455,28 @@ def test_all_standard_scenarios_plan_without_blocking():
         if not plan["sql"]["tables"]:
             failures.setdefault(scenario, {}).setdefault("no_tables", True)
     assert not failures, failures
+
+
+@pytest.mark.agent_e2e
+@pytest.mark.skipif(not E2E, reason="set BODHI_RUN_ANALYTICS_E2E=1 to run live MCP tests")
+def test_batch_three_scenarios_one_plan_and_specific_services():
+    """批量 scenario_ids：一次合并分析、一个 plan_id、只同步具体服务。"""
+    client = MCP()
+    ids = ["sc_tool_usage", "sc_tool_unused", "sc_tool_problem_usage"]
+    plan = client.call(PLAN, {"scenario_ids": ids,
+                              "fact_id": "fact_agent_tool_call"})
+    assert plan.get("ok") is True, plan
+    assert plan.get("scenario_ids") == ids, plan.get("scenario_ids")
+    assert plan.get("plan_id")
+    assert [s.get("scenario_id") for s in plan.get("scenarios") or []] == ids
+
+    # 三个场景的指标合并进同一个 plan，并按 code 去重（不重复写同一指标）
+    codes = [c.get("code") for c in
+             (plan["coverage"]["base_metrics"] + plan["missing"]["base_metrics"]
+              + plan["coverage"]["derived_metrics"]
+              + plan["missing"]["derived_metrics"])]
+    assert len(codes) == len(set(codes)), codes
+    assert "usage_count" in codes or "used_tool_count" in codes, codes
+    # 只投影场景绑定的具体服务，不是全量 active 服务
+    assert plan.get("services") == ["svc_postgresql"], plan.get("services")
+    assert not plan.get("ignored_answers"), plan.get("ignored_answers")

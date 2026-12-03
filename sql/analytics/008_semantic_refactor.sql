@@ -100,12 +100,12 @@ UPDATE analytics.fact_dimension fd SET
  WHERE fd.fact_id = x.fact_id AND fd.dimension_id = x.dimension_id;
 
 INSERT INTO analytics.binding
-(binding_id, object_type, object_id, service_id, binding_type, tool_name, status, metadata_hash)
+(binding_id, object_type, object_id, service_id, binding_type, tool_name, status)
 VALUES
 ('bind_dim_tool_category_1level', 'dimension', 'dim_tool_category_1level',
- 'svc_postgresql', 'self_service', '', 'active', '{}'::jsonb),
+ 'svc_postgresql', 'self_service', '', 'active'),
 ('bind_dim_tool_category_2level', 'dimension', 'dim_tool_category_2level',
- 'svc_postgresql', 'self_service', '', 'active', '{}'::jsonb)
+ 'svc_postgresql', 'self_service', '', 'active')
 ON CONFLICT (binding_id) DO UPDATE
 SET object_type = EXCLUDED.object_type, object_id = EXCLUDED.object_id,
     service_id = EXCLUDED.service_id, binding_type = EXCLUDED.binding_type,
@@ -115,28 +115,28 @@ DELETE FROM analytics.field_mapping WHERE mapping_id LIKE 'map_dim_toolcat%';
 
 INSERT INTO analytics.field_mapping
 (mapping_id, binding_id, semantic_kind, semantic_id, source_type, source_schema,
- source_table, source_column, data_type, aggregation, expression, sort_order, note, status) VALUES
+ source_table, source_column, data_type, aggregation, expression, sort_order, status) VALUES
 ('map_dim_toolcat1_key', 'bind_dim_tool_category_1level', 'dimension_key',
  'dim_tool_category_1level.tool_code', 'mcp_table', 'diag', 'tool_dimension',
- 'tool_code', 'text', '', '', 10, '用途分类成员键', 'active'),
+ 'tool_code', 'text', '', '', 10, 'active'),
 ('map_dim_toolcat1_name', 'bind_dim_tool_category_1level', 'dimension_attribute',
  'dim_tool_category_1level.tool_category', 'mcp_table', 'diag', 'tool_dimension',
- 'category_name', 'text', '', '', 20, '用途分类名称', 'active'),
+ 'category_name', 'text', '', '', 20, 'active'),
 ('map_dim_toolcat2_key', 'bind_dim_tool_category_2level', 'dimension_key',
  'dim_tool_category_2level.tool_code', 'mcp_table', 'diag', 'tool_problem_dimension',
- 'tool_code', 'text', '', '', 10, '问题分类成员键', 'active'),
+ 'tool_code', 'text', '', '', 10, 'active'),
 ('map_dim_toolcat2_l1', 'bind_dim_tool_category_2level', 'dimension_attribute',
  'dim_tool_category_2level.problem_l1_name', 'mcp_table', 'diag', 'tool_problem_dimension',
- 'problem_l1_name', 'text', '', '', 20, '问题第一层', 'active'),
+ 'problem_l1_name', 'text', '', '', 20, 'active'),
 ('map_dim_toolcat2_l2', 'bind_dim_tool_category_2level', 'dimension_attribute',
  'dim_tool_category_2level.category_l2_name', 'mcp_table', 'diag', 'tool_problem_dimension',
- 'category_l2_name', 'text', '', '', 30, '工具分类第二层', 'active')
+ 'category_l2_name', 'text', '', '', 30, 'active')
 ON CONFLICT (mapping_id) DO UPDATE
 SET binding_id = EXCLUDED.binding_id, semantic_kind = EXCLUDED.semantic_kind,
     semantic_id = EXCLUDED.semantic_id, source_type = EXCLUDED.source_type,
     source_schema = EXCLUDED.source_schema, source_table = EXCLUDED.source_table,
     source_column = EXCLUDED.source_column, data_type = EXCLUDED.data_type,
-    sort_order = EXCLUDED.sort_order, note = EXCLUDED.note, status = EXCLUDED.status;
+    sort_order = EXCLUDED.sort_order, status = EXCLUDED.status;
 
 DROP VIEW IF EXISTS analytics.v_dimension_mapping CASCADE;
 DROP TABLE IF EXISTS analytics.dimension_mapping CASCADE;

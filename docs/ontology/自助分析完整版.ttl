@@ -38,12 +38,12 @@ analytics:Dimension rdf:type owl:Class ;
 
 analytics:Fact rdf:type owl:Class ;
     rdfs:label "事实"@zh ;
-    rdfs:comment "分析事实（如 Agent 轮次、工具调用）。事实页是只读投影：粒度、维度键、基础指标、派生指标、非指标字段来自 analytics.fact / fact_dimension / base_metric / derived_metric / fact_field；基础指标与派生指标分节展示。"@zh ;
+    rdfs:comment "分析事实（如 Agent 轮次、工具调用）。事实页是只读投影：粒度键、维度、基础指标、派生指标、度量字段、描述字段来自 analytics.fact / fact_dimension / base_metric / derived_metric / fact_field；指标与字段分节展示，物理表列不在页面上。"@zh ;
     rdfs:subClassOf bpmn:DataObject .
 
 analytics:StandardQueryScenario rdf:type owl:Class ;
     rdfs:label "标准取数场景"@zh ;
-    rdfs:comment "可复用的标准取数场景/建模起点：来源定位、来源事实、固定筛选、关联路径与说明。场景页是只读投影；join/filter 明细在 analytics.scenario_join / scenario_filter；来源事实在 analytics.scenario_fact。"@zh ;
+    rdfs:comment "可复用的标准取数场景/建模起点：来源定位、来源事实、固定筛选、关联路径与说明。场景页是只读投影：SQL 在 analytics:sqlStatement，SQL 无法直接提取的补充语义在 analytics:sqlSemantics；固定筛选/关联路径等展示内容进 skos:note；来源事实/服务由图关系面板表达。join/filter 明细在 analytics.scenario_join / scenario_filter；来源事实在 analytics.scenario_fact。"@zh ;
     rdfs:subClassOf owl:Thing .
 
 analytics:AnalysisCase rdf:type owl:Class ;
@@ -60,6 +60,12 @@ analytics:factUsesDimension rdf:type owl:ObjectProperty ;
     rdfs:domain analytics:Fact ;
     rdfs:range analytics:Dimension ;
     rdfs:comment "事实可用的维度（事实→维度通路）。类级通路供 ontology_paths 枚举；实例级可选维度以 analytics.fact_dimension 及事实页「维度键」为准。同一个事实可连多个维度（如工具分类的 2 层与 1 层两个维度实例）。"@zh .
+
+analytics:factRelation rdf:type owl:ObjectProperty ;
+    rdfs:label "事实关系"@zh ;
+    rdfs:domain analytics:Fact ;
+    rdfs:range analytics:Fact ;
+    rdfs:comment "事实之间的语义关系（典型：指标事实→明细事实）。只表达关系，不表达物理 join；join key 与聚合表达式在 analytics.fact_relation / metric_trace。"@zh .
 
 analytics:objectUsesMcpService rdf:type owl:ObjectProperty ;
     rdfs:label "使用 MCP 服务"@zh ;
@@ -106,6 +112,18 @@ analytics:grain rdf:type owl:DatatypeProperty ;
     rdfs:domain analytics:Fact ;
     rdfs:range xsd:string ;
     rdfs:comment "事实一行的业务粒度（如 session_id + turn_id）。页面上的值是配置表 analytics.fact.grain 的投影，不是第二份定义。"@zh .
+
+analytics:sqlStatement rdf:type owl:DatatypeProperty ;
+    rdfs:label "SQL 语句"@zh ;
+    rdfs:domain analytics:StandardQueryScenario ;
+    rdfs:range xsd:string ;
+    rdfs:comment "标准取数场景的可执行 SELECT 语句；来源配置表 analytics.scenario.source_sql。页面只读投影，执行前由场景绑定的 MCP 服务校验。"@zh .
+
+analytics:sqlSemantics rdf:type owl:DatatypeProperty ;
+    rdfs:label "SQL 语义补充"@zh ;
+    rdfs:domain analytics:StandardQueryScenario ;
+    rdfs:range xsd:string ;
+    rdfs:comment "SQL 无法直接提取、但对生成 SQL/解释指标必需的补充语义（指标目的/用途、表角色、口径说明等），JSON 字符串；来源配置表 analytics.scenario.semantic_json。SQL 别名能提取的语义优先，不要求在本属性重复。"@zh .
 
 analytics:databaseType rdf:type owl:DatatypeProperty ;
     rdfs:label "数据库类型"@zh ;

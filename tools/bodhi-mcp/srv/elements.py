@@ -43,6 +43,28 @@ from srv.text import normalize_name  # noqa: E402
 
 TYPE_PENDING = "ontology:PendingMerge"   # 仅历史遗留页只读识别（2026-10-10 起不再生成）
 
+# analytics 语义对象的**只读投影**类：页面由 analytics 配置 + sync_pages 生成，
+# 设计/抽取写库不得直接建/改（除非调用方显式 projection_write=true）。
+PROJECTION_ONLY_TYPES = frozenset({
+    "analytics:Fact", "analytics:Dimension", "analytics:StandardQueryScenario",
+})
+
+
+def projection_only_violation(node: dict, projection_write: bool = False) -> dict | None:
+    """投影类页面的写入门禁（纯函数）：返回 violation 或不拦（None）。"""
+    node = node if isinstance(node, dict) else {}
+    cls = str(node.get("type") or "").strip()
+    if cls not in PROJECTION_ONLY_TYPES or projection_write:
+        return None
+    return {
+        "kind": "projection_only", "name": str(node.get("name") or "").strip(),
+        "type": cls, "blocking": True,
+        "reason": ("该本体类是 analytics 配置的只读投影：请用 scenario_save / "
+                   "scenario_semantic_apply 写配置后由 sync_pages 生成页面；"
+                   "确需手工写时显式投影写入（projection_write=true）"),
+    }
+
+
 
 def _warn_noncanonical_ids(strategies: list, subject: str = "") -> list[dict]:
     """把 `how != existing/new` 的页挑出来告警（日志 + 返回值），并**只报一次**同样的 slug。
@@ -584,7 +606,7 @@ def _other_kb_same_name(kb_id: str, names: list[str]) -> list[dict]:
 
 def design_elements(model_key: str, model: dict, nodes: list, edges: list, doc_meta: dict,
                     upstream: list | None = None, kb_id: str = "",
-                    context: str = "") -> tuple[list, dict]:
+                    context: str = "", projection_write: bool = False) -> tuple[list, dict]:
     """把**设计报告/建模结果**里的节点/关系转成「要素载荷」（与抽取路径同形），并做本体合规校验。
 
     - 节点：`{name, type, definition, description, source_text?, aliases?}` → 一页；
@@ -609,6 +631,10 @@ def design_elements(model_key: str, model: dict, nodes: list, edges: list, doc_m
         cls = (node.get("type") or "").strip()
         if not name or not cls:
             violations.append({"kind": "node", "name": name, "reason": "缺少 name 或 type"})
+            continue
+        _projection = projection_only_violation(node, projection_write)
+        if _projection:
+            violations.append(_projection)
             continue
         info = meta.get(cls)
         if not info:
@@ -747,6 +773,9 @@ def design_elements(model_key: str, model: dict, nodes: list, edges: list, doc_m
     cross_kb = _other_kb_same_name(kb_id, unresolved)
     return payloads, {"edges": accepted, "violations": violations, "unmatched": [],
                       "source": source_counts,
+                      "projection_only_skipped": [
+                          {"name": v.get("name"), "type": v.get("type")}
+                          for v in violations if v.get("kind") == "projection_only"],
                       "retract_edges": retract_edges,
                       "cross_kb_same_name": cross_kb,
                       # 身份注入回执（2026-10-01）：会话类节点的 tenantName/agentName 由服务端注入，

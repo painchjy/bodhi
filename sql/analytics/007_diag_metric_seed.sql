@@ -39,34 +39,33 @@ SET fact_id = EXCLUDED.fact_id, code = EXCLUDED.code, name = EXCLUDED.name,
 
 INSERT INTO analytics.base_metric
 (metric_id, fact_id, code, name, description, data_type, unit, aggregation,
- additivity, filter_expression, format, sort_order, status) VALUES
+ additivity, filter_expression, sort_order, status) VALUES
 ('bm_turn_total_tokens', 'fact_agent_turn', 'total_tokens', '总 Token',
- 'usage.total_tokens 求和。', 'bigint', 'token', 'sum', 'additive', '', '#,##0', 50, 'active'),
+ 'usage.total_tokens 求和。', 'bigint', 'token', 'sum', 'additive', '', 50, 'active'),
 ('bm_turn_cached_tokens', 'fact_agent_turn', 'cached_tokens', '缓存 Token',
- 'usage.cached_tokens 求和。', 'bigint', 'token', 'sum', 'additive', '', '#,##0', 60, 'active'),
+ 'usage.cached_tokens 求和。', 'bigint', 'token', 'sum', 'additive', '', 60, 'active'),
 ('bm_tool_result_chars', 'fact_agent_tool_call', 'tool_result_chars', '工具返回字符数',
- 'result_chars 求和；用于观察回执体积。', 'bigint', 'chars', 'sum', 'additive', '', '#,##0', 50, 'active'),
+ 'result_chars 求和；用于观察回执体积。', 'bigint', 'chars', 'sum', 'additive', '', 50, 'active'),
 ('bm_tool_success_count', 'fact_agent_tool_call', 'tool_success_count', '工具成功次数',
- '只统计 tool_success=true。', 'integer', '次', 'count', 'additive', 'tool_success = true', '#,##0', 60, 'active')
+ '只统计 tool_success=true。', 'integer', '次', 'count', 'additive', 'tool_success = true', 60, 'active')
 ON CONFLICT (metric_id) DO UPDATE
 SET fact_id = EXCLUDED.fact_id, code = EXCLUDED.code, name = EXCLUDED.name,
     description = EXCLUDED.description, data_type = EXCLUDED.data_type,
     unit = EXCLUDED.unit, aggregation = EXCLUDED.aggregation,
     additivity = EXCLUDED.additivity, filter_expression = EXCLUDED.filter_expression,
-    format = EXCLUDED.format, sort_order = EXCLUDED.sort_order, status = EXCLUDED.status;
+    sort_order = EXCLUDED.sort_order, status = EXCLUDED.status;
 
 INSERT INTO analytics.derived_metric
 (metric_id, fact_id, code, name, description, expression_language, expression,
- unit, format, dependencies, sort_order, status) VALUES
+ unit, sort_order, status) VALUES
 ('dm_tool_avg_result_chars', 'fact_agent_tool_call', 'tool_avg_result_chars', '工具平均返回字符数',
  'avg(result_chars)；用于定位返回体过大的工具。', 'pseudo', 'avg(result_chars)',
- 'chars', '#,##0.0', '["bm_tool_result_chars", "bm_tool_call_count"]'::jsonb, 40, 'active')
+ 'chars', 40, 'active')
 ON CONFLICT (metric_id) DO UPDATE
 SET fact_id = EXCLUDED.fact_id, code = EXCLUDED.code, name = EXCLUDED.name,
     description = EXCLUDED.description, expression_language = EXCLUDED.expression_language,
-    expression = EXCLUDED.expression, unit = EXCLUDED.unit, format = EXCLUDED.format,
-    dependencies = EXCLUDED.dependencies, sort_order = EXCLUDED.sort_order,
-    status = EXCLUDED.status;
+    expression = EXCLUDED.expression, unit = EXCLUDED.unit,
+    sort_order = EXCLUDED.sort_order, status = EXCLUDED.status;
 
 -- 语义页不暴露物理表：平均耗时用伪表达式，物理表只在 field_mapping
 UPDATE analytics.derived_metric
@@ -75,46 +74,46 @@ UPDATE analytics.derived_metric
 
 INSERT INTO analytics.field_mapping
 (mapping_id, binding_id, semantic_kind, semantic_id, source_type, source_schema,
- source_table, source_column, data_type, aggregation, expression, sort_order, note, status) VALUES
+ source_table, source_column, data_type, aggregation, expression, sort_order, status) VALUES
 ('map_turn_event_time', 'bind_fact_agent_turn', 'non_metric_field', 'ff_turn_event_time',
- 'mcp_table', 'diag', 'agent_turn_fact', 'event_time', 'timestamptz', '', '', 110, '事件时间', 'active'),
+ 'mcp_table', 'diag', 'agent_turn_fact', 'event_time', 'timestamptz', '', '', 110, 'active'),
 ('map_turn_total_tokens', 'bind_fact_agent_turn', 'non_metric_field', 'ff_turn_total_tokens',
- 'mcp_table', 'diag', 'agent_turn_fact', 'total_tokens', 'bigint', '', '', 120, '总 token', 'active'),
+ 'mcp_table', 'diag', 'agent_turn_fact', 'total_tokens', 'bigint', '', '', 120, 'active'),
 ('map_turn_cached_tokens', 'bind_fact_agent_turn', 'non_metric_field', 'ff_turn_cached_tokens',
- 'mcp_table', 'diag', 'agent_turn_fact', 'cached_tokens', 'bigint', '', '', 130, '缓存 token', 'active'),
+ 'mcp_table', 'diag', 'agent_turn_fact', 'cached_tokens', 'bigint', '', '', 130, 'active'),
 ('map_tool_code', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_code',
- 'mcp_table', 'diag', 'agent_tool_call_fact', 'tool_code', 'text', '', '', 45, '工具维度键', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call_fact', 'tool_code', 'text', '', '', 45, 'active'),
 ('map_tool_round_no', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_round_no',
- 'mcp_table', 'diag', 'agent_tool_call_fact', 'round_no', 'integer', '', '', 75, '轮次', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call_fact', 'round_no', 'integer', '', '', 75, 'active'),
 ('map_tool_call_no', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_call_no',
- 'mcp_table', 'diag', 'agent_tool_call_fact', 'tool_call_no', 'integer', '', '', 65, '调用序号', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call_fact', 'tool_call_no', 'integer', '', '', 65, 'active'),
 ('map_tool_event_time', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_event_time',
- 'mcp_table', 'diag', 'agent_tool_call_fact', 'event_time', 'timestamptz', '', '', 90, '事件时间', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call_fact', 'event_time', 'timestamptz', '', '', 90, 'active'),
 ('map_tool_result_chars', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_result_chars',
- 'mcp_table', 'diag', 'agent_tool_call_fact', 'result_chars', 'integer', '', '', 95, '返回字符数', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call_fact', 'result_chars', 'integer', '', '', 95, 'active'),
 ('map_tool_success', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_success',
- 'mcp_table', 'diag', 'agent_tool_call_fact', 'tool_success', 'boolean', '', '', 85, '是否成功', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call_fact', 'tool_success', 'boolean', '', '', 85, 'active'),
 ('map_metric_turn_total', 'bind_fact_agent_turn', 'base_metric', 'bm_turn_total_tokens',
- 'mcp_table', 'diag', 'agent_turn_fact', 'total_tokens', 'bigint', 'sum', '', 140, '总 token', 'active'),
+ 'mcp_table', 'diag', 'agent_turn_fact', 'total_tokens', 'bigint', 'sum', '', 140, 'active'),
 ('map_metric_turn_cached', 'bind_fact_agent_turn', 'base_metric', 'bm_turn_cached_tokens',
- 'mcp_table', 'diag', 'agent_turn_fact', 'cached_tokens', 'bigint', 'sum', '', 150, '缓存 token', 'active'),
+ 'mcp_table', 'diag', 'agent_turn_fact', 'cached_tokens', 'bigint', 'sum', '', 150, 'active'),
 ('map_metric_tool_result_chars', 'bind_fact_agent_tool_call', 'base_metric', 'bm_tool_result_chars',
- 'mcp_table', 'diag', 'agent_tool_call_fact', 'result_chars', 'bigint', 'sum', '', 160, '返回字符数', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call_fact', 'result_chars', 'bigint', 'sum', '', 160, 'active'),
 ('map_metric_tool_success', 'bind_fact_agent_tool_call', 'base_metric', 'bm_tool_success_count',
- 'mcp_table', 'diag', 'agent_tool_call_fact', 'tool_code', 'text', 'count', 'tool_success = true', 170, '成功次数', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call_fact', 'tool_code', 'text', 'count', 'tool_success = true', 170, 'active'),
 ('map_tool_duration_ms', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_duration_ms',
- 'mcp_table', 'diag', 'agent_tool_call_fact', 'duration_ms', 'numeric', '', '', 92, '工具耗时', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call_fact', 'duration_ms', 'numeric', '', '', 92, 'active'),
 ('map_tool_result_bytes', 'bind_fact_agent_tool_call', 'non_metric_field', 'ff_tool_result_bytes',
- 'mcp_table', 'diag', 'agent_tool_call_fact', 'result_bytes', 'integer', '', '', 96, '返回字节数', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call_fact', 'result_bytes', 'integer', '', '', 96, 'active'),
 ('map_turn_input_prompt', 'bind_fact_agent_turn', 'non_metric_field', 'ff_turn_input_prompt',
- 'mcp_table', 'diag', 'agent_turn_fact', 'input_prompt', 'text', '', '', 65, '输入提示词', 'active')
+ 'mcp_table', 'diag', 'agent_turn_fact', 'input_prompt', 'text', '', '', 65, 'active')
 ON CONFLICT (mapping_id) DO UPDATE
 SET binding_id = EXCLUDED.binding_id, semantic_kind = EXCLUDED.semantic_kind,
     semantic_id = EXCLUDED.semantic_id, source_type = EXCLUDED.source_type,
     source_schema = EXCLUDED.source_schema, source_table = EXCLUDED.source_table,
     source_column = EXCLUDED.source_column, data_type = EXCLUDED.data_type,
     aggregation = EXCLUDED.aggregation, expression = EXCLUDED.expression,
-    sort_order = EXCLUDED.sort_order, note = EXCLUDED.note, status = EXCLUDED.status;
+    sort_order = EXCLUDED.sort_order, status = EXCLUDED.status;
 
 -- 旧 seed 的物理表/列修正（保持单一物理映射真源）
 UPDATE analytics.field_mapping

@@ -49,17 +49,16 @@ def _sem(snap, scenario: str = ""):
     base = sorted((r["code"], r.get("name"), r.get("description") or "",
                    r.get("data_type"), r.get("unit"), r.get("aggregation"),
                    r.get("additivity"), r.get("filter_expression") or "",
-                   r.get("format") or "", r.get("sort_order"))
+                   r.get("sort_order"))
                   for r in d["base_metric"])
     derived = sorted((r["code"], r.get("name"), r.get("description") or "",
                       re.sub(r"\s+", "", r.get("expression") or ""),
-                      r.get("unit"), r.get("format") or "",
-                      r.get("sort_order")) for r in d["derived_metric"])
+                      r.get("unit"), r.get("sort_order")) for r in d["derived_metric"])
     fields = sorted((r["code"], r.get("name"), r.get("data_type"), r.get("role"),
                      bool(r.get("is_enum")), r.get("description") or "",
                      r.get("sort_order")) for r in d["fact_field"])
     tables = sorted((r.get("source_schema"), r.get("source_table"),
-                     bool(r.get("is_primary")),
+                     r.get("role") or "",
                      tuple(r.get("grain_keys") or [])) for r in d["fact_table"])
     dims = sorted((r.get("dimension_id"), r.get("fact_key"), r.get("dimension_key"),
                    r.get("join_type")) for r in d["fact_dimension"])
@@ -77,7 +76,7 @@ def _sem(snap, scenario: str = ""):
 @pytest.mark.agent_e2e
 @pytest.mark.skipif(not E2E, reason="set BODHI_RUN_ANALYTICS_E2E=1 to run live MCP tests")
 def test_golden_roundtrip_without_caller_answers():
-    """场景 semantic_json 自带完整 answers：删除语义后 plan/apply 不需要再追问。"""
+    """场景 sql_semantics 自带完整 answers：删除语义后 plan/apply 不需要再追问。"""
     kb = _kb_id(); c = MCP()
     restores = []
     try:

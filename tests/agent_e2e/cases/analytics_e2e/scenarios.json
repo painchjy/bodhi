@@ -1,0 +1,310 @@
+{
+ "version": "1.0",
+ "shared_fact": {
+  "fact_id": "e2e_fact_agent_tool_call",
+  "code": "agent_tool_call",
+  "grain": "session_id + message_id + tool_call_id",
+  "fact_table": {
+   "schema": "diag",
+   "table": "agent_tool_call_fact",
+   "table_id": "tool_call_fact",
+   "role": "primary",
+   "grain_keys": [
+    "session_id",
+    "message_id",
+    "tool_call_id"
+   ]
+  }
+ },
+ "grain_rule": "所有场景声明 grain 必须是事实粒度键的子集（_grain_relation=exact/fact_contains），否则 plan 会 blocking；这里统一用完整事实粒度。",
+ "scenarios": [
+  {
+   "scenario_id": "e2e_sc_a1",
+   "phase": "group_a",
+   "name": "E2E 工具返回体量/成功率（空库首个场景）",
+   "intent": "空库从零建事实、事实表、binding；SQL 中文列别名一次给全语义，不传 answers",
+   "description": "工具调用事实无维度聚合；验证事实/事实表/binding 从零创建与指标/字段提取。",
+   "create_fact": true,
+   "source_sql": "SELECT\n-- grain: session_id, message_id, tool_call_id\nf.tool_code AS \"工具编码\",\n       count(f.tool_call_id) AS \"工具调用次数\",\n       sum(f.result_chars) AS \"工具返回字符数\",\n       count(f.tool_code) FILTER (WHERE f.tool_success) AS \"工具成功次数\"\n  FROM diag.agent_tool_call_fact f\n GROUP BY f.tool_code",
+   "answers": {},
+   "expected": {
+    "base_metrics": [
+     "工具调用次数",
+     "工具返回字符数",
+     "工具成功次数"
+    ],
+    "derived_metrics": [],
+    "fact_fields": [
+     "工具编码"
+    ],
+    "dimension_links": []
+   },
+   "parity": {
+    "metrics": [
+     {
+      "name": "工具调用次数",
+      "aggregation": "count",
+      "source_column": "tool_call_id",
+      "filter": ""
+     },
+     {
+      "name": "工具返回字符数",
+      "aggregation": "sum",
+      "source_column": "result_chars",
+      "filter": ""
+     },
+     {
+      "name": "工具成功次数",
+      "aggregation": "count",
+      "filter": "tool_success = true"
+     }
+    ],
+    "fields": [
+     {
+      "name": "工具编码",
+      "source_column": "tool_code"
+     }
+    ],
+    "dimensions": []
+   },
+   "expected_new": {},
+   "baseline_scenario": "sc_tool_return_chars",
+   "note": "parity 使用修复后 bodhi 基线里的指标名/聚合/物理列，不含单位与类型（需 answers.metrics）。"
+  },
+  {
+   "scenario_id": "e2e_sc_a2",
+   "phase": "group_a",
+   "name": "E2E 工具失败分布/平均耗时（复用事实）",
+   "intent": "复用 A1 事实，增量补失败次数、平均耗时与错误码字段",
+   "description": "同一事实的增量语义：布尔 FILTER 转指标过滤；avg 走基础指标。",
+   "create_fact": false,
+   "source_sql": "SELECT\n-- grain: session_id, message_id, tool_call_id\nf.tool_code AS \"工具编码\",\n       f.error_code AS \"错误码\",\n       count(f.tool_code) FILTER (WHERE NOT f.tool_success) AS \"工具失败次数\",\n       avg(f.duration_ms) AS \"工具平均耗时\"\n  FROM diag.agent_tool_call_fact f\n GROUP BY f.tool_code, f.error_code",
+   "answers": {},
+   "expected": {
+    "base_metrics": [
+     "工具失败次数",
+     "工具平均耗时"
+    ],
+    "derived_metrics": [],
+    "fact_fields": [
+     "错误码"
+    ],
+    "dimension_links": []
+   },
+   "parity": {
+    "metrics": [],
+    "fields": [
+     {
+      "name": "错误码",
+      "source_column": "error_code"
+     }
+    ],
+    "dimensions": []
+   },
+   "expected_new": {
+    "metrics": [
+     "工具失败次数",
+     "工具平均耗时"
+    ],
+    "fields": [],
+    "dimensions": []
+   },
+   "baseline_scenario": "sc_tool_return_chars",
+   "note": "基线里同名“工具失败次数”仍带旧 filter status='error'，此处按 tool_success=false 重建，属预期修正。"
+  },
+  {
+   "scenario_id": "e2e_sc_a3",
+   "phase": "group_a",
+   "name": "E2E 单次平均返回字符数（复用事实 + 派生指标）",
+   "intent": "复用事实，增量补轮次号字段与派生指标表达式",
+   "description": "派生指标来自可执行 SQL 表达式；空库不传 answers。",
+   "create_fact": false,
+   "source_sql": "SELECT\n-- grain: session_id, message_id, tool_call_id\nf.tool_code AS \"工具编码\",\n       f.round_no AS \"轮次号\",\n       count(f.tool_call_id) AS \"工具调用次数\",\n       sum(f.result_chars) / NULLIF(count(f.tool_call_id), 0) AS \"工具平均返回字符数\"\n  FROM diag.agent_tool_call_fact f\n GROUP BY f.tool_code, f.round_no",
+   "answers": {},
+   "expected": {
+    "base_metrics": [
+     "工具调用次数"
+    ],
+    "derived_metrics": [
+     "工具平均返回字符数"
+    ],
+    "fact_fields": [
+     "轮次号"
+    ],
+    "dimension_links": []
+   },
+   "parity": {
+    "metrics": [],
+    "fields": [
+     {
+      "name": "轮次号",
+      "source_column": "round_no"
+     }
+    ],
+    "dimensions": []
+   },
+   "expected_new": {
+    "metrics": [
+     "工具平均返回字符数"
+    ],
+    "fields": [],
+    "dimensions": []
+   },
+   "baseline_scenario": "sc_tool_return_chars",
+   "note": "基线“工具平均返回字符数”是 pseudo avg(result_chars)；此处为可执行 SQL 派生式，表达式不同属预期。"
+  },
+  {
+   "scenario_id": "e2e_sc_b1",
+   "phase": "group_b",
+   "name": "E2E 工具使用频次（1 层工具维度）",
+   "intent": "增量：JOIN 已登记 1 层工具维度，plan 生成 fact_dimension 链接",
+   "description": "维表在前不误判；维度列不落事实字段，维度链接由 dimension_table + JOIN 推导。",
+   "create_fact": false,
+   "source_sql": "SELECT\n-- grain: session_id, message_id, tool_call_id\nd.tool_code AS \"工具编码\",\n       d.tool_name AS \"工具名称\",\n       d.category_name AS \"工具分类\",\n       count(f.tool_call_id) AS \"工具调用次数\"\n  FROM diag.agent_tool_call_fact f\n  LEFT JOIN diag.tool_dimension d ON d.tool_code = f.tool_code\n GROUP BY d.tool_code, d.tool_name, d.category_name",
+   "answers": {},
+   "expected": {
+    "base_metrics": [
+     "工具调用次数"
+    ],
+    "derived_metrics": [],
+    "fact_fields": [],
+    "dimension_links": [
+     "tool_category_1level"
+    ]
+   },
+   "parity": {
+    "metrics": [
+     {
+      "name": "工具调用次数",
+      "aggregation": "count",
+      "source_column": "tool_call_id",
+      "filter": ""
+     }
+    ],
+    "fields": [],
+    "dimensions": [
+     {
+      "dimension": "tool_category_1level",
+      "fact_key": "tool_code",
+      "dimension_key": "tool_code",
+      "join_type": "left"
+     }
+    ]
+   },
+   "expected_new": {},
+   "baseline_scenario": "sc_tool_usage",
+   "note": "1 层维度由 dimensions.json.early 在 Group B 前经 analytics-admin /api/row 建好。"
+  },
+  {
+   "scenario_id": "e2e_sc_b2",
+   "phase": "group_b",
+   "name": "E2E 工具参数/返回体量（1 层维度 + 增量字段）",
+   "intent": "增量补事实字段 round_no/tool_call_no 与 sum(args_chars)/sum(result_bytes) 指标，并复用维度链接",
+   "description": "同一事实继续累积语义；仅补 SQL 中出现但语义层缺失的项。",
+   "create_fact": false,
+   "source_sql": "SELECT\n-- grain: session_id, message_id, tool_call_id\nf.tool_code AS \"工具编码\",\n       f.round_no AS \"轮次号\",\n       f.tool_call_no AS \"调用序号\",\n       sum(f.args_chars) AS \"工具参数字符数\",\n       sum(f.result_bytes) AS \"工具返回字节数\",\n       sum(f.result_chars) AS \"工具返回字符数\"\n  FROM diag.agent_tool_call_fact f\n  LEFT JOIN diag.tool_dimension d ON d.tool_code = f.tool_code\n GROUP BY f.tool_code, f.round_no, f.tool_call_no",
+   "answers": {},
+   "expected": {
+    "base_metrics": [
+     "工具参数字符数",
+     "工具返回字节数",
+     "工具返回字符数"
+    ],
+    "derived_metrics": [],
+    "fact_fields": [
+     "轮次号",
+     "调用序号"
+    ],
+    "dimension_links": [
+     "tool_category_1level"
+    ]
+   },
+   "parity": {
+    "metrics": [
+     {
+      "name": "工具返回字符数",
+      "aggregation": "sum",
+      "source_column": "result_chars",
+      "filter": ""
+     }
+    ],
+    "fields": [
+     {
+      "name": "工具编码",
+      "source_column": "tool_code"
+     },
+     {
+      "name": "轮次号",
+      "source_column": "round_no"
+     },
+     {
+      "name": "调用序号",
+      "source_column": "tool_call_no"
+     }
+    ],
+    "dimensions": [
+     {
+      "dimension": "tool_category_1level",
+      "fact_key": "tool_code",
+      "dimension_key": "tool_code",
+      "join_type": "left"
+     }
+    ]
+   },
+   "expected_new": {
+    "metrics": [
+     "工具参数字符数",
+     "工具返回字节数"
+    ],
+    "fields": [],
+    "dimensions": []
+   },
+   "baseline_scenario": "sc_tool_return_chars",
+   "note": "args_chars/result_bytes 是基线没有的增量指标，expected_new 明确登记。"
+  },
+  {
+   "scenario_id": "e2e_sc_b3",
+   "phase": "group_b",
+   "name": "E2E 问题分类工具使用（2 层维度，后建）",
+   "intent": "先保存场景与指标；2 层工具维度在 6 场景之后单独创建，再 re-plan 挂接",
+   "description": "维表未登记时只告警不阻断；维度建好后 re-plan 生成 fact_dimension。",
+   "create_fact": false,
+   "deferred_dimension": "e2e_dim_tool_category_2level",
+   "source_sql": "SELECT\n-- grain: session_id, message_id, tool_call_id\nd.problem_l1_name AS \"问题大类\",\n       d.category_l2_name AS \"工具分类（2级）\",\n       d.tool_code AS \"工具编码\",\n       count(f.tool_code) AS \"工具调用次数\",\n       count(DISTINCT f.tool_code) AS \"使用工具数\"\n  FROM diag.agent_tool_call_fact f\n  LEFT JOIN diag.tool_problem_dimension_all d ON d.tool_code = f.tool_code\n GROUP BY d.problem_l1_name, d.category_l2_name, d.tool_code",
+   "answers": {},
+   "expected": {
+    "base_metrics": [
+     "工具调用次数",
+     "使用工具数"
+    ],
+    "derived_metrics": [],
+    "fact_fields": [],
+    "dimension_links": [
+     "tool_category_2level"
+    ]
+   },
+   "parity": {
+    "metrics": [],
+    "fields": [],
+    "dimensions": [
+     {
+      "dimension": "tool_category_2level",
+      "fact_key": "tool_code",
+      "dimension_key": "tool_code",
+      "join_type": "left"
+     }
+    ]
+   },
+   "expected_new": {
+    "metrics": [
+     "使用工具数"
+    ],
+    "fields": [],
+    "dimensions": []
+   },
+   "baseline_scenario": "sc_tool_problem_usage",
+   "note": "dimension_link 只在 dimensions.json.late 创建并 re-plan/apply 之后才成立。"
+  }
+ ],
+ "sql_note": "run_select（tools/agent-diag）当前按首个 token 判定只读，首行 `-- grain:` 注释会被拒；为让 scenario_save 的真实 run_select 校验通过，`-- grain:` 放在 SELECT 后的独立行（仍是行首注释，ke_semantic 用同一 `(?im)^\\s*--\\s*grain` 提取）。agent-diag 修复后应恢复为 SQL 首行形式。"
+}

@@ -1,0 +1,131 @@
+{
+ "version": "1.0",
+ "rule": "维度不在 MCP 语义工具里创建；走 analytics-admin POST /api/row（真实管理入口）。ID 一律 e2e_，code 保持与 bodhi 基线一致以便比对。",
+ "early": {
+  "phase": "group_b_before",
+  "dimension_id": "e2e_dim_tool_category_1level",
+  "code": "tool_category_1level",
+  "scenario": "e2e_sc_b1",
+  "upserts": [
+   {"table": "dimension", "values": {
+    "dimension_id": "e2e_dim_tool_category_1level", "code": "tool_category_1level",
+    "name": "工具分类（1层）", "description": "E2E：diag.tool_dimension 的系统 1 层工具分类。",
+    "member_key": "tool_code", "status": "active"}},
+   {"table": "dimension_level", "values": {
+    "dimension_id": "e2e_dim_tool_category_1level", "level_no": 1,
+    "level_name": "工具分类", "attribute_code": "tool_category",
+    "description": "单层：直接按工具分类汇总。", "formula_kind": "direct",
+    "formula_params": {}, "data_type": "text"}},
+   {"table": "dimension_attribute", "values": {
+    "dimension_id": "e2e_dim_tool_category_1level", "attribute_code": "tool_category",
+    "name": "工具分类", "data_type": "text", "is_enum": false,
+    "description": "1 层工具分类。", "sort_order": 10}},
+   {"table": "dimension_attribute", "values": {
+    "dimension_id": "e2e_dim_tool_category_1level", "attribute_code": "tool_name",
+    "name": "工具名称", "data_type": "text", "is_enum": false,
+    "description": "工具显示名。", "sort_order": 20}},
+   {"table": "dimension_attribute", "values": {
+    "dimension_id": "e2e_dim_tool_category_1level", "attribute_code": "category_name",
+    "name": "工具分类名称", "data_type": "text", "is_enum": false,
+    "description": "1 层分类名称。", "sort_order": 30}},
+   {"table": "dimension_attribute", "values": {
+    "dimension_id": "e2e_dim_tool_category_1level", "attribute_code": "tool_code",
+    "name": "工具编码", "data_type": "text", "is_enum": false,
+    "description": "维度成员键。", "sort_order": 40}},
+   {"table": "dimension_table", "values": {
+    "dimension_id": "e2e_dim_tool_category_1level", "table_id": "tool_dimension",
+    "source_schema": "diag", "source_table": "tool_dimension",
+    "sort_order": 10, "status": "active"}},
+   {"table": "dimension_table", "values": {
+    "dimension_id": "e2e_dim_tool_category_1level", "table_id": "tool_dimension_all",
+    "source_schema": "diag", "source_table": "tool_dimension_all",
+    "sort_order": 20, "status": "active"}},
+   {"table": "binding", "values": {
+    "binding_id": "bind_e2e_dim_tool_category_1level", "object_type": "dimension",
+    "object_id": "e2e_dim_tool_category_1level", "service_id": "svc_postgresql",
+    "binding_type": "self_service", "tool_name": "", "status": "active"}},
+   {"table": "field_mapping", "values": {
+    "mapping_id": "map_e2e_dim_cat1_tool_code", "binding_id": "bind_e2e_dim_tool_category_1level",
+    "semantic_kind": "dimension_key", "semantic_id": "e2e_dim_tool_category_1level.tool_code",
+    "source_type": "mcp_table", "source_schema": "diag", "source_table": "tool_dimension",
+    "source_column": "tool_code", "data_type": "text", "aggregation": "",
+    "expression": "", "sort_order": 10, "status": "active"}},
+   {"table": "field_mapping", "values": {
+    "mapping_id": "map_e2e_dim_cat1_tool_name", "binding_id": "bind_e2e_dim_tool_category_1level",
+    "semantic_kind": "dimension_attribute", "semantic_id": "e2e_dim_tool_category_1level.tool_name",
+    "source_type": "mcp_table", "source_schema": "diag", "source_table": "tool_dimension",
+    "source_column": "tool_name", "data_type": "text", "aggregation": "",
+    "expression": "", "sort_order": 20, "status": "active"}},
+   {"table": "field_mapping", "values": {
+    "mapping_id": "map_e2e_dim_cat1_category_name", "binding_id": "bind_e2e_dim_tool_category_1level",
+    "semantic_kind": "dimension_attribute", "semantic_id": "e2e_dim_tool_category_1level.category_name",
+    "source_type": "mcp_table", "source_schema": "diag", "source_table": "tool_dimension",
+    "source_column": "category_name", "data_type": "text", "aggregation": "",
+    "expression": "", "sort_order": 30, "status": "active"}}
+  ]
+ },
+ "late": {
+  "phase": "after_six_scenarios",
+  "dimension_id": "e2e_dim_tool_category_2level",
+  "code": "tool_category_2level",
+  "scenario": "e2e_sc_b3",
+  "upserts": [
+   {"table": "dimension", "values": {
+    "dimension_id": "e2e_dim_tool_category_2level", "code": "tool_category_2level",
+    "name": "工具分类（2层）", "description": "E2E：问题大类 → 工具分类 2 层维度。",
+    "member_key": "tool_code", "status": "active"}},
+   {"table": "dimension_level", "values": {
+    "dimension_id": "e2e_dim_tool_category_2level", "level_no": 1,
+    "level_name": "问题大类", "attribute_code": "problem_l1_name",
+    "description": "第一层：内容安全 / 知识规范 / 运行控制。", "formula_kind": "direct",
+    "formula_params": {}, "data_type": "text"}},
+   {"table": "dimension_level", "values": {
+    "dimension_id": "e2e_dim_tool_category_2level", "level_no": 2,
+    "level_name": "工具分类", "attribute_code": "category_l2_name",
+    "description": "第二层：大类下的工具细分。", "formula_kind": "direct",
+    "formula_params": {}, "data_type": "text"}},
+   {"table": "dimension_attribute", "values": {
+    "dimension_id": "e2e_dim_tool_category_2level", "attribute_code": "problem_l1_name",
+    "name": "问题大类", "data_type": "text", "is_enum": false,
+    "description": "第一层分类。", "sort_order": 10}},
+   {"table": "dimension_attribute", "values": {
+    "dimension_id": "e2e_dim_tool_category_2level", "attribute_code": "category_l2_name",
+    "name": "工具分类", "data_type": "text", "is_enum": false,
+    "description": "第二层分类。", "sort_order": 20}},
+   {"table": "dimension_attribute", "values": {
+    "dimension_id": "e2e_dim_tool_category_2level", "attribute_code": "tool_code",
+    "name": "工具编码", "data_type": "text", "is_enum": false,
+    "description": "维度成员键。", "sort_order": 30}},
+   {"table": "dimension_table", "values": {
+    "dimension_id": "e2e_dim_tool_category_2level", "table_id": "tool_problem_dimension",
+    "source_schema": "diag", "source_table": "tool_problem_dimension",
+    "sort_order": 10, "status": "active"}},
+   {"table": "dimension_table", "values": {
+    "dimension_id": "e2e_dim_tool_category_2level", "table_id": "tool_problem_dimension_all",
+    "source_schema": "diag", "source_table": "tool_problem_dimension_all",
+    "sort_order": 20, "status": "active"}},
+   {"table": "binding", "values": {
+    "binding_id": "bind_e2e_dim_tool_category_2level", "object_type": "dimension",
+    "object_id": "e2e_dim_tool_category_2level", "service_id": "svc_postgresql",
+    "binding_type": "self_service", "tool_name": "", "status": "active"}},
+   {"table": "field_mapping", "values": {
+    "mapping_id": "map_e2e_dim_cat2_tool_code", "binding_id": "bind_e2e_dim_tool_category_2level",
+    "semantic_kind": "dimension_key", "semantic_id": "e2e_dim_tool_category_2level.tool_code",
+    "source_type": "mcp_table", "source_schema": "diag", "source_table": "tool_problem_dimension",
+    "source_column": "tool_code", "data_type": "text", "aggregation": "",
+    "expression": "", "sort_order": 10, "status": "active"}},
+   {"table": "field_mapping", "values": {
+    "mapping_id": "map_e2e_dim_cat2_problem_l1", "binding_id": "bind_e2e_dim_tool_category_2level",
+    "semantic_kind": "dimension_attribute", "semantic_id": "e2e_dim_tool_category_2level.problem_l1_name",
+    "source_type": "mcp_table", "source_schema": "diag", "source_table": "tool_problem_dimension",
+    "source_column": "problem_l1_name", "data_type": "text", "aggregation": "",
+    "expression": "", "sort_order": 20, "status": "active"}},
+   {"table": "field_mapping", "values": {
+    "mapping_id": "map_e2e_dim_cat2_category_l2", "binding_id": "bind_e2e_dim_tool_category_2level",
+    "semantic_kind": "dimension_attribute", "semantic_id": "e2e_dim_tool_category_2level.category_l2_name",
+    "source_type": "mcp_table", "source_schema": "diag", "source_table": "tool_problem_dimension",
+    "source_column": "category_l2_name", "data_type": "text", "aggregation": "",
+    "expression": "", "sort_order": 30, "status": "active"}}
+  ]
+ }
+}

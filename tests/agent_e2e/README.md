@@ -10,8 +10,9 @@
 - `test_review_causal.py`：plan/oracle 分离、evaluator 单测、live E2E。
 - `test_analytics_mapping_flow.py`：analytics 取数步骤断言（`fact_match` 先提取指标/筛选/分组/分类字段且早于 mapping、canonical `mapping_object_id`、首次 mapping 成功、mapping 全部早于 scenario）；设置 `BODHI_RUN_ANALYTICS_E2E=1` 跑真实智能体。
 - `test_analytics_semantic_extract.py`：标准取数场景 → 语义层 E2E：任务页/提示词注册、SQL 中文列别名一次性语义、真实智能体会话只读计划、删除指标/字段后补全、清空事实后按场景重建、6 个标准场景只读计划回归；测试结束恢复快照并重新同步页面。
-- `test_analytics_semantic_roundtrip.py`：两个 `semantic_json` golden 场景在**不传 answers** 时删除语义并 apply，按 `golden/*.json` 全字段比对后恢复。
-- `test_analytics_semantic_agent_apply.py`：真实智能体会话只给 scenario_id，验证 validate → plan → apply(`confirm=true,dry_run=false`) 真实写回语义层，并检查场景 entity 页的 SQL/semanticJson/note。
+- `test_analytics_semantic_roundtrip.py`：两个 `sql_semantics` golden 场景在**不传 answers** 时删除语义并 apply，按 `golden/*.json` 全字段比对后恢复。
+- `test_analytics_semantic_agent_apply.py`：真实智能体会话只给 scenario_id，验证 validate → plan → apply(`confirm=true,dry_run=false`) 真实写回语义层，并检查场景 entity 页的 SQL/sqlSemantics/note。
+- `test_analytics_empty_kb_e2e.py`：**独立 E2E**（task_0004）：空 analytics KB + 克隆“智能问数-E2E”+ 6 场景（3 空库 / 3 维度增量）+ 后建 2 层维度 + 与修复后 bodhi 基线 diff；`BODHI_RUN_ANALYTICS_E2E=1` 才跑，写操作前强制隔离库守卫。夹具 `cases/analytics_e2e/*`、基线 `golden/analytics_semantics_baseline.json`、runbook `runbooks/analytics-empty-kb-e2e.md`。
 
   ```bash
   BODHI_RUN_ANALYTICS_E2E=1 \
@@ -108,3 +109,23 @@ pytest -q -m agent_e2e tests/agent_e2e/test_modeling_task_select.py
 ```
 
 case 输入在 `cases/modeling_task_select_plan.json`，预期任务在 oracle；两者分离。
+
+## 空 analytics KB 独立 E2E（task_0004）
+
+`test_analytics_empty_kb_e2e.py` 在**独立克隆库**里从零跑 6 个标准取数场景：
+3 个无维表（空库建事实/事实表/binding + 指标/字段）、3 个维度增量（1 层工具维度
+先建；2 层维度在 6 场景之后单独建并 re-plan），最后与修复后 bodhi KB 的
+`golden/analytics_semantics_baseline.json` 比对（fact/metric/field/dimension/
+binding/page；expected vs regression）。
+
+```bash
+BODHI_RUN_ANALYTICS_E2E=1 \
+BODHI_ANALYTICS_E2E_KB_ID=<analytics-E2E> \
+BODHI_ANALYTICS_E2E_MCP_URL=http://127.0.0.1:8865/mcp \
+BODHI_ANALYTICS_E2E_ADMIN_URL=http://127.0.0.1:8881 \
+pytest -q tests/agent_e2e/test_analytics_empty_kb_e2e.py
+```
+
+准备/清理步骤见 `runbooks/analytics-empty-kb-e2e.md`（含 pg_dump 克隆、016 迁移、
+admin `/api/row` 建维度、`analytics_e2e.py baseline|check-empty|purge`）。
+**生产库 `WeKnora` 只读**；写操作前 `require_isolated_db()` 会拒绝生产库名。

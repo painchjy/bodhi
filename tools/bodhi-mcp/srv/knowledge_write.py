@@ -23,7 +23,7 @@ import ke_pages  # noqa: E402
 from ke_db import psql, psql_csv, sql_json, sql_str  # noqa: E402
 from srv.clock import now_text  # noqa: E402
 from srv.constants import DEFAULT_HIGH, DEFAULT_LOW  # noqa: E402
-from srv.elements import design_elements, save_elements  # noqa: E402
+from srv.elements import design_elements, projection_only_violation, save_elements  # noqa: E402
 from srv.engine import load_engine  # noqa: E402
 from srv.kbresolve import get_kb_tenant, resolve_knowledge_id, resolve_write_kb  # noqa: E402
 from srv.render import _type_label_of, context_meta  # noqa: E402
@@ -94,7 +94,8 @@ def save_knowledge(kb_id: str = "", *, stage: str = "report", model: str = "bmm"
                    session: dict | None = None, kb_ids: list | None = None,
                    confirm_kb_match: bool = False, context: str = "",
                    session_no: str = "", doc_id: str = "", intent: str = "",
-                   acknowledge_intent_change: bool = False) -> dict:
+                   acknowledge_intent_change: bool = False,
+                   projection_write: bool = False) -> dict:
     """**设计落库（不调 LLM）**：两段式，复用抽取路径的 `save_elements`（相似度合并/待确认/版本/目录）。
 
     - `stage="report"`：把**概要设计报告 md** 整篇写成 wiki 页（索引页/父页）。
@@ -325,6 +326,13 @@ def save_knowledge(kb_id: str = "", *, stage: str = "report", model: str = "bmm"
                             "已按本体改写为 `%s`（要固定其它类型请传本体类名）"
                             % (_ptype_raw, _fallback)),
                 }
+        _projection = projection_only_violation(
+            {"name": title, "type": _ptype}, projection_write)
+        if _projection:
+            return {"ok": False, "applied": False, "stage": "report", "kb_id": kb_id,
+                    "slug": slug, "title": title, "page_type": _ptype,
+                    "error": "projection_only", "violation": _projection,
+                    "hint": _projection["reason"]}
         _upstream = [s for s in ((report or {}).get("upstream") or []) if s]
         # 报告**只读校验**（2026-10-19 用户口径 Q2=C ✓：只告警，不静默改 ✗）
         # 2026-10-23（T2）：章节口径来自**模板页**（`schema:DocumentTemplate` + `applicableReportType`）；
@@ -544,7 +552,7 @@ def save_knowledge(kb_id: str = "", *, stage: str = "report", model: str = "bmm"
     payloads, checked = design_elements(
         model, model_obj, nodes or [], edges or [], doc_meta,
         upstream=[s for s in ((report or {}).get("upstream") or []) if s],
-        kb_id=kb_id, context=ctx["id"])
+        kb_id=kb_id, context=ctx["id"], projection_write=projection_write)
     app_types = ("bmm:MainSystem", "bmm:SubSystem", "bmm:HardwareAsset", "bmm:ITAsset",
                  # 兼容存量页（EA 瘦身前建的 6 个 ea:Application 页；用户口径：本期不动）
                  "bmm-ea-ext:Application", "ea:Application", "bmm-ea-ext:ITAsset", "ea:ITAsset")

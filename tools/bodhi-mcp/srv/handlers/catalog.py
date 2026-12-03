@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ke_analytics
 import ke_ontology
+import ke_scenario
 import ke_semantic
 
 from srv.handlers import handle
@@ -69,16 +70,21 @@ def scenario_lookup_tool(args: dict) -> dict:
 
 @handle("scenario_semantic_validate")
 def scenario_semantic_validate_tool(args: dict) -> dict:
+    # 批量/表角色参数逐个透传（ke_semantic 同名收；缺省 None 保持单场景老用法）
     return ke_semantic.scenario_semantic_validate(
         str(args.get("scenario_id", "")),
-        str(args.get("mapping_service_id", "")))
+        str(args.get("mapping_service_id", "")),
+        args.get("scenario_ids"), args.get("fact_table"),
+        args.get("dimension_tables"))
 
 
 @handle("scenario_semantic_plan")
 def scenario_semantic_plan_tool(args: dict) -> dict:
     return ke_semantic.scenario_semantic_plan(
         str(args.get("scenario_id", "")), str(args.get("fact_id", "")),
-        args.get("answers") or {}, str(args.get("mapping_service_id", "")))
+        args.get("answers") or {}, str(args.get("mapping_service_id", "")),
+        args.get("scenario_ids"), args.get("fact_table"),
+        args.get("dimension_tables"))
 
 
 @handle("scenario_semantic_apply")
@@ -88,7 +94,38 @@ def scenario_semantic_apply_tool(args: dict) -> dict:
         str(args.get("fact_id", "")), args.get("answers") or {},
         str(args.get("plan_id", "")), bool(args.get("confirm", False)),
         bool(args.get("dry_run", True)), str(args.get("mapping_service_id", "")),
-        str(args.get("session_no", "")))
+        str(args.get("session_no", "")), args.get("scenario_ids"),
+        args.get("fact_table"), args.get("dimension_tables"))
+
+
+@handle("scenario_save")
+def scenario_save_tool(args: dict) -> dict:
+    """标准取数场景最小保存契约：SQL 校验 + create/update/ambiguous + canonical 页。"""
+    def _flag(value, default: bool = False) -> bool:
+        if value is None:
+            return default
+        if isinstance(value, str):
+            return value.strip().lower() not in ("0", "false", "no", "off", "")
+        return bool(value)
+
+    return ke_scenario.scenario_save(
+        kb_id=str(args.get("kb_id", "")),
+        name=str(args.get("name", "")),
+        intent=str(args.get("intent", "")),
+        source_sql=str(args.get("source_sql", "")),
+        service_name=str(args.get("service_name", "")),
+        service_id=str(args.get("service_id", "")),
+        fact_table=args.get("fact_table"),
+        fact_id=str(args.get("fact_id", "")),
+        grain=str(args.get("grain", "")),
+        fact_name=str(args.get("fact_name", "")),
+        scenario_id=str(args.get("scenario_id", "")),
+        description=str(args.get("description", "")),
+        dry_run=_flag(args.get("dry_run"), True),
+        confirm=_flag(args.get("confirm"), False),
+        max_rows=int(args.get("max_rows", 20) or 20),
+        session_no=str(args.get("session_no", "")),
+        timeout=float(args.get("timeout", 30) or 30))
 
 
 @handle("ontology_types")

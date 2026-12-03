@@ -42,6 +42,7 @@ TABLES = (
     "fact_table", "base_metric", "derived_metric", "fact_field",
     "mcp_service", "binding", "field_mapping", "enum_mapping",
     "scenario", "scenario_join", "scenario_filter", "scenario_fact",
+    "fact_relation", "derived_metric_operand", "metric_trace",
 )
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 TOKEN = ke_db.env_value("BODHI_ANALYTICS_ADMIN_TOKEN", "").strip()
@@ -145,7 +146,7 @@ def mapping_interface(kb_id: str = "") -> dict:
             graph_error = str(exc)[:300]
     fact_tables = {}
     for ft in ke_db.psql_csv(
-            "SELECT fact_id, table_id, source_schema, source_table, is_primary "
+            "SELECT fact_id, table_id, source_schema, source_table, role "
             "  FROM analytics.fact_table WHERE status='active' "
             " ORDER BY fact_id, sort_order, table_id"):
         fact_tables.setdefault(ft["fact_id"], []).append(ft)

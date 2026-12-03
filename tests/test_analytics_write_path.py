@@ -27,7 +27,7 @@ def _scenario_spec():
     return {
         "scenario_id": "sc_semantic_x", "name": "X 场景", "description": "d",
         "database_type": "postgresql", "source_locator": "page:x",
-        "source_sql": "select 1", "semantic_json": {"version": 1,
+        "source_sql": "select 1", "sql_semantics": {"version": 1,
                                                     "answers": {"labels": {"a": "甲"}},
                                                     "definitions": {"columns": []}},
         "joins": [], "filters": [], "facts": [], "common_services": [],

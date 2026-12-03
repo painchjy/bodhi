@@ -24,7 +24,7 @@ analytics:StandardQueryScenario  标准取数场景页（溯源/建模起点）
 | `analytics:objectUsesMcpService` | ObjectProperty | `DataObject → MCPService` | 对象→active MCP 服务（实例来自 `analytics.binding`） |
 | `analytics:grain` | DatatypeProperty | `Fact → xsd:string` | 事实粒度（写在事实正文） |
 | `analytics:sqlStatement` | DatatypeProperty | `StandardQueryScenario → xsd:string` | 场景可执行 SQL；场景 entity 页数据属性 |
-| `analytics:semanticJson` | DatatypeProperty | `StandardQueryScenario → xsd:string` | 场景完整语义 JSON（answers + definitions）；plan 直接复用 answers |
+| `analytics:sqlSemantics` | DatatypeProperty | `StandardQueryScenario → xsd:string` | SQL 无法直接提取的补充语义（指标目的/用途、表角色、口径说明等，JSON）；SQL 别名优先，plan 只把它当补充 |
 | `analytics:mappingObjectType` | DatatypeProperty | `bpmn:DataObject → xsd:string` | `fact｜dimension`，mapping 类型判别 |
 | `analytics:mappingObjectId` | DatatypeProperty | `bpmn:DataObject → xsd:string` | **唯一** mapping 对象 ID（内部 fact_id/dimension_id） |
 | `analytics:mappingServiceId` | DatatypeProperty | `agent:MCPService → xsd:string` | analytics 服务 ID（`svc_*`），mapping 使用 |
@@ -33,32 +33,48 @@ analytics:StandardQueryScenario  标准取数场景页（溯源/建模起点）
 
 `databaseType` 不新增 `SelfServiceMCPService` 子类；`agent:MCPService` 页 + 该属性即可。
 
-## 2. 配置表（18 张 + 8 个视图）
+## 2. 配置表（21 张 + 10 个视图）
+
+> Schema v1.5（`016_analytics_v15.sql`）：`fact_table.role`（primary/secondary/detail，每事实最多一张 active primary）；
+> `mcp_service.service_name` 唯一；删除死字段 `base_metric.format`、`derived_metric.format/dependencies`、
+> `binding.metadata_hash`、`field_mapping.note`、`enum_mapping.physical_label`、`dimension_table.table_role`。
+> `mcp_service.scope/capabilities`、`binding.tool_name` 暂保留为 deprecated。
+>
+> Schema v1.6（`018_metric_semantics.sql`，Ossie 风格语义补强）：`base_metric` 增加
+> `measure_field_id` / `measure_expression` / `filter_description` / `additivity_scope` /
+> `metric_grain` / `synonyms`；`derived_metric` 增加 `metric_grain` / `synonyms`；
+> `fact_field` 增加 `semantic_role`（grain_key/dimension_key/measure/descriptive/filter/timestamp）、
+> `unit` / `synonyms` / `is_nullable` / `value_domain`。物理表列仍只在 `field_mapping`。
+>
+> Schema v1.7（`019_attribution.sql`）：`fact_relation`（事实语义关系）、
+> `derived_metric_operand`（派生指标运算数）、`metric_trace`（指标→明细路径）；
+> 视图 `v_fact_relation` / `v_metric_trace`。事实页新增「溯源关系 / 指标溯源 / 运算数」。
 
 **维度**：`dimension`（`member_key`） / `dimension_level`（`formula_kind` / `formula_params` / `data_type`） / `dimension_attribute` / `dimension_table`（维度物理表/视图来源）
 
-**事实**：`fact` / `fact_dimension`（`fact_key` / `dimension_key` / `join_type`；PK=`fact_id + dimension_id`） / `fact_table`（事实对象的物理事实表组成；一个 Fact 可由多张事实表 JOIN 组成）
+**事实**：`fact` / `fact_dimension`（`fact_key` / `dimension_key` / `join_type`；PK=`fact_id + dimension_id`） / `fact_table`（事实对象的物理事实表组成 + `role`；一个 Fact 可由多张事实表 JOIN 组成）
 
-**指标/字段**：`base_metric`（聚合、可加性、过滤表达式） /
-`derived_metric`（`expression_language` = pseudo/sql + `expression`） /
-`fact_field`
+**指标/字段**：`base_metric`（聚合、可加性、**度量表达式**、过滤说明、指标粒度、同义词） /
+`derived_metric`（`expression_language` = pseudo/sql + `expression` + 粒度/同义词） /
+`fact_field`（语义角色：粒度键/维度键/度量/描述/筛选/时间；单位、同义词、值域）
 
-**MCP 服务**：`mcp_service`（`database_type` 五类控制取值）
+**MCP 服务**：`mcp_service`（`database_type` 五类控制取值；`service_name` 唯一，平台 id 仍按 name 子查询推导）
 
 **映射（只供管理界面，不进 wiki）**：`binding` / `field_mapping` /
 `enum_mapping`。`field_mapping` 只映射事实对象自己的事实表列；维度表由
 Dimension 的 binding/field_mapping 表达，事实字段不得映射到维表。
 
-**场景**：`scenario`（`source_sql` + `semantic_json`）/ `scenario_join` / `scenario_filter` / `scenario_fact`（来源事实，不设 role）
+**场景**：`scenario`（`source_sql` + `sql_semantics`）/ `scenario_join` / `scenario_filter` / `scenario_fact`（来源事实，不设 role）
 
-`scenario.semantic_json` 固定为 `{version, answers, definitions}`：`answers` 是
-plan/apply 可直接消费的自包含语义（labels/metrics/fields/fact/enums），
-`definitions` 保留完整列定义/维度/映射，供页面展示和审计；两个 golden 场景见
+`scenario.sql_semantics` 固定为 `{version, field_comments, definitions?}`：
+`field_comments` 是字段名→中文注释（Excel 两列可直接粘贴），
+`definitions` 可选保留完整列定义/维度/映射供审计；**不再写回 `answers`**。
+指标名称/单位/口径以 SQL 别名、聚合表达式和配置表为准；golden 历史场景见
 `015_golden_semantic_definitions.sql`。
 
 **视图**：
 
-- `v_fact_spec`：事实 + 基础指标 + 派生指标 + 非指标字段 + 维度键
+- `v_fact_spec`：事实 + 基础指标 + 派生指标 + 度量/描述字段 + 维度键
 - `v_dimension_spec`：维度 + 成员键 + 层级公式 + 属性 + 使用它的事实
 - `v_binding_detail`：binding + 字段/枚举映射
 - `v_scenario_detail`：场景 + 来源事实 + 公共 MCP 服务 + join + filter
@@ -91,7 +107,7 @@ plan/apply 可直接消费的自包含语义（labels/metrics/fields/fact/enums�
 - 2 层分类第一层：内容安全 / 知识规范 / 运行控制；
 - 第二层：外部内容访问 / 知识结构规范 / 知识完整性 / 跨库知识治理 /
   执行边界 / 运行审计与治理 / 权限与审批；
-- 共 52 个工具成员（含新增 mapping_lookup / scenario_lookup / list_tables / describe_table / run_select）；待建成员 `is_pending=true`。
+- 共 55 个工具成员（含新增 mapping_lookup / scenario_lookup / metric_trace_* / list_tables / describe_table / run_select）；待建成员 `is_pending=true`。
 
 `012_fact_table_join.sql` 额外登记事实表组成，并给出一个多事实表事实
 `fact_agent_tool_context`：主表 `agent_tool_call_fact` + 轮次上下文
@@ -157,6 +173,7 @@ cd 02-mcp-server
 sql/diag/001_schema.sql
 sql/diag/002_tool_dimension_seed.sql
 sql/analytics/001_schema.sql
+sql/analytics/017_scenario_sql_semantics.sql
 sql/analytics/002_seed.sql
 sql/analytics/005_scenario_diag_seed.sql
 sql/analytics/006_diag_fact_mapping.sql
@@ -169,9 +186,20 @@ sql/analytics/012_fact_table_join.sql
 sql/analytics/013_dimension_table.sql
 sql/analytics/014_semantic_test_scenarios.sql
 sql/analytics/015_golden_semantic_definitions.sql
+sql/analytics/016_analytics_v15.sql
+sql/analytics/018_metric_semantics.sql
+sql/analytics/019_attribution.sql
 ```
 
 > 012/013 不能漏；`013` 负责 `dimension_table`（维度视图登记）。
+> `016` 是幂等 v1.5 迁移，`017` 是幂等列名迁移（`scenario.semantic_json` → `sql_semantics`），
+> `018` 是幂等指标/字段语义迁移（度量表达式、可加性范围、事实字段语义角色）。
+> `019` 是幂等归因迁移（fact_relation / derived_metric_operand / metric_trace）。
+> **新库**按 `001、017、002..016、018、019` 顺序执行；**已有库**先单独执行 `016`、`017`，再重放
+> `002/007/008/012/013`，最后执行 `018`、`019`（整套 init-db 会自动按此顺序）。
+> 否则在未迁移的旧库上，新版 `002` seed 会先于 `016` 引用不存在的 `role` 列而失败，
+> `015` 也会先于 `017` 引用不存在的 `sql_semantics` 列；`018` 必须在 `016` 之后，
+> 避免 `016` 重建的 `v_metric_catalog` 覆盖新列。
 
 ### 5.2 同步 wiki 页
 
@@ -189,9 +217,11 @@ ke_analytics.sync_pages("<kb_id>", kind="all", dry_run=False)
 - `agent/mcpservice/<service_name>` → `agent:MCPService`（只 active；按本体页 slug 规则）
 
 **不生成** binding / field_mapping / enum_mapping / scenario_join /
-scenario_filter 页。事实页：基础指标 / 派生指标 / 非指标字段 / 维度键（语义） /
-公共提示；维度页：成员键 / 层级公式 / 属性 / 使用它的事实 / 公共提示。
-场景页用 **entity** 模式：`analytics:sqlStatement` + `analytics:semanticJson`
+scenario_filter 页。事实页：粒度键 / 基础指标 / 派生指标 / 度量字段 / 描述字段 /
+维度键（语义）/ 公共提示；基础指标展示同义词/别名、业务定义、公式、单位、聚合、可加性、过滤口径与编码；
+派生指标、度量字段、描述字段同样带同义词/别名列。
+维度页：成员键 / 层级公式 / 属性 / 使用它的事实 / 公共提示。
+场景页用 **entity** 模式：`analytics:sqlStatement` + `analytics:sqlSemantics`
 是数据属性，固定筛选/关联路径/来源说明等展示内容进 `skos:note`，不再渲染整篇
 document（来源事实/服务由图关系面板表达）。
 所有同步统一走 `ke_pages.write_knowledge_batch`（与 `knowledge_save` 同一写入内核；
@@ -268,7 +298,7 @@ Fact。`decision=confident` 才继续；`ambiguous` 让用户选择或补充信�
 | 层 | 内容 | 作用 |
 |---|---|---|
 | `analytics.fact_dimension` | 事实键 / 维度键 / JOIN 类型（只语义，不存物理表列） | **事实→维度语义契约** |
-| `analytics.fact_table` | Fact 的物理事实表组成 / 主表 / 粒度 | **多事实表组成，不存列映射** |
+| `analytics.fact_table` | Fact 的物理事实表组成 / `role` 主表（primary）副表（secondary）明细（detail） / 粒度 | **多事实表组成，不存列映射** |
 | `analytics.dimension_level` | `formula_kind` / `formula_params`（如 `date` / `hour` + 时区） | **派生公式只定义一次** |
 | `analytics.binding` + `field_mapping` | 对象×MCP 服务的物理表/列/枚举 | 物理映射唯一来源；事实字段只能落在 `fact_table` |
 | `diag.tool_dimension` / `tool_problem_dimension` | 52 个工具的实际分类值 | 工具维度 **LEFT JOIN** 的数据 |
@@ -397,7 +427,7 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA diag
 必须用 nginx/VPN/ACL 限制来源。Windows 开发机可直接
 `python tools/analytics-admin/server.py --host 127.0.0.1 --port 8781`。
 
-- 左表浏览 18 张配置表；点行编辑 JSON；保存/新建/删除按主键 upsert；
+- 左表浏览 21 张配置表；点行编辑 JSON；保存/新建/删除按主键 upsert；
 - 右侧「同步 wiki 页面」填 KB ID + kind + dry_run；
 - 映射、枚举、join、filter 只在此配置，不进知识库检索。
 
@@ -467,12 +497,28 @@ WeKnora `mcp_services.name=agent_diag`；`analytics.mcp_service` 里的 `svc_pos
 任务页：`bpmn/task/从标准取数场景提取语义层`（步骤与 `answers` 形状以该页 **`skos:note`** 为准）；
 智能体提示词只负责任务分流（选到该任务时不走问数流程），不重复任务步骤。工具在 **bodhi MCP**（不新增 MCP 服务）：
 
-- `scenario_semantic_validate`：只读前置校验（场景/服务/来源事实 binding/SQL 可解析），**不执行 SQL**；
+- `scenario_semantic_validate`：只读前置校验（场景/服务/SQL 可解析），**不执行 SQL**；
+  缺失 `binding` 返回 `binding_actions[].action=create`，**不阻断**（apply 自动补齐）；
 - `scenario_semantic_plan`：只读差异计划，扫描场景 SQL 的表/列/聚合/FILTER/GROUP BY，
   和现有 Fact 的 `base_metric` / `derived_metric` / `fact_field` / `fact_dimension` /
-  `field_mapping` 比对，输出 `missing` 与 `questions`（中文含义/枚举值/事实选择）；
+  `field_mapping` 比对，输出 `missing` 与 `questions`（中文含义/枚举值/指标口径冲突/事实选择）；
+  支持 `scenario_ids=[...]` 批量合并、`fact_table` / `dimension_tables` 角色覆盖；
 - `scenario_semantic_apply`：唯一写入口，必须 `confirm=true` + 匹配的 `plan_id` + `dry_run=false`；
-  只写 analytics 配置表，写后调用 `sync_pages_affected` 并复核 `mapping_lookup` / `scenario_lookup`。
+  批量场景一次事务写入，只同步相关事实/维度/场景页与**具体服务页**，写后复核
+  `mapping_lookup` / `scenario_lookup`。
+
+`answers` 口径（2026-12-02 修订）：
+
+- **回答只补 SQL 提不出的语义**，不是配置转储。SQL 中文别名能给出的名称/枚举/指标，不再要求 answers 重复。
+- **表角色不用 answers**：事实表/维度表由 `fact_table`、`dimension_tables` 参数 + SQL FROM 启发式 + 已登记 `fact_table` / `dimension_table` 决定；**不再有 `answers.tables`**。
+- `answers` 只保留：
+  - `labels`：指标/字段中文名（SQL 别名缺失时）；
+  - `enums`：枚举 true/false 中文；
+  - `metrics`：单位、类型、可加性、口径说明等；
+  - `fields`：字段类型/角色/枚举/说明；
+  - `fact`：事实名称、粒度、code、description（新建事实时可选）；
+  - `by_scenario`：多场景时按 `scenario_id` 覆盖局部答案。
+- `analytics:sqlSemantics` / `scenario.sql_semantics` 是**补充语义**：指标目的/用途、表角色说明、SQL 无法表达的业务的语义；不是第二份完整定义，也不强制填写。
 
 一次性语义（优先，避免多轮追问）：
 
@@ -486,12 +532,21 @@ WeKnora `mcp_services.name=agent_diag`；`analytics.mcp_service` 里的 `svc_pos
 4. 已有事实默认不修改名称/描述/粒度（防止把智能体臆造的名称写回）；确需修改时传
    `answers.fact.update=true`，并在提问中明确说明。新建事实传 `answers.fact.create=true`，
    可同时给 `fact_id/code/name/grain`；缺 `fact_id` 时按 code 生成。
-   场景已有的 `semantic_json.answers` 会先合并，调用方同名 key 优先；golden 场景
+   场景已有的 `sql_semantics.field_comments` 会先合并；`answers` 只作为本次工具入参，
+   不写回场景；golden 场景
    因此不需要调用方再传 labels/metrics/fields。
-5. 场景粒度优先取 SQL 首行注释 `-- grain: col1, col2`；没有注释时用 GROUP BY 列，
-   并排除已登记的非指标字段。只有 `exact` / `fact_contains` 才允许挂接已有事实；
-   `scenario_contains` / `partial` 必须阻断并询问是否新建事实（`fact_creation_required`）；
-   没有匹配事实时询问 `fact_creation`。
+5. 场景粒度优先取 SQL 首行注释 `-- grain: col1, col2`；没有注释时用 GROUP BY 事实列，
+   并排除已登记的度量/描述字段。只有 `exact` / `fact_contains` 才允许挂接已有事实；
+   `scenario_contains` / `partial` 必须阻断并询问是否新建事实（`fact_creation_required`）。
+   没有匹配事实时按 `answers.fact.name → 场景名 → 表名` 取名、按
+   `answers.fact.grain → -- grain: → GROUP BY 事实列 → row` 取粒度；可兜底时只回非阻断
+   `fact_bootstrap` 并直接创建，不再追问 `fact_label`。
+6. 未登记表：`FROM` 表按事实（`role_source=from`），`JOIN` 表保持 unknown 并给
+   `unknown_dimension_join` 告警，不阻断；`fact_table` / `dimension_tables` 参数可覆盖角色
+   （第一张事实表默认 primary）。
+7. 中文/非英文列别名没有英文 code 时用稳定哈希：基础指标 `bm_<hash(名称)>`、
+   派生指标 `dm_<hash(名称+表达式)>`；同名不同口径 → `questions.metric_conflict`（blocking），
+   不静默覆盖。
 
 约束：
 
@@ -520,3 +575,28 @@ golden 无 answers 重建见 `test_analytics_semantic_roundtrip.py`；
 - `scenario_semantic_apply` 只投影受影响事实/场景/维度/服务页，页面写入复用 `ke_pages.write_knowledge_batch`（knowledge_save 批量通道）；
 - 新建事实的 ID 查询按事实一次预读，避免每个指标/字段单独查 PG；
 - E2E 的 `snapshot_fact` 合并为一条 JSON 查询，恢复后只做一次受影响页面同步。
+
+### 11.2 场景最小保存契约（`scenario_save`，2026-12-03）
+
+- 入参：`kb_id` / `name` / `intent` / `source_sql` / `service_name|service_id`；
+  可选 `fact_table` / `fact_id` / `grain` / `fact_name` / `scenario_id` / `description`；
+  `dry_run` 默认 **true**，写库必须 `dry_run=false` + `confirm=true`。
+- 解析服务：`analytics.mcp_service.service_name`（平台 `mcp_services.name` 同名）或 `service_id`；
+  找不到/停用/不可达 **fail closed**。
+- 校验：用场景服务的只读 `run_select` 执行 `source_sql`，失败即停，回执
+  `verification{ok,row_count,columns,truncated,service_url,...}`。
+- 决策：只比较 active scenario 配置行 —— SQL 指纹精确命中 ⇒ update；
+  名称/意图分数 ≥ 0.82 且领先 ≥ 0.08 且同服务 ⇒ update；≥ 0.55 ⇒ ambiguous
+  （必须传 `scenario_id` 或让用户确认）；否则 create。**不用页面相似度建/并页**。
+- 返回：顶层 `scenario_id` 始终给出（`dry_run` 的 create 预览同样给），
+  与 `page.slug` 的 `analytics/scenario/<scenario_id>` 尾段、`scenario.scenario_id` 同值；
+  调用方不用从 slug 反解 ID。
+- 缺依赖时自动补齐 fact / fact_table / binding / scenario_fact；`fact_table` 主表列
+  兼容旧库 `is_primary` 与新库 `role`（`information_schema` 探测，可同时写）。
+- 页面：只同步 canonical `analytics/scenario/<scenario_id>`、`analytics/fact/<fact.code>`、
+  `agent/mcpservice/<service_name>`；场景页 entity 的 `analytics:sqlStatement` 必须进正文
+  （校验/清理说明走 `extra_sections`）。
+- 旧页：只在 `cleanup.legacy_slugs` 回报（source_locator 指向的旧页、同标题、同 SQL 指纹），
+  **不新增清理工具**；硬删交接：
+  `audit_purge(kb_id=<kb>, slugs=<cleanup.legacy_slugs>, dry_run=true)` 念清单，
+  确认后同参数 `dry_run=false` 执行。

@@ -6,7 +6,9 @@
 2. Fact↔Dimension 只保留语义键（fact_key/dimension_key/join_type），工具分类只挂在工具调用事实；
 3. 维度成员键 + 层级公式（formula_kind/formula_params）在维度侧定义；
 4. 页面只写语义，物理映射提示走 mapping_lookup / 管理台；
-5. MCP 服务页只投影 active 服务。
+5. MCP 服务页只投影 active 服务；
+6. Schema v1.5：fact_table.role、mcp_service.service_name 唯一、死字段清理；
+7. Schema v1.6：018 指标度量表达式、可加性范围、事实字段语义角色。
 
 跑法：`python3 tests/test_analytics_config.py`
 """
@@ -25,6 +27,11 @@ VIEWS = os.path.join(SQL_DIR, "009_semantic_views.sql")
 MAPPING_VIEW = os.path.join(SQL_DIR, "011_mapping_interface.sql")
 FACT_TABLE = os.path.join(SQL_DIR, "012_fact_table_join.sql")
 DIM_TABLE = os.path.join(SQL_DIR, "013_dimension_table.sql")
+MIGRATION_V15 = os.path.join(SQL_DIR, "016_analytics_v15.sql")
+MIGRATION_017 = os.path.join(SQL_DIR, "017_scenario_sql_semantics.sql")
+MIGRATION_018 = os.path.join(SQL_DIR, "018_metric_semantics.sql")
+MIGRATION_019 = os.path.join(SQL_DIR, "019_attribution.sql")
+INIT_DB = os.path.join(H.REPO, "deploy", "packages", "02-mcp-server", "init-db.sh")
 ADMIN = os.path.join(H.REPO, "tools", "analytics-admin", "server.py")
 DIAG_SCHEMA = os.path.join(H.REPO, "sql", "diag", "001_schema.sql")
 DIAG_EXAMPLES = os.path.join(H.REPO, "sql", "diag", "003_examples.sql")
@@ -41,6 +48,11 @@ def main() -> int:
     mapping_view = H.read(MAPPING_VIEW)
     fact_table_sql = H.read(FACT_TABLE)
     dim_table_sql = H.read(DIM_TABLE)
+    v15_sql = H.read(MIGRATION_V15)
+    v17_sql = H.read(MIGRATION_017)
+    v18_sql = H.read(MIGRATION_018)
+    v19_sql = H.read(MIGRATION_019)
+    init_db = H.read(INIT_DB)
     semantic_code = H.read(os.path.join(KE_CORE, "ke_semantic.py"))
     semantic_sql_code = H.read(os.path.join(KE_CORE, "ke_semantic_sql.py"))
     admin_code = H.read(ADMIN)
@@ -48,18 +60,23 @@ def main() -> int:
     diag_examples = H.read(DIAG_EXAMPLES)
     code = H.read(os.path.join(KE_CORE, "ke_analytics.py"))
 
-    tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS analytics\.([a-z_]+)", schema))
-    views = set(re.findall(r"CREATE OR REPLACE VIEW analytics\.([a-z_]+)", schema))
+    tables = set(re.findall(
+        r"CREATE TABLE IF NOT EXISTS analytics\.([a-z_]+)",
+        schema + "\n" + v19_sql))
+    views = set(re.findall(
+        r"CREATE (?:OR REPLACE )?VIEW analytics\.([a-z_]+)",
+        schema + "\n" + v19_sql))
     expected_tables = {
         "dimension", "dimension_level", "dimension_attribute", "dimension_table",
         "fact", "fact_dimension", "fact_table", "base_metric", "derived_metric",
         "fact_field", "mcp_service", "binding", "field_mapping", "enum_mapping",
         "scenario", "scenario_join", "scenario_filter", "scenario_fact",
+        "fact_relation", "derived_metric_operand", "metric_trace",
     }
     expected_views = {
         "v_fact_dimension_path", "v_metric_catalog", "v_dimension_spec",
         "v_fact_spec", "v_binding_detail", "v_scenario_detail", "v_scenario_fact",
-        "v_mapping_interface",
+        "v_mapping_interface", "v_fact_relation", "v_metric_trace",
     }
     db_check = re.search(
         r"database_type text NOT NULL\s+CHECK \(database_type IN \(([^)]+)\)\)", schema)
@@ -88,15 +105,121 @@ def main() -> int:
                            ("'bind_dim_tool_category_1level'", "'diag', 'tool_dimension'",
                             "'diag', 'tool_problem_dimension'"))
 
+    def table_block(name: str) -> str:
+        found = re.search(
+            r"CREATE TABLE IF NOT EXISTS analytics\.%s \((.*?)\n\);" % name,
+            schema, re.S)
+        return found.group(1) if found else ""
+
+    # Schema v1.5：role 取代 is_primary；死字段不再出现在表定义中。
+    fact_table_block = table_block("fact_table")
+    v15_clean = (
+        "role           text NOT NULL DEFAULT 'secondary'" in fact_table_block
+        and "CHECK (role IN ('primary', 'secondary', 'detail'))" in fact_table_block
+        and "is_primary" not in schema
+        and "is_primary" not in fact_table_sql
+        and "ux_fact_table_primary_role" in schema
+        and "WHERE role = 'primary' AND status = 'active'" in schema
+        and "ux_fact_table_primary_role" in v15_sql
+        and "is_primary" in v15_sql
+    )
+    dead_columns_ok = (
+        "\n    format" not in table_block("base_metric")
+        and "\n    format" not in table_block("derived_metric")
+        and "\n    dependencies" not in table_block("derived_metric")
+        and "\n    metadata_hash" not in table_block("binding")
+        and "\n    note" not in table_block("field_mapping")
+        and "\n    physical_label" not in table_block("enum_mapping")
+        and "table_role" not in schema
+        and "table_role" not in dim_table_sql
+    )
+    v15_migration_ok = all(x in v15_sql for x in (
+        "ADD COLUMN IF NOT EXISTS role",
+        "DROP COLUMN IF EXISTS is_primary",
+        "DROP COLUMN IF EXISTS table_role",
+        "DROP COLUMN IF EXISTS format",
+        "DROP COLUMN IF EXISTS dependencies",
+        "DROP COLUMN IF EXISTS metadata_hash",
+        "DROP COLUMN IF EXISTS note",
+        "DROP COLUMN IF EXISTS physical_label",
+        "IF NOT EXISTS (SELECT 1 FROM pg_indexes",
+        "RAISE EXCEPTION",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_mcp_service_name",
+    ))
+
 
     # 页面投影（纯函数）
     import ke_analytics  # noqa: E402
+    import ke_semantic  # noqa: E402
+
+    write_sql = {
+        "fact_table": ke_semantic._action_sql({
+            "kind": "fact_table",
+            "data": {"fact_id": "f", "table_id": "t", "source_schema": "s",
+                     "source_table": "tt", "role": "primary",
+                     "grain_keys": ["k"], "sort_order": 10}}),
+        "base_metric": ke_semantic._action_sql({
+            "kind": "base_metric",
+            "data": {"metric_id": "m", "fact_id": "f", "code": "c", "name": "n"}}),
+        "derived_metric": ke_semantic._action_sql({
+            "kind": "derived_metric",
+            "data": {"metric_id": "m", "fact_id": "f", "code": "c", "name": "n"}}),
+        "binding": ke_semantic._action_sql({
+            "kind": "binding",
+            "data": {"binding_id": "b", "object_id": "f", "service_id": "s"}}),
+        "field_mapping": ke_semantic._action_sql({
+            "kind": "field_mapping",
+            "data": {"mapping_id": "m", "binding_id": "b"}}),
+        "enum_mapping": ke_semantic._action_sql({
+            "kind": "enum_mapping",
+            "data": {"enum_id": "e", "binding_id": "b"}}),
+    }
+    write_v15_ok = (
+        "role" in write_sql["fact_table"]
+        and "is_primary" not in write_sql["fact_table"]
+        and "format" not in write_sql["base_metric"]
+        and "format" not in write_sql["derived_metric"]
+        and "dependencies" not in write_sql["derived_metric"]
+        and "metadata_hash" not in write_sql["binding"]
+        and "note" not in write_sql["field_mapping"]
+        and "physical_label" not in write_sql["enum_mapping"]
+    )
+    metric_semantics_ok = (
+        all(x in table_block("base_metric") for x in
+            ("measure_expression", "measure_field_id", "additivity_scope",
+             "filter_description", "metric_grain", "synonyms"))
+        and all(x in table_block("derived_metric") for x in
+                ("metric_grain", "synonyms"))
+        and all(x in table_block("fact_field") for x in
+                ("semantic_role", "unit", "synonyms", "is_nullable", "value_domain"))
+        and all(x in v18_sql for x in
+                ("measure_expression", "measure_field_id", "additivity_scope",
+                 "filter_description", "metric_grain", "synonyms",
+                 "semantic_role"))
+        and "measure_expression" in write_sql["base_metric"]
+        and "metric_grain" in write_sql["derived_metric"]
+    )
+    role_helper_ok = (
+        ke_semantic._table_role({"role": "primary"}) == "primary"
+        and ke_semantic._table_role({"role": "detail"}) == "detail"
+        and ke_semantic._table_role({"role": "bogus"}) == "secondary"
+        and ke_semantic._table_role({}) == "secondary"
+    )
+    code_v15_ok = (
+        "is_primary" not in semantic_code
+        and "is_primary" not in code
+        and "is_primary" not in admin_code
+        and "_table_role" in semantic_code
+        and "source_table, role" in code
+        and "source_table, role" in admin_code
+    )
     fact = {
         "fact_id": "fact_x", "code": "x", "name": "XFact", "grain": "k",
         "description": "示例事实",
         "mapping_services": [{"service_id": "svc_x", "service_name": "db_x",
                               "database_type": "postgresql"}],
         "base_metrics": [{"name": "基础A", "code": "a", "aggregation": "sum",
+                          "measure_expression": "v", "additivity": "additive",
                           "unit": "次", "filter_expression": "", "description": ""}],
         "derived_metrics": [{"name": "派生B", "code": "b", "expression_language": "pseudo",
                              "expression": "a / 2", "unit": "%", "description": ""}],
@@ -114,8 +237,14 @@ def main() -> int:
     page = ke_analytics._page_of("fact", fact)
     content = page["wiki_content"]
     page_ok = (page["page_type"] == "analytics:Fact"
+               and "## 粒度键" in content
                and "## 基础指标" in content and "## 派生指标" in content
-               and "## 非指标字段" in content and "## 维度键（语义）" in content
+               and "## 度量字段" in content
+               and "## 描述字段" in content and "## 维度键（语义）" in content
+               and "## 溯源关系" in content and "## 指标溯源" in content
+               and "## 运算数" in content
+               and "sum(v)" in content and "可加性" in content
+               and "同义词/别名" in content
                and "tool_code" in content and "event_time" in content
                and "left" in content and ke_analytics.PUBLIC_PROMPT in content
                and "mapping_object_type: `fact`" in content
@@ -168,7 +297,7 @@ def main() -> int:
     scenario_spec = {
         "scenario_id": "s", "name": "S", "description": "d", "database_type": "hetu",
         "source_locator": "page:x", "source_sql": "select 1",
-        "semantic_json": {"version": 1, "answers": {"labels": {"a": "甲"}},
+        "sql_semantics": {"version": 1, "answers": {"labels": {"a": "甲"}},
                           "definitions": {"fact": {"code": "x"}}},
         "filters": [{"seq": 1, "schema_name": "x", "table_name": "t", "column_name": "c",
                      "expression": "= 1", "meaning": "m", "required": True}],
@@ -187,11 +316,11 @@ def main() -> int:
                   and "CONVERT_TZ" in formula_mysql)
 
     checks = {
-        "表 = 18（实际 %d）" % len(tables): tables == expected_tables,
+        "表 = 21（实际 %d）" % len(tables): tables == expected_tables,
         "已删除 dimension_value/dimension_mapping":
             "CREATE TABLE IF NOT EXISTS analytics.dimension_value" not in schema
             and "CREATE TABLE IF NOT EXISTS analytics.dimension_mapping" not in schema,
-        "视图 = 8（实际 %s）" % ",".join(sorted(views)): views == expected_views,
+        "视图 = 10（实际 %s）" % ",".join(sorted(views)): views == expected_views,
         "009 视图 = 3":
             all(v in views_text for v in
                 ("v_fact_dimension_path", "v_dimension_spec", "v_fact_spec")),
@@ -216,12 +345,14 @@ def main() -> int:
         "场景页 entity + 数据属性/note":
             scenario_page["mode"] == "entity"
             and scenario_page["attributes"].get("analytics:sqlStatement") == "select 1"
-            and '"version": 1' in scenario_page["attributes"].get("analytics:semanticJson", "")
+            and '"version": 1' in scenario_page["attributes"].get("analytics:sqlSemantics", "")
             and "## 固定筛选" in scenario_page["attributes"].get("skos:note", "")
             and "## 关联路径" in scenario_page["attributes"].get("skos:note", "")
             and "来源 SQL" not in scenario_page["attributes"].get("skos:note", ""),
-        "scenario 表有 semantic_json": "semantic_json  jsonb" in schema
-            and "ADD COLUMN IF NOT EXISTS semantic_json" in schema,
+        "scenario 表有 sql_semantics（无旧列名）": (
+            "sql_semantics  jsonb" in schema
+            and "ADD COLUMN IF NOT EXISTS sql_semantics" in schema
+            and "semantic_json" not in schema),
         "公式渲染按 database_type 分支": formula_ok,
         "统一走 write_knowledge（不再 PG-only）":
             "write_knowledge" in code and "_update_existing_page" not in code,
@@ -239,6 +370,8 @@ def main() -> int:
         "管理台映射接口": "/api/mapping-interface" in admin_code and
                           "v_mapping_interface" in admin_code,
         "管理台含 dimension_table": '"dimension_table"' in admin_code,
+        "管理台含归因三表": all(x in admin_code for x in (
+            '"fact_relation"', '"derived_metric_operand"', '"metric_trace"')),
         "fact_table 组成": "CREATE TABLE IF NOT EXISTS analytics.fact_table" in schema
                            and "fact_table" in fact_table_sql,
         "事实字段不映射维表": "DELETE FROM analytics.field_mapping" in fact_table_sql
@@ -260,6 +393,45 @@ def main() -> int:
             x in semantic_sql_code for x in
             ("unsupported_cte", "unsupported_%s", "split_top_level",
              "normalize_expression", '"union"')),
+        "Schema v1.5：fact_table.role + primary 部分唯一索引": v15_clean,
+        "Schema v1.5：死字段从 001 清理": dead_columns_ok,
+        "016 v1.5 幂等迁移": os.path.exists(MIGRATION_V15) and v15_migration_ok,
+        "017 scenario.semantic_json -> sql_semantics 幂等迁移":
+            os.path.exists(MIGRATION_017)
+            and all(x in v17_sql for x in (
+                "RENAME COLUMN semantic_json TO sql_semantics",
+                "ADD COLUMN sql_semantics",
+                "DROP VIEW IF EXISTS analytics.v_scenario_detail",
+                "s.sql_semantics")),
+        "017 在 015 前执行（init-db 顺序）":
+            "017_scenario_sql_semantics.sql" in init_db
+            and "015_golden_semantic_definitions.sql" in init_db
+            and init_db.index("017_scenario_sql_semantics.sql")
+            < init_db.index("015_golden_semantic_definitions.sql"),
+        "018 指标/字段语义迁移": metric_semantics_ok,
+        "018 在 016 后执行（init-db 顺序）":
+            "016_analytics_v15.sql" in init_db
+            and "018_metric_semantics.sql" in init_db
+            and init_db.index("016_analytics_v15.sql")
+            < init_db.index("018_metric_semantics.sql"),
+        "019 归因三表/两视图": all(x in v19_sql for x in (
+            "CREATE TABLE IF NOT EXISTS analytics.fact_relation",
+            "CREATE TABLE IF NOT EXISTS analytics.derived_metric_operand",
+            "CREATE TABLE IF NOT EXISTS analytics.metric_trace",
+            "CREATE VIEW analytics.v_fact_relation",
+            "CREATE VIEW analytics.v_metric_trace")),
+        "019 在 018 后执行（init-db 顺序）":
+            "018_metric_semantics.sql" in init_db
+            and "019_attribution.sql" in init_db
+            and init_db.index("018_metric_semantics.sql")
+            < init_db.index("019_attribution.sql"),
+        "v1.5 写库 SQL 不含死字段": write_v15_ok,
+        "v1.5 role 归一助手": role_helper_ok,
+        "v1.5 代码只读 role（不含 is_primary）": code_v15_ok,
+        "mcp_service.service_name 唯一索引": (
+            "ux_mcp_service_name" in schema
+            and "ux_mcp_service_name" in v15_sql
+            and "platform_service_id" not in table_block("mcp_service")),
     }
     return H.report(checks, "analytics 配置/投影")
 

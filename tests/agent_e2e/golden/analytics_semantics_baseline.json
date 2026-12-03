@@ -1,0 +1,1713 @@
+{
+ "shape": "analytics-semantics/1.0",
+ "generated_at": "2026-12-03T19:02:51+0800",
+ "meta": {
+  "db": "WeKnora",
+  "kb_name": "bodhi运行监控分析",
+  "counts": {
+   "enum_mapping": 5,
+   "field_mapping": 45,
+   "binding": 5,
+   "fact_dimension": 10,
+   "scenario_fact": 8,
+   "scenario_join": 2,
+   "scenario_filter": 1,
+   "base_metric": 14,
+   "derived_metric": 4,
+   "fact_field": 26,
+   "fact_table": 4,
+   "scenario": 9,
+   "fact": 3,
+   "dimension_table": 4,
+   "dimension_level": 8,
+   "dimension_attribute": 8,
+   "dimension": 6
+  },
+  "note": "修复后 bodhi KB 的只读语义基线（v1.5 形状）；刷新需显式 BODHI_WRITE_ANALYTICS_E2E_BASELINE=1"
+ },
+ "semantics": {
+  "shape": "analytics-semantics/1.0",
+  "facts": [
+   {
+    "id_norm": "fact_agent_tool_call",
+    "code": "agent_tool_call",
+    "name": "AgentToolCallFact",
+    "grain": "session_id + turn_id + tool_call_id",
+    "tables": [
+     {
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "role": "primary",
+      "grain_keys": [
+       "session_id",
+       "message_id",
+       "tool_call_id"
+      ]
+     }
+    ]
+   },
+   {
+    "id_norm": "fact_agent_tool_context",
+    "code": "agent_tool_context",
+    "name": "AgentToolContextFact",
+    "grain": "session_id + message_id + tool_call_id",
+    "tables": [
+     {
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "role": "primary",
+      "grain_keys": [
+       "session_id",
+       "message_id",
+       "tool_call_id"
+      ]
+     },
+     {
+      "schema": "diag",
+      "table": "agent_turn_fact",
+      "role": "secondary",
+      "grain_keys": [
+       "session_id",
+       "message_id"
+      ]
+     }
+    ]
+   },
+   {
+    "id_norm": "fact_agent_turn",
+    "code": "agent_turn",
+    "name": "AgentTurnFact",
+    "grain": "session_id + message_id",
+    "tables": [
+     {
+      "schema": "diag",
+      "table": "agent_turn_fact",
+      "role": "primary",
+      "grain_keys": [
+       "session_id",
+       "message_id"
+      ]
+     }
+    ]
+   }
+  ],
+  "metrics": [
+   {
+    "fact": "agent_tool_call",
+    "kind": "base",
+    "code": "tool_error_count",
+    "name": "工具失败次数",
+    "data_type": "integer",
+    "unit": "次",
+    "aggregation": "count",
+    "additivity": "additive",
+    "filter": "status = 'error'",
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "tool_code"
+   },
+   {
+    "fact": "agent_tool_call",
+    "kind": "base",
+    "code": "tool_success_count",
+    "name": "工具成功次数",
+    "data_type": "integer",
+    "unit": "次",
+    "aggregation": "count",
+    "additivity": "additive",
+    "filter": "tool_success = true",
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "tool_code"
+   },
+   {
+    "fact": "agent_tool_call",
+    "kind": "base",
+    "code": "tool_call_count",
+    "name": "工具调用次数",
+    "data_type": "integer",
+    "unit": "次",
+    "aggregation": "count",
+    "additivity": "additive",
+    "filter": "",
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "tool_call_id"
+   },
+   {
+    "fact": "agent_tool_call",
+    "kind": "base",
+    "code": "tool_result_chars",
+    "name": "工具返回字符数",
+    "data_type": "bigint",
+    "unit": "chars",
+    "aggregation": "sum",
+    "additivity": "additive",
+    "filter": "",
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "result_chars"
+   },
+   {
+    "fact": "agent_tool_call",
+    "kind": "derived",
+    "code": "tool_avg_latency_ms",
+    "name": "工具平均耗时",
+    "unit": "ms",
+    "expression": "avg(tool_latency_ms)"
+   },
+   {
+    "fact": "agent_tool_call",
+    "kind": "derived",
+    "code": "tool_avg_result_chars",
+    "name": "工具平均返回字符数",
+    "unit": "chars",
+    "expression": "avg(result_chars)"
+   },
+   {
+    "fact": "agent_tool_call",
+    "kind": "derived",
+    "code": "tool_success_rate",
+    "name": "工具成功率",
+    "unit": "%",
+    "expression": "1 - tool_error_count / tool_call_count"
+   },
+   {
+    "fact": "agent_tool_context",
+    "kind": "base",
+    "code": "tool_error_count",
+    "name": "工具失败次数",
+    "data_type": "integer",
+    "unit": "次",
+    "aggregation": "count",
+    "additivity": "additive",
+    "filter": "tool_success = false",
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "tool_call_id"
+   },
+   {
+    "fact": "agent_tool_context",
+    "kind": "base",
+    "code": "tool_call_count",
+    "name": "工具调用次数",
+    "data_type": "integer",
+    "unit": "次",
+    "aggregation": "count",
+    "additivity": "additive",
+    "filter": "",
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "tool_call_id"
+   },
+   {
+    "fact": "agent_turn",
+    "kind": "base",
+    "code": "total_tokens",
+    "name": "总 Token",
+    "data_type": "bigint",
+    "unit": "token",
+    "aggregation": "sum",
+    "additivity": "additive",
+    "filter": "",
+    "source_schema": "diag",
+    "source_table": "agent_turn_fact",
+    "source_column": "total_tokens"
+   },
+   {
+    "fact": "agent_turn",
+    "kind": "base",
+    "code": "cached_tokens",
+    "name": "缓存 Token",
+    "data_type": "bigint",
+    "unit": "token",
+    "aggregation": "sum",
+    "additivity": "additive",
+    "filter": "",
+    "source_schema": "diag",
+    "source_table": "agent_turn_fact",
+    "source_column": "cached_tokens"
+   },
+   {
+    "fact": "agent_turn",
+    "kind": "base",
+    "code": "turn_count",
+    "name": "轮次数",
+    "data_type": "integer",
+    "unit": "次",
+    "aggregation": "count",
+    "additivity": "additive",
+    "filter": "",
+    "source_schema": "diag",
+    "source_table": "agent_turn_fact",
+    "source_column": "message_id"
+   },
+   {
+    "fact": "agent_turn",
+    "kind": "base",
+    "code": "latency_ms",
+    "name": "轮次耗时",
+    "data_type": "numeric",
+    "unit": "ms",
+    "aggregation": "avg",
+    "additivity": "non_additive",
+    "filter": "",
+    "source_schema": "diag",
+    "source_table": "agent_turn_fact",
+    "source_column": "agent_duration_ms"
+   },
+   {
+    "fact": "agent_turn",
+    "kind": "base",
+    "code": "input_tokens",
+    "name": "输入 Token",
+    "data_type": "integer",
+    "unit": "token",
+    "aggregation": "sum",
+    "additivity": "additive",
+    "filter": "",
+    "source_schema": "diag",
+    "source_table": "agent_turn_fact",
+    "source_column": "prompt_tokens"
+   },
+   {
+    "fact": "agent_turn",
+    "kind": "base",
+    "code": "output_tokens",
+    "name": "输出 Token",
+    "data_type": "integer",
+    "unit": "token",
+    "aggregation": "sum",
+    "additivity": "additive",
+    "filter": "",
+    "source_schema": "diag",
+    "source_table": "agent_turn_fact",
+    "source_column": "completion_tokens"
+   },
+   {
+    "fact": "agent_turn",
+    "kind": "derived",
+    "code": "avg_tokens_per_turn",
+    "name": "轮次平均 Token",
+    "unit": "token",
+    "expression": "avg(prompt_tokens + completion_tokens)"
+   }
+  ],
+  "fields": [
+   {
+    "fact": "agent_tool_call",
+    "code": "event_time",
+    "name": "事件时间",
+    "data_type": "timestamptz",
+    "role": "display",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "event_time"
+   },
+   {
+    "fact": "agent_tool_call",
+    "code": "session_id",
+    "name": "会话标识",
+    "data_type": "text",
+    "role": "key",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "session_id"
+   },
+   {
+    "fact": "agent_tool_call",
+    "code": "tool_name",
+    "name": "工具名称",
+    "data_type": "text",
+    "role": "display",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "tool_name"
+   },
+   {
+    "fact": "agent_tool_call",
+    "code": "tool_success",
+    "name": "工具成功",
+    "data_type": "boolean",
+    "role": "filter",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "tool_success"
+   },
+   {
+    "fact": "agent_tool_call",
+    "code": "tool_code",
+    "name": "工具编码",
+    "data_type": "text",
+    "role": "key",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "tool_code"
+   },
+   {
+    "fact": "agent_tool_call",
+    "code": "duration_ms",
+    "name": "工具耗时",
+    "data_type": "numeric",
+    "role": "display",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "duration_ms"
+   },
+   {
+    "fact": "agent_tool_call",
+    "code": "tool_call_id",
+    "name": "工具调用标识",
+    "data_type": "text",
+    "role": "key",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "tool_call_id"
+   },
+   {
+    "fact": "agent_tool_call",
+    "code": "result_chars",
+    "name": "工具返回字符数",
+    "data_type": "integer",
+    "role": "display",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "result_chars"
+   },
+   {
+    "fact": "agent_tool_call",
+    "code": "result_bytes",
+    "name": "工具返回字节数",
+    "data_type": "integer",
+    "role": "display",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "result_bytes"
+   },
+   {
+    "fact": "agent_tool_call",
+    "code": "tool_call_no",
+    "name": "调用序号",
+    "data_type": "integer",
+    "role": "key",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "tool_call_no"
+   },
+   {
+    "fact": "agent_tool_call",
+    "code": "status",
+    "name": "调用状态",
+    "data_type": "text",
+    "role": "filter",
+    "is_enum": true,
+    "enums": {
+     "error": "失败",
+     "success": "成功"
+    },
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "tool_success"
+   },
+   {
+    "fact": "agent_tool_call",
+    "code": "round_no",
+    "name": "轮次号",
+    "data_type": "integer",
+    "role": "display",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "round_no"
+   },
+   {
+    "fact": "agent_tool_call",
+    "code": "turn_id",
+    "name": "轮次标识",
+    "data_type": "text",
+    "role": "key",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "message_id"
+   },
+   {
+    "fact": "agent_tool_call",
+    "code": "error_code",
+    "name": "错误码",
+    "data_type": "text",
+    "role": "attribute",
+    "is_enum": true,
+    "enums": {
+     "timeout": "超时"
+    },
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "error_code"
+   },
+   {
+    "fact": "agent_tool_context",
+    "code": "tool_code",
+    "name": "工具编码",
+    "data_type": "text",
+    "role": "key",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_tool_call_fact",
+    "source_column": "tool_code"
+   },
+   {
+    "fact": "agent_tool_context",
+    "code": "input_prompt",
+    "name": "输入提示词",
+    "data_type": "text",
+    "role": "display",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_turn_fact",
+    "source_column": "input_prompt"
+   },
+   {
+    "fact": "agent_turn",
+    "code": "agent_name",
+    "name": "Agent 名称",
+    "data_type": "text",
+    "role": "display",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_turn_fact",
+    "source_column": "agent_name"
+   },
+   {
+    "fact": "agent_turn",
+    "code": "event_time",
+    "name": "事件时间",
+    "data_type": "timestamptz",
+    "role": "display",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_turn_fact",
+    "source_column": "event_time"
+   },
+   {
+    "fact": "agent_turn",
+    "code": "session_id",
+    "name": "会话标识",
+    "data_type": "text",
+    "role": "key",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_turn_fact",
+    "source_column": "session_id"
+   },
+   {
+    "fact": "agent_turn",
+    "code": "total_tokens",
+    "name": "总 Token",
+    "data_type": "bigint",
+    "role": "display",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_turn_fact",
+    "source_column": "total_tokens"
+   },
+   {
+    "fact": "agent_turn",
+    "code": "model_name",
+    "name": "模型名称",
+    "data_type": "text",
+    "role": "display",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_turn_fact",
+    "source_column": "model_id"
+   },
+   {
+    "fact": "agent_turn",
+    "code": "cached_tokens",
+    "name": "缓存 Token",
+    "data_type": "bigint",
+    "role": "display",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_turn_fact",
+    "source_column": "cached_tokens"
+   },
+   {
+    "fact": "agent_turn",
+    "code": "turn_id",
+    "name": "轮次标识",
+    "data_type": "text",
+    "role": "key",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_turn_fact",
+    "source_column": "message_id"
+   },
+   {
+    "fact": "agent_turn",
+    "code": "input_prompt",
+    "name": "输入提示词",
+    "data_type": "text",
+    "role": "display",
+    "is_enum": false,
+    "enums": {},
+    "source_schema": "diag",
+    "source_table": "agent_turn_fact",
+    "source_column": "input_prompt"
+   }
+  ],
+  "dimensions": [
+   {
+    "id_norm": "dim_agent",
+    "code": "agent",
+    "name": "Agent",
+    "member_key": "agent_name",
+    "levels": [
+     {
+      "level_no": "1",
+      "level_name": "Agent",
+      "attribute_code": "agent_name",
+      "formula_kind": "direct",
+      "formula_params": {},
+      "data_type": "text"
+     }
+    ],
+    "attributes": [
+     {
+      "attribute_code": "agent_name",
+      "name": "Agent",
+      "data_type": "text",
+      "is_enum": false
+     }
+    ],
+    "tables": []
+   },
+   {
+    "id_norm": "dim_model",
+    "code": "model",
+    "name": "模型",
+    "member_key": "model_id",
+    "levels": [
+     {
+      "level_no": "1",
+      "level_name": "模型",
+      "attribute_code": "model_name",
+      "formula_kind": "direct",
+      "formula_params": {},
+      "data_type": "text"
+     }
+    ],
+    "attributes": [
+     {
+      "attribute_code": "model_name",
+      "name": "模型",
+      "data_type": "text",
+      "is_enum": false
+     }
+    ],
+    "tables": []
+   },
+   {
+    "id_norm": "dim_session",
+    "code": "session",
+    "name": "会话",
+    "member_key": "session_id",
+    "levels": [
+     {
+      "level_no": "1",
+      "level_name": "会话",
+      "attribute_code": "session_id",
+      "formula_kind": "direct",
+      "formula_params": {},
+      "data_type": "text"
+     }
+    ],
+    "attributes": [
+     {
+      "attribute_code": "session_id",
+      "name": "会话",
+      "data_type": "text",
+      "is_enum": false
+     }
+    ],
+    "tables": []
+   },
+   {
+    "id_norm": "dim_time",
+    "code": "time",
+    "name": "时间",
+    "member_key": "event_time",
+    "levels": [
+     {
+      "level_no": "1",
+      "level_name": "日期",
+      "attribute_code": "event_date",
+      "formula_kind": "date",
+      "formula_params": {
+       "timezone": "Asia/Shanghai"
+      },
+      "data_type": "date"
+     },
+     {
+      "level_no": "2",
+      "level_name": "小时",
+      "attribute_code": "event_hour",
+      "formula_kind": "hour",
+      "formula_params": {
+       "timezone": "Asia/Shanghai"
+      },
+      "data_type": "integer"
+     }
+    ],
+    "attributes": [
+     {
+      "attribute_code": "event_date",
+      "name": "日期",
+      "data_type": "date",
+      "is_enum": false
+     },
+     {
+      "attribute_code": "event_hour",
+      "name": "小时",
+      "data_type": "integer",
+      "is_enum": false
+     }
+    ],
+    "tables": []
+   },
+   {
+    "id_norm": "dim_tool_category_1level",
+    "code": "tool_category_1level",
+    "name": "工具分类（1层）",
+    "member_key": "tool_code",
+    "levels": [
+     {
+      "level_no": "1",
+      "level_name": "工具分类",
+      "attribute_code": "tool_category",
+      "formula_kind": "direct",
+      "formula_params": {},
+      "data_type": "text"
+     }
+    ],
+    "attributes": [
+     {
+      "attribute_code": "tool_category",
+      "name": "工具分类",
+      "data_type": "text",
+      "is_enum": false
+     }
+    ],
+    "tables": [
+     {
+      "schema": "diag",
+      "table": "tool_dimension"
+     },
+     {
+      "schema": "diag",
+      "table": "tool_dimension_all"
+     }
+    ]
+   },
+   {
+    "id_norm": "dim_tool_category_2level",
+    "code": "tool_category_2level",
+    "name": "工具分类（2层）",
+    "member_key": "tool_code",
+    "levels": [
+     {
+      "level_no": "1",
+      "level_name": "问题大类",
+      "attribute_code": "problem_l1_name",
+      "formula_kind": "direct",
+      "formula_params": {},
+      "data_type": "text"
+     },
+     {
+      "level_no": "2",
+      "level_name": "工具分类",
+      "attribute_code": "category_l2_name",
+      "formula_kind": "direct",
+      "formula_params": {},
+      "data_type": "text"
+     }
+    ],
+    "attributes": [
+     {
+      "attribute_code": "problem_l1_name",
+      "name": "问题大类",
+      "data_type": "text",
+      "is_enum": false
+     },
+     {
+      "attribute_code": "category_l2_name",
+      "name": "工具分类",
+      "data_type": "text",
+      "is_enum": false
+     }
+    ],
+    "tables": [
+     {
+      "schema": "diag",
+      "table": "tool_problem_dimension"
+     },
+     {
+      "schema": "diag",
+      "table": "tool_problem_dimension_all"
+     }
+    ]
+   }
+  ],
+  "bindings": [
+   {
+    "object_type": "dimension",
+    "object_id_norm": "dim_tool_category_1level",
+    "object_code": "tool_category_1level",
+    "service_name": "agent_diag",
+    "binding_type": "self_service",
+    "mappings": [
+     {
+      "kind": "dimension_attribute",
+      "code": "dim_tool_category_1level.tool_category",
+      "schema": "diag",
+      "table": "tool_dimension",
+      "column": "category_name",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "dimension_key",
+      "code": "dim_tool_category_1level.tool_code",
+      "schema": "diag",
+      "table": "tool_dimension",
+      "column": "tool_code",
+      "aggregation": "",
+      "expression": ""
+     }
+    ]
+   },
+   {
+    "object_type": "dimension",
+    "object_id_norm": "dim_tool_category_2level",
+    "object_code": "tool_category_2level",
+    "service_name": "agent_diag",
+    "binding_type": "self_service",
+    "mappings": [
+     {
+      "kind": "dimension_attribute",
+      "code": "dim_tool_category_2level.category_l2_name",
+      "schema": "diag",
+      "table": "tool_problem_dimension",
+      "column": "category_l2_name",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "dimension_attribute",
+      "code": "dim_tool_category_2level.problem_l1_name",
+      "schema": "diag",
+      "table": "tool_problem_dimension",
+      "column": "problem_l1_name",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "dimension_key",
+      "code": "dim_tool_category_2level.tool_code",
+      "schema": "diag",
+      "table": "tool_problem_dimension",
+      "column": "tool_code",
+      "aggregation": "",
+      "expression": ""
+     }
+    ]
+   },
+   {
+    "object_type": "fact",
+    "object_id_norm": "fact_agent_tool_call",
+    "object_code": "agent_tool_call",
+    "service_name": "agent_diag",
+    "binding_type": "self_service",
+    "mappings": [
+     {
+      "kind": "base_metric",
+      "code": "bm_tool_latency_ms",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "duration_ms",
+      "aggregation": "avg",
+      "expression": ""
+     },
+     {
+      "kind": "base_metric",
+      "code": "tool_call_count",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "tool_call_id",
+      "aggregation": "count",
+      "expression": ""
+     },
+     {
+      "kind": "base_metric",
+      "code": "tool_error_count",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "tool_code",
+      "aggregation": "count",
+      "expression": "tool_success = false"
+     },
+     {
+      "kind": "base_metric",
+      "code": "tool_result_chars",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "result_chars",
+      "aggregation": "sum",
+      "expression": ""
+     },
+     {
+      "kind": "base_metric",
+      "code": "tool_success_count",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "tool_code",
+      "aggregation": "count",
+      "expression": "tool_success = true"
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "duration_ms",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "duration_ms",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "error_code",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "error_code",
+      "aggregation": "",
+      "expression": "NOT tool_success"
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "event_time",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "event_time",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "result_bytes",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "result_bytes",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "result_chars",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "result_chars",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "round_no",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "round_no",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "session_id",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "session_id",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "status",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "tool_success",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "tool_call_id",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "tool_call_id",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "tool_call_no",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "tool_call_no",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "tool_code",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "tool_code",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "tool_name",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "tool_name",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "tool_success",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "tool_success",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "turn_id",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "message_id",
+      "aggregation": "",
+      "expression": ""
+     }
+    ]
+   },
+   {
+    "object_type": "fact",
+    "object_id_norm": "fact_agent_tool_context",
+    "object_code": "agent_tool_context",
+    "service_name": "agent_diag",
+    "binding_type": "self_service",
+    "mappings": [
+     {
+      "kind": "base_metric",
+      "code": "tool_call_count",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "tool_call_id",
+      "aggregation": "count",
+      "expression": ""
+     },
+     {
+      "kind": "base_metric",
+      "code": "tool_error_count",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "tool_call_id",
+      "aggregation": "count",
+      "expression": "tool_success = false"
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "input_prompt",
+      "schema": "diag",
+      "table": "agent_turn_fact",
+      "column": "input_prompt",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "tool_code",
+      "schema": "diag",
+      "table": "agent_tool_call_fact",
+      "column": "tool_code",
+      "aggregation": "",
+      "expression": ""
+     }
+    ]
+   },
+   {
+    "object_type": "fact",
+    "object_id_norm": "fact_agent_turn",
+    "object_code": "agent_turn",
+    "service_name": "agent_diag",
+    "binding_type": "self_service",
+    "mappings": [
+     {
+      "kind": "base_metric",
+      "code": "cached_tokens",
+      "schema": "diag",
+      "table": "agent_turn_fact",
+      "column": "cached_tokens",
+      "aggregation": "sum",
+      "expression": ""
+     },
+     {
+      "kind": "base_metric",
+      "code": "input_tokens",
+      "schema": "diag",
+      "table": "agent_turn_fact",
+      "column": "prompt_tokens",
+      "aggregation": "sum",
+      "expression": ""
+     },
+     {
+      "kind": "base_metric",
+      "code": "latency_ms",
+      "schema": "diag",
+      "table": "agent_turn_fact",
+      "column": "agent_duration_ms",
+      "aggregation": "avg",
+      "expression": ""
+     },
+     {
+      "kind": "base_metric",
+      "code": "output_tokens",
+      "schema": "diag",
+      "table": "agent_turn_fact",
+      "column": "completion_tokens",
+      "aggregation": "sum",
+      "expression": ""
+     },
+     {
+      "kind": "base_metric",
+      "code": "total_tokens",
+      "schema": "diag",
+      "table": "agent_turn_fact",
+      "column": "total_tokens",
+      "aggregation": "sum",
+      "expression": ""
+     },
+     {
+      "kind": "base_metric",
+      "code": "turn_count",
+      "schema": "diag",
+      "table": "agent_turn_fact",
+      "column": "message_id",
+      "aggregation": "count",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "agent_name",
+      "schema": "diag",
+      "table": "agent_turn_fact",
+      "column": "agent_name",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "cached_tokens",
+      "schema": "diag",
+      "table": "agent_turn_fact",
+      "column": "cached_tokens",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "event_time",
+      "schema": "diag",
+      "table": "agent_turn_fact",
+      "column": "event_time",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "input_prompt",
+      "schema": "diag",
+      "table": "agent_turn_fact",
+      "column": "input_prompt",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "model_name",
+      "schema": "diag",
+      "table": "agent_turn_fact",
+      "column": "model_id",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "session_id",
+      "schema": "diag",
+      "table": "agent_turn_fact",
+      "column": "session_id",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "total_tokens",
+      "schema": "diag",
+      "table": "agent_turn_fact",
+      "column": "total_tokens",
+      "aggregation": "",
+      "expression": ""
+     },
+     {
+      "kind": "non_metric_field",
+      "code": "turn_id",
+      "schema": "diag",
+      "table": "agent_turn_fact",
+      "column": "message_id",
+      "aggregation": "",
+      "expression": ""
+     }
+    ]
+   }
+  ],
+  "scenarios": [
+   {
+    "id": "sc_context_tokens",
+    "id_norm": "sc_context_tokens",
+    "name": "Token 消耗（按会话/Agent/模型/日期）",
+    "description": "轮次事实汇总 prompt/completion/total/cached token；token 只在轮次层求和。",
+    "service_name": "agent_diag",
+    "sql_sha": "a701e7a291a98f8b",
+    "facts": [
+     "agent_turn"
+    ],
+    "joins": [],
+    "filters": [],
+    "sql_semantics_keys": []
+   },
+   {
+    "id": "sc_semantic_agent_turn_by_agent",
+    "id_norm": "sc_semantic_agent_turn_by_agent",
+    "name": "缺少粒度键的新建事实测试场景",
+    "description": "场景粒度为 session_id + message_id + agent_id，现有 AgentTurnFact 缺少 agent_id 粒度键；用于测试提示新建事实。",
+    "service_name": "agent_diag",
+    "sql_sha": "61109c2fa63e6116",
+    "facts": [],
+    "joins": [],
+    "filters": [],
+    "sql_semantics_keys": []
+   },
+   {
+    "id": "sc_semantic_agent_turn_full",
+    "id_norm": "sc_semantic_agent_turn_full",
+    "name": "AgentTurnFact 全量语义测试场景",
+    "description": "覆盖轮次事实全部基础指标、派生指标和非指标字段；粒度 session_id + message_id。",
+    "service_name": "agent_diag",
+    "sql_sha": "d7b3717482d2e5e0",
+    "facts": [
+     "agent_turn"
+    ],
+    "joins": [],
+    "filters": [],
+    "sql_semantics_keys": [
+     "answers",
+     "definitions",
+     "version"
+    ]
+   },
+   {
+    "id": "sc_semantic_tool_context_full",
+    "id_norm": "sc_semantic_tool_context_full",
+    "name": "AgentToolContextFact 多事实表语义测试场景",
+    "description": "覆盖工具调用与轮次上下文全部基础指标和非指标字段；粒度 session_id + message_id + tool_call_id。",
+    "service_name": "agent_diag",
+    "sql_sha": "2ede987769af6c8e",
+    "facts": [
+     "agent_tool_context"
+    ],
+    "joins": [
+     {
+      "seq": "1",
+      "left": [
+       "diag",
+       "agent_tool_call_fact",
+       "message_id"
+      ],
+      "right": [
+       "diag",
+       "agent_turn_fact",
+       "message_id"
+      ],
+      "join_type": "left"
+     }
+    ],
+    "filters": [],
+    "sql_semantics_keys": [
+     "answers",
+     "definitions",
+     "version"
+    ]
+   },
+   {
+    "id": "sc_tool_context",
+    "id_norm": "sc_tool_context",
+    "name": "工具调用上下文（输入提示词）",
+    "description": "工具调用事实 JOIN 所属轮次事实；用于同时查看工具指标与用户输入提示词。",
+    "service_name": "agent_diag",
+    "sql_sha": "102e67e7bc027eb4",
+    "facts": [
+     "agent_tool_context"
+    ],
+    "joins": [
+     {
+      "seq": "1",
+      "left": [
+       "diag",
+       "agent_tool_call_fact",
+       "message_id"
+      ],
+      "right": [
+       "diag",
+       "agent_turn_fact",
+       "message_id"
+      ],
+      "join_type": "left"
+     }
+    ],
+    "filters": [],
+    "sql_semantics_keys": []
+   },
+   {
+    "id": "sc_tool_problem_usage",
+    "id_norm": "sc_tool_problem_usage",
+    "name": "按智能体问题分类统计工具使用",
+    "description": "内容安全/知识规范/运行控制 → 工具分类；适合看问题域的工具覆盖。",
+    "service_name": "agent_diag",
+    "sql_sha": "97c3d45e83d007d0",
+    "facts": [
+     "agent_tool_call"
+    ],
+    "joins": [],
+    "filters": [],
+    "sql_semantics_keys": []
+   },
+   {
+    "id": "sc_tool_return_chars",
+    "id_norm": "sc_tool_return_chars",
+    "name": "工具返回体量/成功率",
+    "description": "工具调用事实汇总 result_chars / success；用于定位返回体过大的工具。",
+    "service_name": "agent_diag",
+    "sql_sha": "3bf9b6e6461ffa9d",
+    "facts": [
+     "agent_tool_call"
+    ],
+    "joins": [],
+    "filters": [],
+    "sql_semantics_keys": []
+   },
+   {
+    "id": "sc_tool_unused",
+    "id_norm": "sc_tool_unused",
+    "name": "未使用工具清单",
+    "description": "工具维度 LEFT JOIN 事实，事实键为空即未使用；包含待建工具标记。",
+    "service_name": "agent_diag",
+    "sql_sha": "b201f9522fd687cd",
+    "facts": [
+     "agent_tool_call"
+    ],
+    "joins": [],
+    "filters": [],
+    "sql_semantics_keys": []
+   },
+   {
+    "id": "sc_tool_usage",
+    "id_norm": "sc_tool_usage",
+    "name": "工具使用频次（按 Agent/模型 + 未使用工具）",
+    "description": "工具维度 LEFT JOIN 工具调用事实；按 Agent/模型对比；未使用工具 usage_count=0。",
+    "service_name": "agent_diag",
+    "sql_sha": "13f22878d498da1b",
+    "facts": [
+     "agent_tool_call"
+    ],
+    "joins": [],
+    "filters": [
+     {
+      "seq": "1",
+      "table": "agent_tool_call_fact",
+      "column": "tool_code",
+      "expression": "<> ''",
+      "required": true
+     }
+    ],
+    "sql_semantics_keys": []
+   }
+  ],
+  "fact_dimensions": [
+   {
+    "fact": "agent_tool_call",
+    "dimension": "agent",
+    "fact_key": "agent_name",
+    "dimension_key": "agent_name",
+    "join_type": "none"
+   },
+   {
+    "fact": "agent_tool_call",
+    "dimension": "model",
+    "fact_key": "model_id",
+    "dimension_key": "model_id",
+    "join_type": "none"
+   },
+   {
+    "fact": "agent_tool_call",
+    "dimension": "session",
+    "fact_key": "session_id",
+    "dimension_key": "session_id",
+    "join_type": "none"
+   },
+   {
+    "fact": "agent_tool_call",
+    "dimension": "time",
+    "fact_key": "event_time",
+    "dimension_key": "event_time",
+    "join_type": "none"
+   },
+   {
+    "fact": "agent_tool_call",
+    "dimension": "tool_category_1level",
+    "fact_key": "tool_code",
+    "dimension_key": "tool_code",
+    "join_type": "left"
+   },
+   {
+    "fact": "agent_tool_call",
+    "dimension": "tool_category_2level",
+    "fact_key": "tool_code",
+    "dimension_key": "tool_code",
+    "join_type": "left"
+   },
+   {
+    "fact": "agent_turn",
+    "dimension": "agent",
+    "fact_key": "agent_name",
+    "dimension_key": "agent_name",
+    "join_type": "none"
+   },
+   {
+    "fact": "agent_turn",
+    "dimension": "model",
+    "fact_key": "model_id",
+    "dimension_key": "model_id",
+    "join_type": "none"
+   },
+   {
+    "fact": "agent_turn",
+    "dimension": "session",
+    "fact_key": "session_id",
+    "dimension_key": "session_id",
+    "join_type": "none"
+   },
+   {
+    "fact": "agent_turn",
+    "dimension": "time",
+    "fact_key": "event_time",
+    "dimension_key": "event_time",
+    "join_type": "none"
+   }
+  ],
+  "pages": [
+   {
+    "slug": "agent/mcpservice/agent_diag",
+    "title": "MCP 服务：agent_diag",
+    "page_type": "agent:MCPService",
+    "has_sql": false,
+    "sql_sha": "e3b0c44298fc1c14",
+    "has_note": false,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "自助取数 MCP；智能体按 postgresql 方言写 SQL。",
+    "mapping_object_type": ""
+   },
+   {
+    "slug": "analytics/analysiscase/工具访问耗时与次数-示例",
+    "title": "分析案例：工具访问耗时与次数（示例）",
+    "page_type": "analytics:AnalysisCase",
+    "has_sql": false,
+    "sql_sha": "e3b0c44298fc1c14",
+    "has_note": false,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "工具访问耗时与次数的可执行分析案例。",
+    "mapping_object_type": ""
+   },
+   {
+    "slug": "analytics/dimension/agent",
+    "title": "维度：Agent",
+    "page_type": "analytics:Dimension",
+    "has_sql": false,
+    "sql_sha": "e3b0c44298fc1c14",
+    "has_note": false,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "发起调用的业务智能体。",
+    "mapping_object_type": "dimension"
+   },
+   {
+    "slug": "analytics/dimension/model",
+    "title": "维度：模型",
+    "page_type": "analytics:Dimension",
+    "has_sql": false,
+    "sql_sha": "e3b0c44298fc1c14",
+    "has_note": false,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "本轮使用的模型。",
+    "mapping_object_type": "dimension"
+   },
+   {
+    "slug": "analytics/dimension/session",
+    "title": "维度：会话",
+    "page_type": "analytics:Dimension",
+    "has_sql": false,
+    "sql_sha": "e3b0c44298fc1c14",
+    "has_note": false,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "会话/会话分页。",
+    "mapping_object_type": "dimension"
+   },
+   {
+    "slug": "analytics/dimension/time",
+    "title": "维度：时间",
+    "page_type": "analytics:Dimension",
+    "has_sql": false,
+    "sql_sha": "e3b0c44298fc1c14",
+    "has_note": false,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "事件日期与小时。",
+    "mapping_object_type": "dimension"
+   },
+   {
+    "slug": "analytics/dimension/tool_category_1level",
+    "title": "维度：工具分类（1层）",
+    "page_type": "analytics:Dimension",
+    "has_sql": false,
+    "sql_sha": "e3b0c44298fc1c14",
+    "has_note": false,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "单层工具分类；用于只看大类汇总的工具使用分析。",
+    "mapping_object_type": "dimension"
+   },
+   {
+    "slug": "analytics/dimension/tool_category_2level",
+    "title": "维度：工具分类（2层）",
+    "page_type": "analytics:Dimension",
+    "has_sql": false,
+    "sql_sha": "e3b0c44298fc1c14",
+    "has_note": false,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "工具大类 → 工具小类；用于需要下钻到小类的工具使用分析。",
+    "mapping_object_type": "dimension"
+   },
+   {
+    "slug": "analytics/fact/agent_tool_call",
+    "title": "事实：AgentToolCallFact",
+    "page_type": "analytics:Fact",
+    "has_sql": false,
+    "sql_sha": "e3b0c44298fc1c14",
+    "has_note": false,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "Agent 工具调用事实：一次工具调用一行。",
+    "mapping_object_type": "fact"
+   },
+   {
+    "slug": "analytics/fact/agent_tool_context",
+    "title": "事实：AgentToolContextFact",
+    "page_type": "analytics:Fact",
+    "has_sql": false,
+    "sql_sha": "e3b0c44298fc1c14",
+    "has_note": false,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "工具调用事实 + 所属轮次上下文；一次工具调用一行，轮次字段来自同一条 assistant 消息。",
+    "mapping_object_type": "fact"
+   },
+   {
+    "slug": "analytics/fact/agent_turn",
+    "title": "事实：AgentTurnFact",
+    "page_type": "analytics:Fact",
+    "has_sql": false,
+    "sql_sha": "e3b0c44298fc1c14",
+    "has_note": false,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "Agent 轮次事实：一次用户请求/智能体轮次一行。",
+    "mapping_object_type": "fact"
+   },
+   {
+    "slug": "analytics/scenario/sc_context_tokens",
+    "title": "标准取数场景：Token 消耗（按会话/Agent/模型/日期）",
+    "page_type": "analytics:StandardQueryScenario",
+    "has_sql": true,
+    "sql_sha": "a701e7a291a98f8b",
+    "has_note": true,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "轮次事实汇总 prompt/completion/total/cached token；token 只在轮次层求和。",
+    "mapping_object_type": ""
+   },
+   {
+    "slug": "analytics/scenario/sc_semantic_agent_turn_by_agent",
+    "title": "标准取数场景：缺少粒度键的新建事实测试场景",
+    "page_type": "analytics:StandardQueryScenario",
+    "has_sql": true,
+    "sql_sha": "61109c2fa63e6116",
+    "has_note": true,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "场景粒度为 session_id + message_id + agent_id，现有 AgentTurnFact 缺少 agent_id 粒度键；用于测试提示新建事实。",
+    "mapping_object_type": ""
+   },
+   {
+    "slug": "analytics/scenario/sc_semantic_agent_turn_full",
+    "title": "标准取数场景：AgentTurnFact 全量语义测试场景",
+    "page_type": "analytics:StandardQueryScenario",
+    "has_sql": true,
+    "sql_sha": "d7b3717482d2e5e0",
+    "has_note": true,
+    "semantics_keys": [
+     "answers",
+     "definitions",
+     "version"
+    ],
+    "semantics_sha": "8ab86ee7f630d4da",
+    "definition": "覆盖轮次事实全部基础指标、派生指标和非指标字段；粒度 session_id + message_id。",
+    "mapping_object_type": ""
+   },
+   {
+    "slug": "analytics/scenario/sc_semantic_tool_context_full",
+    "title": "标准取数场景：AgentToolContextFact 多事实表语义测试场景",
+    "page_type": "analytics:StandardQueryScenario",
+    "has_sql": true,
+    "sql_sha": "2ede987769af6c8e",
+    "has_note": true,
+    "semantics_keys": [
+     "answers",
+     "definitions",
+     "version"
+    ],
+    "semantics_sha": "637915c1506e1c02",
+    "definition": "覆盖工具调用与轮次上下文全部基础指标和非指标字段；粒度 session_id + message_id + tool_call_id。",
+    "mapping_object_type": ""
+   },
+   {
+    "slug": "analytics/scenario/sc_tool_context",
+    "title": "标准取数场景：工具调用上下文（输入提示词）",
+    "page_type": "analytics:StandardQueryScenario",
+    "has_sql": true,
+    "sql_sha": "102e67e7bc027eb4",
+    "has_note": true,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "工具调用事实 JOIN 所属轮次事实；用于同时查看工具指标与用户输入提示词。",
+    "mapping_object_type": ""
+   },
+   {
+    "slug": "analytics/scenario/sc_tool_problem_usage",
+    "title": "标准取数场景：按智能体问题分类统计工具使用",
+    "page_type": "analytics:StandardQueryScenario",
+    "has_sql": true,
+    "sql_sha": "97c3d45e83d007d0",
+    "has_note": true,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "内容安全/知识规范/运行控制 → 工具分类；适合看问题域的工具覆盖。",
+    "mapping_object_type": ""
+   },
+   {
+    "slug": "analytics/scenario/sc_tool_return_chars",
+    "title": "标准取数场景：工具返回体量/成功率",
+    "page_type": "analytics:StandardQueryScenario",
+    "has_sql": true,
+    "sql_sha": "3bf9b6e6461ffa9d",
+    "has_note": true,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "工具调用事实汇总 result_chars / success；用于定位返回体过大的工具。",
+    "mapping_object_type": ""
+   },
+   {
+    "slug": "analytics/scenario/sc_tool_unused",
+    "title": "标准取数场景：未使用工具清单",
+    "page_type": "analytics:StandardQueryScenario",
+    "has_sql": true,
+    "sql_sha": "b201f9522fd687cd",
+    "has_note": true,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "工具维度 LEFT JOIN 事实，事实键为空即未使用；包含待建工具标记。",
+    "mapping_object_type": ""
+   },
+   {
+    "slug": "analytics/scenario/sc_tool_usage",
+    "title": "标准取数场景：工具使用频次（按 Agent/模型 + 未使用工具）",
+    "page_type": "analytics:StandardQueryScenario",
+    "has_sql": true,
+    "sql_sha": "13f22878d498da1b",
+    "has_note": true,
+    "semantics_keys": [],
+    "semantics_sha": "e3b0c44298fc1c14",
+    "definition": "工具维度 LEFT JOIN 工具调用事实；按 Agent/模型对比；未使用工具 usage_count=0。",
+    "mapping_object_type": ""
+   }
+  ]
+ }
+}

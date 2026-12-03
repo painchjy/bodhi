@@ -22,11 +22,11 @@
         "message_id",
         "tool_call_id"
       ],
-      "is_primary": true,
       "sort_order": 10,
       "updated_at": "2026-11-24T12:27:22.497277+00:00",
       "source_table": "agent_tool_call_fact",
-      "source_schema": "diag"
+      "source_schema": "diag",
+      "role": "primary"
     },
     {
       "status": "active",
@@ -37,11 +37,11 @@
         "session_id",
         "message_id"
       ],
-      "is_primary": false,
       "sort_order": 20,
       "updated_at": "2026-11-24T12:27:22.497277+00:00",
       "source_table": "agent_turn_fact",
-      "source_schema": "diag"
+      "source_schema": "diag",
+      "role": "secondary"
     }
   ],
   "base_metric": [
@@ -49,7 +49,6 @@
       "code": "tool_call_count",
       "name": "工具调用次数",
       "unit": "次",
-      "format": "#,##0",
       "status": "active",
       "fact_id": "fact_agent_tool_context",
       "data_type": "integer",
@@ -66,7 +65,6 @@
       "code": "tool_error_count",
       "name": "工具失败次数",
       "unit": "次",
-      "format": "#,##0",
       "status": "active",
       "fact_id": "fact_agent_tool_context",
       "data_type": "integer",
@@ -121,13 +119,11 @@
       "service_id": "svc_postgresql",
       "updated_at": "2026-11-24T12:27:22.497277+00:00",
       "object_type": "fact",
-      "binding_type": "self_service",
-      "metadata_hash": {}
+      "binding_type": "self_service"
     }
   ],
   "field_mapping": [
     {
-      "note": "工具成员键",
       "status": "active",
       "data_type": "text",
       "binding_id": "bind_fact_agent_tool_context",
@@ -143,7 +139,6 @@
       "source_schema": "diag"
     },
     {
-      "note": "轮次上下文",
       "status": "active",
       "data_type": "text",
       "binding_id": "bind_fact_agent_tool_context",
@@ -159,7 +154,6 @@
       "source_schema": "diag"
     },
     {
-      "note": "调用次数",
       "status": "active",
       "data_type": "text",
       "binding_id": "bind_fact_agent_tool_context",
@@ -175,7 +169,6 @@
       "source_schema": "diag"
     },
     {
-      "note": "失败次数",
       "status": "active",
       "data_type": "text",
       "binding_id": "bind_fact_agent_tool_context",

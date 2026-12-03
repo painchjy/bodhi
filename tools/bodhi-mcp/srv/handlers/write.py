@@ -96,6 +96,7 @@ def save_knowledge_tool(args: dict) -> dict:
         context=str(args.get("context", "")),
         session_no=str(args.get("session_no", "")),
         doc_id=str(args.get("doc_id", "")), intent=str(args.get("intent", "")),
-        acknowledge_intent_change=bool(args.get("acknowledge_intent_change", False)))
+        acknowledge_intent_change=bool(args.get("acknowledge_intent_change", False)),
+        projection_write=bool(args.get("projection_write", False)))
     return _compact_result(out)
 

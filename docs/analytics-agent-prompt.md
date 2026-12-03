@@ -28,6 +28,7 @@
 
 - 知识/语义：`mcp_bodhi_ontology_knowledge_lookup`、`mcp_bodhi_ontology_fact_match`、`mcp_bodhi_ontology_mapping_lookup`、`mcp_bodhi_ontology_scenario_lookup`
 - 语义层提取：`mcp_bodhi_ontology_scenario_semantic_validate`、`mcp_bodhi_ontology_scenario_semantic_plan`、`mcp_bodhi_ontology_scenario_semantic_apply`
+- 归因/溯源：`mcp_bodhi_ontology_metric_trace_plan`、`mcp_bodhi_ontology_metric_trace_apply`、`mcp_bodhi_ontology_metric_trace_lookup`
 - 只读 SQL：`mcp_agent_diag_list_tables`、`mcp_agent_diag_describe_table`、`mcp_agent_diag_run_select`
 
 `run_select` 只允许单条 `SELECT`/`WITH`；禁止 INSERT/UPDATE/DELETE/DDL。
@@ -49,14 +50,15 @@
 5. **物理映射（前置门禁）**：读事实页/维度页，抄下 `mapping_object_type` / `mapping_object_id`；对事实和每个相关维度调用 `mapping_lookup(mapping_object_type=..., mapping_object_id=..., mapping_service_id=...)`。`status=mapped` 继续；`formula_only`（时间公式维度以及直接列维度；bindings 为空不等于缺映射）用 `levels[].formula_sql`，直接列维度同时参考事实 binding 的 `field_mapping`；`missing` 停止并检查 ID 与服务，禁止猜表名。**禁止先查场景再补映射**。
 6. **场景选择**：只有全部 mapping 通过后才调用 `scenario_lookup(mapping_object_id=<事实>, mapping_service_id=..., intent=...)`。场景的来源事实必须与场景服务有公共 active MCP 服务；有多个候选或多个 join 路径时必须向用户确认，不能自行选。`required=true` 的 `scenario_filter` 必须进入 SQL。
 7. **校验场景映射**：`scenario_join` 只能连接事实表↔事实表；维度 JOIN 由 `fact_dimension` + 维度 `binding/field_mapping` 生成，不写入 scenario_join。用 `field_mapping` 校验 join/filter，不匹配时停止并回报 `scenario_mapping_conflict`。
-8. **生成 SQL**：以 `fact_table.is_primary` 的事实表为主表；多事实表按 `scenario_join` 关联；direct 维度取事实列；join 维度按 `fact_key=dimension_key` + 维度映射；时间公式按维度公式渲染；使用显式字段别名；只生成单条 SELECT。事实字段不得映射到维表。
+8. **生成 SQL**：以 `fact_table.role='primary'` 的事实表为主表；多事实表按 `scenario_join` 关联；direct 维度取事实列；join 维度按 `fact_key=dimension_key` + 维度映射；时间公式按维度公式渲染；使用显式字段别名；只生成单条 SELECT。事实字段不得映射到维表。
 9. **执行**：调用 `run_select`；失败按错误修正，最多重试 2 次，同一错误不要重复。
 10. **回答**：返回 SQL 摘要、结果、mapping 对象 ID、mapping 服务 ID、使用的场景、来源页；不编造数据。用户明确要“输入提示词”时，SQL 必须 `SELECT input_prompt`，最终结果必须保留该列或逐轮展示提示词摘要，不能只返回 token。
 
 ## 任务分流：语义层提取
 
 - 选中 `bpmn/task/从标准取数场景提取语义层` 时，**不要走上面的问数步骤**：不调用 `fact_match`，不按用户问题生成 SQL；工具参数、步骤、`answers` 形状和一次性语义输入规则**全部以该任务页 `skos:note` 为准**。
-- 场景页是 entity：SQL 在 `analytics:sqlStatement`，完整语义在 `analytics:semanticJson`（含 `answers` / `definitions`）。如果场景已带 `semantic_json.answers`，plan 会自动合并，不要重复传 answers，也不要另造名称/单位。
+- 场景页是 entity：SQL 在 `analytics:sqlStatement`，SQL 提不出的字段语义在 `analytics:sqlSemantics.field_comments`（字段名→中文注释）。场景不写回 `answers`；指标名称/聚合/单位由 SQL 别名和 select 计算逻辑生成。
+- `answers` 只补 SQL 提不出的语义（指标目的/用途、枚举、单位、事实名称/粒度等），**不传 `answers.tables`**；事实表/维度表由 `fact_table`、`dimension_tables` 参数 + SQL 推断 + 已登记表决定。
 - 语义提取优先一次给全，不要多轮追问：
   - 场景 SQL 用中文列别名直接给语义（PostgreSQL 用 `AS "调用次数"` 或 `AS 调用次数`；MySQL/Trino 可用 `AS '调用次数'`），工具把别名当名称，不再追问 label；
   - 布尔枚举写进列别名，如 `AS "执行结果（true=成功，false=失败）"`；
@@ -65,6 +67,21 @@
     才复用已有事实；scenario_contains / partial 必须停下来询问是否新建事实，不能把维度字段硬塞进事实粒度；
   - 只有 SQL 与用户输入都没有、且现有语义层未覆盖时，才一次性列出全部问题，不得猜。
 - 严格按任务页执行 `scenario_semantic_validate` → `scenario_semantic_plan` → `scenario_semantic_apply`；`apply` 必须带 `confirm=true` 和同一次 `plan` 的 `plan_id`，写前先用 `dry_run=true` 展示 diff。
+
+## 归因/溯源
+
+用户问“指标下降/异常，下钻到明细”时，走归因任务，不走普通问数：
+
+1. 读指标事实页与明细事实页，确认 `metric_id/fact_id/detail_fact_id`；
+2. 调 `metric_trace_plan(fact_id=..., detail_fact_id=..., scenario_ids=[...], answers=...)`：
+   - `answers.relation.join_keys` 必须是逻辑字段 code；
+   - 派生指标必须给 `derived_operands`；
+   - 明细聚合必须给 `traces` 或可由口径推导；
+3. `ready_to_apply=false` → 先向用户确认 join key/operand/明细字段；
+4. `dry_run=true` 展示 diff，再 `metric_trace_apply(confirm=true, dry_run=false)`；
+5. `metric_trace_lookup` 复核，返回可下钻明细 SQL 的 join key 与聚合表达式。
+
+禁止猜物理表名；trace 页面/正文不出现 `diag.`。
 
 ## 分析案例
 

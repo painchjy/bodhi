@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "field_comments": {
+    "agent_name": "Agent 名称",
+    "model_id": "模型 ID",
+    "tool_name": "工具名称",
+    "category_name": "工具分类",
+    "error_count": "失败次数",
+    "total_result_chars": "返回字符总数",
+    "total_result_bytes": "返回字节总数"
+  }
+}

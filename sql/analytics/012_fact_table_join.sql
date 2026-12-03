@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS analytics.fact_table (
     table_id       text NOT NULL,
     source_schema  text NOT NULL DEFAULT '',
     source_table   text NOT NULL,
-    is_primary     boolean NOT NULL DEFAULT false,
+    role           text NOT NULL DEFAULT 'secondary'
+                   CHECK (role IN ('primary', 'secondary', 'detail')),
     grain_keys     jsonb NOT NULL DEFAULT '[]'::jsonb,
     sort_order     integer NOT NULL DEFAULT 0,
     status         text NOT NULL DEFAULT 'active'
@@ -27,19 +28,20 @@ CREATE TABLE IF NOT EXISTS analytics.fact_table (
 );
 
 CREATE INDEX IF NOT EXISTS ix_fact_table_fact ON analytics.fact_table(fact_id);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_fact_table_primary
-    ON analytics.fact_table(fact_id) WHERE is_primary;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_fact_table_primary_role
+    ON analytics.fact_table(fact_id)
+ WHERE role = 'primary' AND status = 'active';
 
 -- 现有事实：每个事实一张主事实表
 INSERT INTO analytics.fact_table
-(fact_id, table_id, source_schema, source_table, is_primary, grain_keys, sort_order, status) VALUES
-('fact_agent_turn', 'turn_fact', 'diag', 'agent_turn_fact', true,
+(fact_id, table_id, source_schema, source_table, role, grain_keys, sort_order, status) VALUES
+('fact_agent_turn', 'turn_fact', 'diag', 'agent_turn_fact', 'primary',
  '["session_id", "message_id"]'::jsonb, 10, 'active'),
-('fact_agent_tool_call', 'tool_call_fact', 'diag', 'agent_tool_call_fact', true,
+('fact_agent_tool_call', 'tool_call_fact', 'diag', 'agent_tool_call_fact', 'primary',
  '["session_id", "message_id", "tool_call_id"]'::jsonb, 10, 'active')
 ON CONFLICT (fact_id, table_id) DO UPDATE
 SET source_schema = EXCLUDED.source_schema, source_table = EXCLUDED.source_table,
-    is_primary = EXCLUDED.is_primary, grain_keys = EXCLUDED.grain_keys,
+    role = EXCLUDED.role, grain_keys = EXCLUDED.grain_keys,
     sort_order = EXCLUDED.sort_order, status = EXCLUDED.status;
 
 -- 清理：事实字段映射到维表的行（旧案例 map_tool_category/subcategory）
@@ -98,31 +100,31 @@ SET code = EXCLUDED.code, name = EXCLUDED.name, description = EXCLUDED.descripti
     grain = EXCLUDED.grain, status = EXCLUDED.status;
 
 INSERT INTO analytics.fact_table
-(fact_id, table_id, source_schema, source_table, is_primary, grain_keys, sort_order, status) VALUES
-('fact_agent_tool_context', 'tool_call_fact', 'diag', 'agent_tool_call_fact', true,
+(fact_id, table_id, source_schema, source_table, role, grain_keys, sort_order, status) VALUES
+('fact_agent_tool_context', 'tool_call_fact', 'diag', 'agent_tool_call_fact', 'primary',
  '["session_id", "message_id", "tool_call_id"]'::jsonb, 10, 'active'),
-('fact_agent_tool_context', 'turn_context', 'diag', 'agent_turn_fact', false,
+('fact_agent_tool_context', 'turn_context', 'diag', 'agent_turn_fact', 'secondary',
  '["session_id", "message_id"]'::jsonb, 20, 'active')
 ON CONFLICT (fact_id, table_id) DO UPDATE
 SET source_schema = EXCLUDED.source_schema, source_table = EXCLUDED.source_table,
-    is_primary = EXCLUDED.is_primary, grain_keys = EXCLUDED.grain_keys,
+    role = EXCLUDED.role, grain_keys = EXCLUDED.grain_keys,
     sort_order = EXCLUDED.sort_order, status = EXCLUDED.status;
 
 INSERT INTO analytics.base_metric
 (metric_id, fact_id, code, name, description, data_type, unit, aggregation,
- additivity, filter_expression, format, sort_order, status) VALUES
+ additivity, filter_expression, sort_order, status) VALUES
 ('bm_ctx_tool_call_count', 'fact_agent_tool_context', 'tool_call_count',
  '工具调用次数', '工具调用行计数。', 'integer', '次', 'count', 'additive',
- '', '#,##0', 10, 'active'),
+ '', 10, 'active'),
 ('bm_ctx_tool_error_count', 'fact_agent_tool_context', 'tool_error_count',
  '工具失败次数', '只统计 tool_success=false 的调用。', 'integer', '次', 'count',
- 'additive', 'tool_success = false', '#,##0', 20, 'active')
+ 'additive', 'tool_success = false', 20, 'active')
 ON CONFLICT (metric_id) DO UPDATE
 SET fact_id = EXCLUDED.fact_id, code = EXCLUDED.code, name = EXCLUDED.name,
     description = EXCLUDED.description, data_type = EXCLUDED.data_type,
     unit = EXCLUDED.unit, aggregation = EXCLUDED.aggregation,
     additivity = EXCLUDED.additivity, filter_expression = EXCLUDED.filter_expression,
-    format = EXCLUDED.format, sort_order = EXCLUDED.sort_order, status = EXCLUDED.status;
+    sort_order = EXCLUDED.sort_order, status = EXCLUDED.status;
 
 INSERT INTO analytics.fact_field
 (field_id, fact_id, code, name, description, data_type, role, is_enum, sort_order, status) VALUES
@@ -139,9 +141,9 @@ SET fact_id = EXCLUDED.fact_id, code = EXCLUDED.code, name = EXCLUDED.name,
 
 INSERT INTO analytics.binding
 (binding_id, object_type, object_id, service_id, binding_type, tool_name,
- status, metadata_hash) VALUES
+ status) VALUES
 ('bind_fact_agent_tool_context', 'fact', 'fact_agent_tool_context',
- 'svc_postgresql', 'self_service', '', 'active', '{}'::jsonb)
+ 'svc_postgresql', 'self_service', '', 'active')
 ON CONFLICT (binding_id) DO UPDATE
 SET object_type = EXCLUDED.object_type, object_id = EXCLUDED.object_id,
     service_id = EXCLUDED.service_id, binding_type = EXCLUDED.binding_type,
@@ -149,23 +151,23 @@ SET object_type = EXCLUDED.object_type, object_id = EXCLUDED.object_id,
 
 INSERT INTO analytics.field_mapping
 (mapping_id, binding_id, semantic_kind, semantic_id, source_type, source_schema,
- source_table, source_column, data_type, aggregation, expression, sort_order, note, status) VALUES
+ source_table, source_column, data_type, aggregation, expression, sort_order, status) VALUES
 ('map_ctx_tool_code', 'bind_fact_agent_tool_context', 'non_metric_field', 'ff_ctx_tool_code',
- 'mcp_table', 'diag', 'agent_tool_call_fact', 'tool_code', 'text', '', '', 10, '工具成员键', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call_fact', 'tool_code', 'text', '', '', 10, 'active'),
 ('map_ctx_input_prompt', 'bind_fact_agent_tool_context', 'non_metric_field', 'ff_ctx_input_prompt',
- 'mcp_table', 'diag', 'agent_turn_fact', 'input_prompt', 'text', '', '', 20, '轮次上下文', 'active'),
+ 'mcp_table', 'diag', 'agent_turn_fact', 'input_prompt', 'text', '', '', 20, 'active'),
 ('map_ctx_tool_call_count', 'bind_fact_agent_tool_context', 'base_metric', 'bm_ctx_tool_call_count',
- 'mcp_table', 'diag', 'agent_tool_call_fact', 'tool_call_id', 'text', 'count', '', 30, '调用次数', 'active'),
+ 'mcp_table', 'diag', 'agent_tool_call_fact', 'tool_call_id', 'text', 'count', '', 30, 'active'),
 ('map_ctx_tool_error_count', 'bind_fact_agent_tool_context', 'base_metric', 'bm_ctx_tool_error_count',
  'mcp_table', 'diag', 'agent_tool_call_fact', 'tool_call_id', 'text', 'count',
- 'tool_success = false', 40, '失败次数', 'active')
+ 'tool_success = false', 40, 'active')
 ON CONFLICT (mapping_id) DO UPDATE
 SET binding_id = EXCLUDED.binding_id, semantic_kind = EXCLUDED.semantic_kind,
     semantic_id = EXCLUDED.semantic_id, source_type = EXCLUDED.source_type,
     source_schema = EXCLUDED.source_schema, source_table = EXCLUDED.source_table,
     source_column = EXCLUDED.source_column, data_type = EXCLUDED.data_type,
     aggregation = EXCLUDED.aggregation, expression = EXCLUDED.expression,
-    sort_order = EXCLUDED.sort_order, note = EXCLUDED.note, status = EXCLUDED.status;
+    sort_order = EXCLUDED.sort_order, status = EXCLUDED.status;
 
 
 INSERT INTO analytics.scenario

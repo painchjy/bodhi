@@ -1,0 +1,46 @@
+{
+  "metric_fact": {
+    "fact_id": "fact_agent_tool_metric_daily",
+    "code": "agent_tool_metric_daily",
+    "grain": "metric_date, agent_id, model_id, tool_code"
+  },
+  "detail_fact": {
+    "fact_id": "fact_agent_tool_call",
+    "code": "agent_tool_call",
+    "grain": "session_id, message_id, tool_call_id"
+  },
+  "relation": {
+    "relation_id": "rel_agent_tool_metric_to_detail",
+    "from_fact_id": "fact_agent_tool_metric_daily",
+    "to_fact_id": "fact_agent_tool_call",
+    "relation_type": "metric_to_detail",
+    "cardinality": "1:N",
+    "join_keys": [
+      {"from_field": "metric_date", "to_field": "event_date", "operator": "="},
+      {"from_field": "agent_id", "to_field": "agent_id", "operator": "="},
+      {"from_field": "model_id", "to_field": "model_id", "operator": "="},
+      {"from_field": "tool_code", "to_field": "tool_code", "operator": "="}
+    ]
+  },
+  "derived_operands": [
+    {"metric": "成功率", "operand": "成功次数", "role": "numerator", "ordinal": 1},
+    {"metric": "成功率", "operand": "调用次数", "role": "denominator", "ordinal": 2}
+  ],
+  "traces": [
+    {"metric": "调用次数", "detail_field": "tool_call_id", "aggregation": "count(*)"},
+    {"metric": "成功次数", "detail_field": "tool_call_id", "aggregation": "count(*) FILTER (WHERE tool_success)"},
+    {"metric": "失败次数", "detail_field": "tool_call_id", "aggregation": "count(*) FILTER (WHERE NOT tool_success)"},
+    {"metric": "平均耗时", "detail_field": "duration_ms", "aggregation": "avg(duration_ms)"},
+    {"metric": "返回字符总数", "detail_field": "result_chars", "aggregation": "sum(result_chars)"},
+    {"metric": "返回字节总数", "detail_field": "result_bytes", "aggregation": "sum(result_bytes)"},
+    {"metric": "成功率", "detail_field": "tool_call_id", "aggregation": "derived:成功次数/调用次数"}
+  ],
+  "expected": {
+    "fact_relation": 1,
+    "join_keys": 4,
+    "derived_metric_operand": 2,
+    "metric_trace_min": 7,
+    "fact_page_has": ["## 溯源关系", "## 运算数"],
+    "fact_page_forbidden": ["diag."]
+  }
+}

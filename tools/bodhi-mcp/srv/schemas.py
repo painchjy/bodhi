@@ -113,46 +113,119 @@ TOOL_SCHEMAS = [
             }, "additionalProperties": False},
         },
         {
+            "name": "scenario_save",
+            "description": ("标准取数场景**最小保存契约**：按 name/intent/source_sql 与现有场景比对"
+                            "（SQL 指纹 + 名称/意图分数），返回 create/update/ambiguous；"
+                            "ambiguous 必须传 scenario_id 或让用户确认。写库前必须用场景绑定的"
+                            "只读 MCP 服务执行 `run_select` 校验 SQL，失败即停（fail closed）。"
+                            "缺事实/事实表/binding/scenario_fact 时自动补齐（只补最小依赖）；"
+                            "只同步 canonical 场景/事实/服务页，SQL 必须出现在场景页正文。"
+                            "旧页不删除，只在 cleanup.legacy_slugs 回报，硬删用 audit_purge(slugs=...)。"
+                            "dry_run 默认 true；写库要 dry_run=false + confirm=true。"),
+            "inputSchema": {"type": "object", "properties": {
+                "kb_id": {"type": "string", "description": "目标知识库 UUID"},
+                "name": {"type": "string", "description": "场景名称（update 时用于相似度）"},
+                "intent": {"type": "string", "description": "场景目的/意图（可为空）"},
+                "source_sql": {"type": "string", "description": "单条只读 SELECT/WITH"},
+                "service_name": {"type": "string",
+                                 "description": "analytics.mcp_service.service_name（与平台服务同名）"},
+                "service_id": {"type": "string",
+                               "description": "analytics.mcp_service.service_id（二选一）"},
+                "fact_table": {"type": ["string", "object", "array"],
+                               "description": ("可选事实表：'schema.table' 或 "
+                                               "{schema,table,table_id,role,grain_keys}（可列表）；"
+                                               "不传则按 SQL FROM 推断")},
+                "fact_id": {"type": "string", "description": "可选：已有事实 ID"},
+                "fact_name": {"type": "string", "description": "可选：新建事实的中文名"},
+                "grain": {"type": "string", "description": "可选：事实粒度"},
+                "scenario_id": {"type": "string",
+                                "description": "可选：显式目标场景 ID（ambiguous 时必须）"},
+                "description": {"type": "string", "description": "可选：场景说明"},
+                "dry_run": {"type": "boolean",
+                            "description": "默认 true：只校验 + 预览，不写库"},
+                "confirm": {"type": "boolean",
+                            "description": "写库必须 true：用户已确认预览"},
+                "max_rows": {"type": "integer", "description": "run_select 校验行数上限，默认 20"},
+                "session_no": {"type": "string", "description": "可选：会话编号（库范围校验用）"},
+                "timeout": {"type": "number", "description": "run_select 超时秒数，默认 30"},
+            }, "required": ["kb_id", "name", "source_sql"],
+               "additionalProperties": False},
+        },
+        {
             "name": "scenario_semantic_validate",
             "description": ("标准取数场景 → 语义层的**只读前置校验**：场景 active、绑定的 MCP 服务 active、"
-                            "来源事实有 active binding、SQL 可解析。**不执行 SQL**；"
+                            "SQL 可解析。**不执行 SQL**；"
                             "SQL 执行必须由绑定的只读 MCP 服务完成（service_id 用场景绑定值）。"
-                            "blocking 非空时不得继续提取语义层。"),
+                            "缺失 binding 不再阻断：返回 `binding_actions[].action=create`，"
+                            "由 plan/apply 补齐。`scenario_id` 单场景与 `scenario_ids` 批量二选一；"
+                            "`fact_table` / `dimension_tables` 可覆盖表角色。"),
             "inputSchema": {"type": "object", "properties": {
-                "scenario_id": {"type": "string", "description": "标准取数场景 ID"},
+                "scenario_id": {"type": "string", "description": "标准取数场景 ID（单场景）"},
+                "scenario_ids": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "批量场景 ID；与 scenario_id 二选一，批量时一次 plan/apply"},
                 "mapping_service_id": {"type": "string",
                                        "description": "可选：必须与场景绑定服务一致"},
-            }, "required": ["scenario_id"], "additionalProperties": False},
+                "fact_table": {
+                    "type": ["string", "array", "object"],
+                    "description": ("事实表角色覆盖：schema.table 或 "
+                                    "[{schema,table,role,grain_keys}]；"
+                                    "不传则按 SQL FROM/JOIN 与已登记表推断")},
+                "dimension_tables": {
+                    "type": ["string", "array", "object"],
+                    "description": ("维度表角色覆盖：schema.table 或 [{schema,table,role}]；"
+                                    "不传则按 SQL JOIN 与已登记表推断")},
+            }, "anyOf": [{"required": ["scenario_id"]}, {"required": ["scenario_ids"]}],
+               "additionalProperties": False},
         },
         {
             "name": "scenario_semantic_plan",
             "description": ("标准取数场景 → 语义层的**只读差异计划**：扫描场景 SQL 的表/列/聚合/过滤/分组，"
                             "和现有 Fact 的基础指标、派生指标、非指标字段、维度链接、物理映射比对，"
                             "列出 missing 与需要用户确认的**中文含义/枚举值/事实选择**问题。"
+                            "支持 `scenario_ids` 批量：合并分析、只出一个 plan_id、一次 apply。"
                             "`ready_to_apply=false` 时必须先向用户确认，不得猜字段名或枚举标签。"
                             "本工具不写库、不执行 SQL。"),
             "inputSchema": {"type": "object", "properties": {
-                "scenario_id": {"type": "string", "description": "标准取数场景 ID"},
+                "scenario_id": {"type": "string", "description": "标准取数场景 ID（单场景）"},
+                "scenario_ids": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "批量场景 ID；与 scenario_id 二选一，批量时一次 plan/apply"},
                 "fact_id": {"type": "string",
                             "description": "可选：目标事实 ID；不传则按来源事实/事实表自动判定"},
                 "answers": {"type": "object",
                             "description": ("用户确认后的回答：labels{code:中文名}、"
                                             "enums{code:{true/false:标签}}、"
                                             "fact{name,grain,code}、fields{col:{data_type,role}}、"
-                                            "metrics{code:{unit,data_type}}")},
+                                            "metrics{code:{unit,data_type}}；"
+                                            "批量时 answers.by_scenario{scenario_id:{...}} 覆盖全局")},
                 "mapping_service_id": {"type": "string",
                                        "description": "可选：必须与场景绑定服务一致"},
-            }, "required": ["scenario_id"], "additionalProperties": False},
+                "fact_table": {
+                    "type": ["string", "array", "object"],
+                    "description": ("事实表角色覆盖：schema.table 或 "
+                                    "[{schema,table,role,grain_keys}]；"
+                                    "不传则按 SQL FROM/JOIN 与已登记表推断")},
+                "dimension_tables": {
+                    "type": ["string", "array", "object"],
+                    "description": ("维度表角色覆盖：schema.table 或 [{schema,table,role}]；"
+                                    "不传则按 SQL JOIN 与已登记表推断")},
+            }, "anyOf": [{"required": ["scenario_id"]}, {"required": ["scenario_ids"]}],
+               "additionalProperties": False},
         },
         {
             "name": "scenario_semantic_apply",
             "description": ("标准取数场景 → 语义层的**唯一写入口**：把 plan 的差异写入 analytics 配置表，"
                             "再同步事实/维度/场景页与语义关系。必须同时满足 `confirm=true`、"
                             "`plan_id` 与当前 plan 一致、`dry_run=false`；缺少中文含义/枚举回答时拒绝写入。"
+                            "`scenario_ids` 批量时一次事务写全部动作、用同一个 plan_id。"
                             "事实字段只映射 fact_table 登记的事实表；维表交给 Dimension；"
                             "写入后返回 mapping_lookup 与 scenario_lookup 的复核结果。"),
             "inputSchema": {"type": "object", "properties": {
-                "scenario_id": {"type": "string", "description": "标准取数场景 ID"},
+                "scenario_id": {"type": "string", "description": "标准取数场景 ID（单场景）"},
+                "scenario_ids": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "批量场景 ID；与 scenario_id 二选一，批量时一次 plan/apply"},
                 "kb_id": {"type": "string", "description": "同步知识页的目标库 UUID"},
                 "fact_id": {"type": "string", "description": "可选：目标事实 ID"},
                 "answers": {"type": "object",
@@ -167,7 +240,17 @@ TOOL_SCHEMAS = [
                                        "description": "可选：必须与场景绑定服务一致"},
                 "session_no": {"type": "string",
                                "description": "可选：会话编号（库范围校验用）"},
-            }, "required": ["scenario_id", "kb_id", "plan_id", "confirm"],
+                "fact_table": {
+                    "type": ["string", "array", "object"],
+                    "description": ("事实表角色覆盖：schema.table 或 "
+                                    "[{schema,table,role,grain_keys}]；"
+                                    "不传则按 SQL FROM/JOIN 与已登记表推断")},
+                "dimension_tables": {
+                    "type": ["string", "array", "object"],
+                    "description": ("维度表角色覆盖：schema.table 或 [{schema,table,role}]；"
+                                    "不传则按 SQL JOIN 与已登记表推断")},
+            }, "required": ["kb_id", "plan_id", "confirm"],
+               "anyOf": [{"required": ["scenario_id"]}, {"required": ["scenario_ids"]}],
                "additionalProperties": False},
         },
         {
@@ -307,6 +390,11 @@ TOOL_SCHEMAS = [
                                 "description": ("本技能上下文（**可选，自由字符串**）：如 `domain_modeling` / "
                                                 "`rule_engineering` / `process_modeling`；未登记的值按默认文案渲染"
                                                 "（**不再做枚举校验** ✗ 旧的 ea_* 枚举已下线）。")},
+                    "projection_write": {
+                        "type": "boolean",
+                        "description": ("默认 false：analytics 的 Fact/Dimension/StandardQueryScenario "
+                                        "是配置投影页，save_knowledge 直接写会被拒（violation=projection_only）；"
+                                        "只有明确要手工覆盖投影页时才传 true。")},
                     "stage": {"type": "string", "enum": ["report", "graph"],
                               "description": "report=先落报告页（返回 slug）；graph=再落细分节点与关系"},
                     "relations_only": {
@@ -996,6 +1084,54 @@ TOOL_SCHEMAS = [
                                                      "报告组文需要表体时传 true，回 markdown（不再回 rows）")},
                 "title": {"type": "string", "description": "页面标题（缺 review_no 时按页面上下文解析）"}},
                 "required": ["object"]},
+        },
+
+        {
+            "name": "metric_trace_plan",
+            "description": ("**指标归因/溯源只读计划**：解析指标事实→明细事实的 join key、"
+                            "派生指标 operand、指标到明细字段的聚合表达式；返回 fact_relation / "
+                            "derived_metric_operand / metric_trace 差异。不写库、不执行 SQL。"),
+            "inputSchema": {"type": "object", "properties": {
+                "metric_id": {"type": "string"},
+                "metric_code": {"type": "string", "description": "指标 code，可空；空时按 fact_id 取全部指标"},
+                "fact_id": {"type": "string", "description": "指标事实 ID"},
+                "detail_fact_id": {"type": "string", "description": "明细事实 ID；也可在 answers.relation.to_fact_id 给"},
+                "scenario_ids": {"type": "array", "items": {"type": "string"}},
+                "answers": {"type": "object",
+                            "description": ("relation{join_keys,cardinality,relation_type}、"
+                                            "derived_operands[{metric,operand,role,ordinal}]、"
+                                            "traces{指标:{detail_field,aggregation_expression}}")},
+                "relation_id": {"type": "string"}},
+                "required": ["fact_id"]},
+        },
+        {
+            "name": "metric_trace_apply",
+            "description": ("**指标归因/溯源唯一写入口**：confirm=true + plan_id + dry_run=false；"
+                            "事务写 fact_relation / derived_metric_operand / metric_trace，"
+                            "再同步事实页与图边。"),
+            "inputSchema": {"type": "object", "properties": {
+                "kb_id": {"type": "string"},
+                "plan_id": {"type": "string"},
+                "confirm": {"type": "boolean"},
+                "dry_run": {"type": "boolean"},
+                "metric_id": {"type": "string"},
+                "metric_code": {"type": "string"},
+                "fact_id": {"type": "string"},
+                "detail_fact_id": {"type": "string"},
+                "scenario_ids": {"type": "array", "items": {"type": "string"}},
+                "answers": {"type": "object"},
+                "relation_id": {"type": "string"},
+                "session_no": {"type": "string"}},
+                "required": ["kb_id", "plan_id", "confirm", "fact_id"]},
+        },
+        {
+            "name": "metric_trace_lookup",
+            "description": ("**指标归因/溯源只读查询**：按 metric/fact 返回关系、join key、"
+                            "明细字段、聚合表达式、证据场景，供明细下钻 SQL。"),
+            "inputSchema": {"type": "object", "properties": {
+                "metric_id": {"type": "string"},
+                "metric_code": {"type": "string"},
+                "fact_id": {"type": "string"}}},
         },
 
     ]

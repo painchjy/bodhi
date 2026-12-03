@@ -52,6 +52,128 @@ def _has_cjk(text: Any) -> bool:
     return bool(_CJK.search(_s(text)))
 
 
+FACT_TABLE_ROLES = ("primary", "secondary", "detail")
+
+
+def _table_role(table: dict) -> str:
+    """fact_table.role 归一；未知/缺失按 secondary（不读已废弃的布尔列）。"""
+    role = _s((table or {}).get("role")).strip().lower()
+    return role if role in FACT_TABLE_ROLES else "secondary"
+
+
+# answers 只回答 SQL 提不出的语义；表角色走工具参数/SQL/已登记配置，不放进 answers。
+ANSWER_KEYS = ("labels", "enums", "metrics", "fields", "fact", "by_scenario",
+               "field_comments")
+
+
+def _clean_answers(answers: Any) -> tuple[dict, list[str]]:
+    """只保留契约 key；返回 (clean, 被忽略的 key 列表)。"""
+    raw = answers if isinstance(answers, dict) else {}
+    clean: dict = {}
+    for key in ANSWER_KEYS:
+        value = raw.get(key)
+        if isinstance(value, dict):
+            clean[key] = json.loads(json.dumps(value, ensure_ascii=False))
+    ignored = sorted(_s(key) for key in raw if key not in ANSWER_KEYS)
+    return clean, ignored
+
+
+def _scoped_answers(answers: dict, scenario_id: str) -> dict:
+    """全局 answers + `by_scenario[scenario_id]` 局部覆盖；移除 by_scenario 避免递归。"""
+    out = json.loads(json.dumps(answers or {}, ensure_ascii=False))
+    overrides = (out.get("by_scenario") or {}).get(_s(scenario_id)) or {}
+    out.pop("by_scenario", None)
+    for key, value in (overrides or {}).items():
+        if key not in ANSWER_KEYS or key == "by_scenario":
+            continue
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key].update(value)
+        elif isinstance(value, dict):
+            out[key] = value
+    return out
+
+
+def _scenario_id_list(scenario_id: Any = "", scenario_ids: Any = None) -> list[str]:
+    """`scenario_ids`（列表或逗号字符串）优先，空时回退 `scenario_id`；去重保序。"""
+    raw = scenario_ids
+    if isinstance(raw, str):
+        raw = [x for x in re.split(r"[,\s]+", raw) if x.strip()]
+    ids = [_s(x).strip() for x in (raw or []) if _s(x).strip()]
+    if not ids and _s(scenario_id).strip():
+        ids = [_s(scenario_id).strip()]
+    return list(dict.fromkeys(ids))
+
+
+def _table_overrides(value: Any, kind: str = "fact") -> list[dict]:
+    """`fact_table` / `dimension_tables` 入参归一。
+
+    兼容 `"schema.table"`、`"t1,t2"`、`{"schema","table","role","grain_keys"}` 及列表。
+    事实表未显式给 role 时：第一张表按 primary，其余 secondary。
+    """
+    items = value if isinstance(value, (list, tuple)) else [value]
+    out: list[dict] = []
+    for item in items:
+        if item in (None, "", {}):
+            continue
+        if isinstance(item, dict):
+            schema = _s(item.get("source_schema") or item.get("schema")).strip()
+            table = _s(item.get("source_table") or item.get("table")).strip()
+            if not schema and "." in table:
+                schema, table = _split_qualified(table)
+            grain = item.get("grain_keys") or item.get("grain") or []
+            if isinstance(grain, str):
+                grain = [x for x in re.split(r"[,+]", grain) if x.strip()]
+            role = _s(item.get("role")).strip().lower()
+            if table:
+                out.append({"source_schema": schema, "source_table": table,
+                            "role": role, "grain_keys": [x.strip() for x in grain
+                                                         if _s(x).strip()]})
+            continue
+        for part in [p.strip() for p in _s(item).split(",") if p.strip()]:
+            schema, table = _split_qualified(part)
+            if table:
+                out.append({"source_schema": schema, "source_table": table,
+                            "role": "", "grain_keys": []})
+    if kind == "dimension":
+        for row in out:
+            row["role"] = "dimension"
+        return out
+    has_primary = any(row["role"] == "primary" for row in out)
+    for index, row in enumerate(out):
+        if row["role"] not in FACT_TABLE_ROLES:
+            row["role"] = "primary" if (not has_primary and index == 0) else "secondary"
+            has_primary = has_primary or row["role"] == "primary"
+    return out
+
+
+def _stable_code(prefix: str, *parts: Any) -> str:
+    """中文/非英文别名 → 稳定 code：同输入永远同 code，跨场景可复用。"""
+    text = "|".join(_s(part).strip() for part in parts if _s(part).strip())
+    return "%s_%s" % (prefix, hashlib.sha1(text.encode("utf-8")).hexdigest()[:8])
+
+
+def _metric_formula_key(cand: dict) -> tuple:
+    """指标口径键：聚合/来源列/过滤，或派生表达式。"""
+    if cand.get("kind") == "derived_metric":
+        return ("derived_metric", _s(cand.get("expression")))
+    source = cand.get("source") or {}
+    aggregation = _s(cand.get("aggregation")).lower()
+    # 业务“次数”是行计数；不同场景用 count(tool_code)/count(tool_call_id)
+    # 表达同一口径时，不应因计数列不同被误判成两个指标。
+    # count(DISTINCT col) 仍保留来源列，distinct 口径必须区分。
+    if aggregation == "count":
+        return ("base_metric", "count", _s(cand.get("filter")))
+    return ("base_metric", aggregation,
+            _s(source.get("schema")), _s(source.get("table")),
+            _s(source.get("column")), _s(cand.get("filter")))
+
+
+def _metric_identity(cand: dict) -> tuple:
+    """去重键 = 名称 + 口径；同名不同口径会保留为冲突项，不静默覆盖。"""
+    label = _norm(cand.get("label") or cand.get("alias") or cand.get("code"))
+    return (label,) + _metric_formula_key(cand)
+
+
 def _ident(text: Any, fallback: str = "item") -> str:
     value = re.sub(r"[^a-z0-9_]+", "_", _s(text).lower()).strip("_")
     if not value:
@@ -84,6 +206,119 @@ def _norm_expr(expr: Any, aliases: list[str] | None = None) -> str:
     if re.fullmatch(r"[a-z_]\w*", text):
         text = text + "=true"
     return text
+
+
+def _default_additivity(cand: dict) -> str:
+    """聚合方式 → 默认可加性；distinct/avg/min/max 不可直接相加。
+
+    注意：这里不是“业务判断”，只是避免把 count_distinct/avg 误标成 additive。
+    真正的 semi_additive 仍由 answers.additivity / additivity_scope 覆盖。
+    """
+    aggregation = _s(cand.get("aggregation")).lower()
+    if cand.get("distinct") or aggregation in (
+            "count_distinct", "avg", "min", "max", "none"):
+        return "non_additive"
+    return "additive"
+
+
+def _infer_unit(source_column: str, name: str, aggregation: str) -> str:
+    """从物理列后缀/指标名推断通用单位；业务单位仍优先 answers.unit。"""
+    column = _s(source_column).lower()
+    for suffix, unit in (("_ms", "ms"), ("_chars", "字符"), ("_bytes", "字节"),
+                         ("_tokens", "token"), ("_token", "token"),
+                         ("_pct", "%"), ("_percent", "%")):
+        if column.endswith(suffix):
+            return unit
+    text = _s(name)
+    for token, unit in (("字符数", "字符"), ("字节数", "字节"),
+                        ("耗时", "ms"), ("时长", "ms"),
+                        ("次数", "次"), ("个数", "个"), ("数量", "个"),
+                        ("百分比", "%"), ("占比", "%"), ("比例", "%")):
+        if token in text:
+            return unit
+    if "token" in text.lower():
+        return "token"
+    if text.endswith("率"):
+        return "%"
+    return ""
+
+
+def _measure_expression(cand: dict, source: dict) -> str:
+    """聚合前的行级表达式：count(*) 用 *，其余保留列/表达式。"""
+    aggregation = _s(cand.get("aggregation")).lower()
+    arg = _s(cand.get("arg")).strip()
+    if arg:
+        if arg == "*":
+            return "*"
+        match = re.search(r"(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*)\s*$", arg)
+        return match.group(1) if match else arg
+    if aggregation == "count":
+        return "*"
+    return _s(source.get("column")) or "*"
+
+
+def _default_filter_description(expr: str) -> str:
+    text = _s(expr).strip()
+    return ("过滤条件：%s" % text) if text else "无"
+
+
+def _default_metric_description(cand: dict, name: str, aggregation: str,
+                                measure: str, filter_expr: str,
+                                grain: str) -> str:
+    """没有 answers.description 时生成可读口径；不替代业务定义，只做兜底。"""
+    aggregation = _s(aggregation).lower()
+    measure = _s(measure) or "*"
+    if aggregation == "count_distinct":
+        text = "统计 %s 的不同取值数" % measure
+    elif aggregation == "count":
+        text = ("统计记录数" if measure == "*"
+                else "统计 %s 的非空记录数" % measure)
+    elif aggregation == "sum":
+        text = "对 %s 求和" % measure
+    elif aggregation == "avg":
+        text = "对 %s 求算术平均（空值不参与分母）" % measure
+    elif aggregation == "min":
+        text = "取 %s 的最小值" % measure
+    elif aggregation == "max":
+        text = "取 %s 的最大值" % measure
+    else:
+        text = "按 %s 计算 %s" % (aggregation, measure)
+    filter_expr = _s(filter_expr)
+    if filter_expr:
+        text += "；过滤条件：%s" % filter_expr
+    if _s(grain):
+        text += "；事实粒度：%s" % _s(grain)
+    return text + "。"
+
+
+def _semantic_role(role: str, cand: dict) -> str:
+    """把现有 UI role 归一到事实字段语义角色。"""
+    explicit = _s(cand.get("semantic_role"))
+    if explicit:
+        return explicit
+    column = _s(cand.get("column")).lower()
+    if column.endswith(("_time", "_date", "_hour", "_ts")):
+        return "timestamp"
+    if cand.get("boolean") or _s(role) == "filter":
+        return "filter"
+    if _s(role) == "key":
+        return "dimension_key"
+    return "descriptive"
+
+
+def _synonyms(*values: Any) -> list[str]:
+    out: list[str] = []
+    for value in values:
+        text = _s(value).strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _metric_grain(analysis: dict) -> str:
+    key = tuple((analysis or {}).get("primary_fact_table") or [])
+    grain = ((analysis or {}).get("table_grains") or {}).get(key) or []
+    return ", ".join(_s(x) for x in grain if _s(x))
 
 
 def _write_enabled() -> bool:
@@ -136,6 +371,10 @@ def _load_catalog() -> dict:
     dim_columns = payload.get("dimension_columns") or []
     for row in fact_tables:
         row["grain_keys"] = ke_analytics._json(row.get("grain_keys"), [])
+        if "role" not in row:
+            raise RuntimeError(
+                "analytics schema v1.5 required: fact_table.role 缺失；"
+                "先执行 sql/analytics/016_analytics_v15.sql")
     by_id = {row["fact_id"]: row for row in facts}
     for row in facts:
         row["tables"] = []
@@ -201,24 +440,47 @@ def _load_scenario(scenario_id: str) -> dict:
         "  FROM analytics.scenario s "
         "  LEFT JOIN analytics.mcp_service m ON m.service_id=s.service_id "
         " WHERE s.scenario_id=%s" % _q(scenario_id))
-    if row and row.get("semantic_json"):
+    if row and row.get("sql_semantics"):
         try:
-            row["semantic_json"] = (
-                row["semantic_json"] if isinstance(row["semantic_json"], (dict, list))
-                else json.loads(str(row["semantic_json"])))
+            row["sql_semantics"] = (
+                row["sql_semantics"] if isinstance(row["sql_semantics"], (dict, list))
+                else json.loads(str(row["sql_semantics"])))
         except Exception:  # noqa: BLE001
-            row["semantic_json"] = {}
+            row["sql_semantics"] = {}
     return row
 
 
 def _merge_answers(base: dict | None, override: dict | None) -> dict:
-    """场景自带 semantic_json.answers + 用户 answers；用户值优先，dict 浅合并。"""
+    """场景自带 sql_semantics.answers + 用户 answers；用户值优先，dict 浅合并。"""
     out = json.loads(json.dumps(base or {}, ensure_ascii=False))
     for key, value in (override or {}).items():
         if isinstance(value, dict) and isinstance(out.get(key), dict):
             out[key].update(value)
         else:
             out[key] = value
+    return out
+
+
+def _apply_field_comments(answers: dict) -> dict:
+    """把 `field_comments: {字段名: 中文注释}` 归一成 labels + fields.description。
+
+    这是给设计人员从 Excel 两列直接粘贴的入口；不要求写完整 answers。
+    """
+    out = json.loads(json.dumps(answers or {}, ensure_ascii=False))
+    comments = out.get("field_comments") or {}
+    if not isinstance(comments, dict):
+        return out
+    labels = out.setdefault("labels", {})
+    fields = out.setdefault("fields", {})
+    for field, comment in comments.items():
+        field = _s(field).strip()
+        text = _s(comment).strip()
+        if not field or not text:
+            continue
+        labels.setdefault(field, text)
+        item = fields.setdefault(field, {})
+        if isinstance(item, dict) and not _s(item.get("description")):
+            item["description"] = text
     return out
 
 
@@ -293,32 +555,58 @@ def _is_boolean_column(parsed: dict, column: str) -> bool:
     return False
 
 
+def _fact_primary_table(fact: dict) -> dict:
+    """事实的主表：role=primary 优先，否则第一张表。"""
+    tables = (fact or {}).get("tables") or []
+    for table in tables:
+        if _table_role(table) == "primary":
+            return table
+    return tables[0] if tables else {}
+
+
+def _analysis_table_grain(analysis: dict, key: tuple) -> list:
+    """分析结果里表级粒度键（参数覆盖或 SQL 声明）。"""
+    grains = (analysis or {}).get("table_grains") or {}
+    return list(grains.get(tuple(key)) or [])
+
+
 def _metric_source(column: dict, fact_refs: list, role_of, catalog: dict,
-                   fact_id: str = "") -> dict:
-    """聚合的来源物理列：count 取主表最细粒度键；其他优先聚合参数。"""
-    if _s(column.get("aggregation")).lower() in ("count", "count_distinct"):
-        fact_refs = []
+                   fact_id: str = "", analysis: dict | None = None) -> dict:
+    """聚合的来源物理列：count 取主表最细粒度键；其他优先聚合参数。
+
+    事实尚未登记（空库/新建事实）时，回退到本次分析识别出的事实表。
+    """
+    agg = _s(column.get("aggregation")).lower()
     arg = _s(column.get("arg")).strip()
+    # count(*) 没有可映射的物理列，回退主表粒度键；
+    # count(col) / count(DISTINCT col) 的口径就是 arg 列，必须保留 fact_refs。
+    if agg == "count" and not column.get("distinct") and arg in ("", "*"):
+        fact_refs = []
     for ref in fact_refs:
         name = _s(ref[2])
         if re.search(r"(?:^|\.)%s$" % re.escape(name), arg):
             return {"schema": _s(ref[0]), "table": _s(ref[1]), "column": name}
     for ref in fact_refs:
         return {"schema": _s(ref[0]), "table": _s(ref[1]), "column": _s(ref[2])}
-    fact = catalog["facts_by_id"].get(fact_id) or {}
-    primary = None
-    for table in fact.get("tables") or []:
-        if table.get("is_primary") in (True, "t", "true"):
-            primary = table
-            break
-    if primary is None and fact.get("tables"):
-        primary = fact["tables"][0]
+    fact = (catalog.get("facts_by_id") or {}).get(fact_id) or {}
+    primary = _fact_primary_table(fact)
     if primary:
         grain = primary.get("grain_keys") or []
         return {"schema": _s(primary.get("source_schema")),
                 "table": _s(primary.get("source_table")),
                 "column": _s(grain[-1]) if grain else "*"}
-    for table in catalog["fact_tables"]:
+    analysis = analysis or {}
+    ordered = [analysis.get("primary_fact_table")] + list(analysis.get("fact_tables") or [])
+    seen = set()
+    for key in ordered:
+        key = tuple(key or [])
+        if len(key) < 2 or not (key[0] or key[1]) or key in seen:
+            continue
+        seen.add(key)
+        grain = _table_grain(catalog, key) or _analysis_table_grain(analysis, key)
+        return {"schema": _s(key[0]), "table": _s(key[1]),
+                "column": _s(grain[-1]) if grain else "*"}
+    for table in catalog.get("fact_tables") or []:
         if _s(table.get("source_schema")) and _s(table.get("source_table")):
             return {"schema": _s(table.get("source_schema")),
                     "table": _s(table.get("source_table")), "column": "*"}
@@ -337,8 +625,12 @@ def _join_links(parsed: dict, catalog: dict, role_of, mark) -> tuple[list, list]
         mark(right + (_s(join.get("right_column")),), "join")
         if {lrole, rrole} != {"fact", "dimension"}:
             if "unknown" in (lrole, rrole):
-                warnings.append({"kind": "unknown_table_join",
-                                 "tables": [list(left), list(right)]})
+                warnings.append({
+                    "kind": ("unknown_dimension_join" if "fact" in (lrole, rrole)
+                             else "unknown_table_join"),
+                    "tables": [list(left), list(right)],
+                    "hint": "未登记 JOIN 表按 unknown 保留为告警，不阻断；可用 dimension_tables 指定角色",
+                })
             continue
         if lrole == "fact":
             fact_table, fact_col = left, _s(join.get("left_column"))
@@ -423,11 +715,70 @@ def _collect_fields(parsed: dict, role_of, resolve, mark, usage: dict) -> list[d
     return fields
 
 
-def _analyze(parsed: dict, catalog: dict, fact_id: str = "") -> dict:
-    """把扫描结果按表角色拆成：指标候选、事实字段候选、维度链接候选、告警。"""
+def _annotate_tables(parsed: dict, catalog: dict, fact_table: Any = None,
+                     dimension_tables: Any = None) -> list[dict]:
+    """表角色：工具参数覆盖 > 已登记配置 > FROM 启发式；JOIN 未登记保持 unknown。"""
+    fact_overrides = _table_overrides(fact_table, "fact")
+    dim_overrides = _table_overrides(dimension_tables, "dimension")
+    override_role: dict[tuple, str] = {}
+    override_fact_role: dict[tuple, str] = {}
+    override_grain: dict[tuple, list] = {}
+    for row in fact_overrides:
+        key = (row["source_schema"], row["source_table"])
+        override_role[key] = "fact"
+        override_fact_role[key] = row["role"]
+        if row["grain_keys"]:
+            override_grain[key] = list(row["grain_keys"])
+    for row in dim_overrides:
+        key = (row["source_schema"], row["source_table"])
+        override_role[key] = "dimension"
+        if row["grain_keys"]:
+            override_grain.setdefault(key, list(row["grain_keys"]))
+    catalog_fact_role = {
+        (_s(row.get("source_schema")), _s(row.get("source_table"))): _table_role(row)
+        for row in catalog.get("fact_tables") or []}
     matched = ke_semantic_sql.match_tables(
-        parsed, catalog["fact_table_keys"], catalog["dimension_table_keys"])
-    tables = matched["tables"]
+        parsed, catalog.get("fact_table_keys") or set(),
+        catalog.get("dimension_table_keys") or set())
+    tables = []
+    for table in matched.get("tables") or []:
+        key = (table.get("schema") or "", table.get("table") or "")
+        role = table.get("role") or "unknown"
+        source = "catalog" if role != "unknown" else "unknown"
+        if key in override_role:
+            role, source = override_role[key], "override"
+        elif role == "unknown" and _s(table.get("keyword")).lower() == "from":
+            role, source = "fact", "from"
+        elif role == "unknown":
+            source = "join"
+        item = dict(table, role=role, role_source=source)
+        if role == "fact":
+            item["fact_role"] = (override_fact_role.get(key)
+                                 or catalog_fact_role.get(key) or "secondary")
+        if key in override_grain:
+            item["grain_keys"] = list(override_grain[key])
+        tables.append(item)
+    return tables
+
+
+def _primary_fact_key(tables: list) -> list:
+    """主事实表：参数 primary > FROM 表 > 第一张事实表。"""
+    facts = [t for t in tables or [] if t.get("role") == "fact"]
+    for table in facts:
+        if table.get("role_source") == "override" and table.get("fact_role") == "primary":
+            return list(table["table_key"])
+    for table in facts:
+        if _s(table.get("keyword")).lower() == "from":
+            return list(table["table_key"])
+    return list(facts[0]["table_key"]) if facts else []
+
+
+def _analyze(parsed: dict, catalog: dict, fact_id: str = "",
+             fact_table: Any = None, dimension_tables: Any = None,
+             scenario_id: str = "") -> dict:
+    """把扫描结果按表角色拆成：指标候选、事实字段候选、维度链接候选、告警。"""
+    tables = _annotate_tables(parsed, catalog, fact_table, dimension_tables)
+    matched = dict(parsed, tables=tables)
     role = {tuple(t["table_key"]): t["role"] for t in tables}
     alias_map = {t["alias"].lower(): (t["schema"], t["table"])
                  for t in tables if t["alias"]}
@@ -446,6 +797,21 @@ def _analyze(parsed: dict, catalog: dict, fact_id: str = "") -> dict:
 
     links, join_warnings = _join_links(parsed, catalog, role_of, mark)
     warnings.extend(join_warnings)
+    primary_key = _primary_fact_key(tables)
+    fact_keys = [list(t["table_key"]) for t in tables if t["role"] == "fact"]
+    table_grains = {tuple(t["table_key"]): list(t.get("grain_keys") or [])
+                    for t in tables if t["role"] == "fact"}
+    catalog_keys = set(catalog.get("fact_table_keys") or set())
+    group_keys = _scenario_fact_grain_keys({"parsed": matched})
+    for key, grain in table_grains.items():
+        if not grain and key not in catalog_keys:
+            table_grains[key] = list(group_keys)
+    for table in tables:
+        if table.get("role") == "fact":
+            table["grain_keys"] = list(
+                table_grains.get(tuple(table["table_key"])) or [])
+    analysis_meta = {"primary_fact_table": primary_key, "fact_tables": fact_keys,
+                     "table_grains": table_grains}
 
     metrics = []
     for column in parsed.get("columns") or []:
@@ -459,29 +825,70 @@ def _analyze(parsed: dict, catalog: dict, fact_id: str = "") -> dict:
         fact_refs = [r for r in refs if role_of(r) == "fact"]
         alias = _s(column.get("alias"))
         label = _s(column.get("label"))
-        source = _metric_source(column, fact_refs, role_of, catalog, fact_id)
+        derived = column.get("expression_language") == "derived"
+        expression = (_norm_expr(column.get("expression"),
+                                 [t["alias"] for t in tables if t["alias"]])
+                      if derived else "")
+        code = _ident(alias) if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", alias) else ""
+        if not code:
+            name = label or alias
+            if name:
+                # 中文/非英文别名 → 稳定 code；同一名称跨场景得到同一 code。
+                code = _stable_code("dm" if derived else "bm",
+                                    name, expression if derived else "")
+        if not code:
+            code = _ident("%s_%s" % (column.get("aggregation") or "metric",
+                                     column.get("index") or 0))
+        source = _metric_source(column, fact_refs, role_of, catalog, fact_id,
+                                analysis_meta)
         for ref in fact_refs:
             mark(ref, "select")
         metrics.append({
-            "kind": "derived_metric"
-                    if column.get("expression_language") == "derived"
-                    else "base_metric",
+            "kind": "derived_metric" if derived else "base_metric",
             "index": column.get("index"), "alias": alias, "label": label,
             "auto_count": column.get("aggregation") in ("count", "count_distinct"),
-            "code": _ident(alias or ("%s_%s" % (
-                column.get("aggregation") or "metric", column.get("index") or 0))),
+            "code": code,
             "aggregation": ("count_distinct"
                             if column.get("aggregation") == "count"
                             and column.get("distinct")
                             else column.get("aggregation")),
-            "expression": (_norm_expr(column.get("expression"),
-                                      [t["alias"] for t in tables if t["alias"]])
-                           if column.get("expression_language") == "derived" else ""),
+            "arg": _s(column.get("arg")),
+            "distinct": bool(column.get("distinct")),
+            "expression": expression,
             "filter": _norm_filter(column.get("filter")),
             "source": source, "refs": [list(r) for r in refs],
+            "scenario_ids": [scenario_id] if scenario_id else [],
         })
 
     fields = _collect_fields(parsed, role_of, resolve, mark, usage)
+    existing_field_cols = {
+        (_s(f["table"][0]), _s(f["table"][1]), _s(f["column"]))
+        for f in fields
+    }
+    # Ossie 风格：sum/avg/min/max 的物理数值列也登记为 fact_field(measure)，
+    # 便于事实页区分“度量字段”和“描述字段”；count 的行计数不登记为数值列。
+    for metric in metrics:
+        if _s(metric.get("aggregation")).lower() not in (
+                "sum", "avg", "min", "max"):
+            continue
+        source = metric.get("source") or {}
+        col = _s(source.get("column"))
+        key = (_s(source.get("schema")), _s(source.get("table")), col)
+        if not col or col == "*" or key in existing_field_cols:
+            continue
+        existing_field_cols.add(key)
+        name = (_s(metric.get("label")) or _s(metric.get("alias")) or col)
+        fields.append({
+            "kind": "fact_field",
+            "table": [key[0], key[1]], "column": col,
+            "alias": _s(metric.get("alias")) or name,
+            "label": name, "code": _ident(col, col),
+            "source": {"schema": key[0], "table": key[1], "column": col},
+            "role": "display", "semantic_role": "measure",
+            "data_type": "numeric",
+            "boolean": False,
+            "scenario_ids": list(metric.get("scenario_ids") or []),
+        })
     for item in fields:
         link = _direct_link(catalog, item["column"])
         if link:
@@ -504,18 +911,23 @@ def _analyze(parsed: dict, catalog: dict, fact_id: str = "") -> dict:
 
     for table in tables:
         if table["role"] == "unknown":
-            warnings.append({"kind": "unknown_table", "table": table["table_key"]})
+            warnings.append({"kind": "unknown_table", "table": table["table_key"],
+                             "role_source": table.get("role_source")})
 
     return {
+        "scenario_id": scenario_id,
         "parsed": matched, "tables": tables, "metrics": metrics, "fields": fields,
         "dimension_links": _dedupe_links(links),
         "unknown": [c for c in parsed.get("columns") or []
                     if not c.get("aggregation") and not (c.get("refs") or [])],
         "warnings": _dedupe_warnings(warnings),
-        "fact_tables": [list(t["table_key"]) for t in tables
-                        if t["role"] == "fact"],
+        "fact_tables": fact_keys,
         "dimension_tables": [list(t["table_key"]) for t in tables
                              if t["role"] == "dimension"],
+        "primary_fact_table": primary_key,
+        "table_grains": table_grains,
+        "fact_table_overrides": _table_overrides(fact_table, "fact"),
+        "declared_grain": [],
     }
 
 
@@ -541,7 +953,7 @@ def _resolve_target(analysis: dict, catalog: dict, scenario_facts: list,
                 for t in fact.get("tables") or []}
         primary = {(_s(t.get("source_schema")), _s(t.get("source_table")))
                    for t in fact.get("tables") or []
-                   if t.get("is_primary") in (True, "t", "true")}
+                   if _table_role(t) == "primary"}
         if not sql_keys or not sql_keys <= keys:
             continue
         if primary and not (primary & sql_keys):
@@ -552,21 +964,40 @@ def _resolve_target(analysis: dict, catalog: dict, scenario_facts: list,
     return {}, ("ambiguous" if matches else "create")
 
 
+COVERAGE_THRESHOLD = 0.80
+COVERAGE_CAP = 0.79
+NAME_MATCH_FLOOR = 0.50
+
+
 def _score_base_metric(cand: dict, metric: dict, maps: list) -> float:
+    """基础指标相似度（0..1）。
+
+    覆盖（>= COVERAGE_THRESHOLD）必须有正信号：物理来源列/表一致，或名称/描述
+    相似度达到 NAME_MATCH_FLOOR；仅“同聚合 + 都无过滤”不能构成覆盖。
+    """
     text = " ".join(_s(metric.get(k)) for k in ("code", "name", "description"))
     alias = cand.get("label") or cand.get("alias") or cand.get("code")
-    score = 0.55 + 0.35 * _sim(alias, text)
+    sim = _sim(alias, text)
+    score = 0.55 + 0.35 * sim
     source = cand.get("source") or {}
-    physical = any(
-        _s(m.get("source_schema")) == _s(source.get("schema"))
-        and _s(m.get("source_table")) == _s(source.get("table"))
-        and _s(m.get("source_column")) == _s(source.get("column"))
-        for m in maps)
-    if physical and _s(metric.get("aggregation")) == _s(cand.get("aggregation")):
+    same_agg = _s(metric.get("aggregation")) == _s(cand.get("aggregation"))
+    count_like = _s(cand.get("aggregation")) in ("count", "count_distinct")
+
+    def _same_source(mapping: dict) -> bool:
+        if _s(mapping.get("source_schema")) != _s(source.get("schema")) \
+                or _s(mapping.get("source_table")) != _s(source.get("table")):
+            return False
+        if count_like and same_agg:
+            # count/count_distinct 的物理来源列不是口径的一部分（count(*) 无列）。
+            return True
+        return _s(mapping.get("source_column")) == _s(source.get("column"))
+
+    physical = any(_same_source(mapping) for mapping in maps)
+    if physical and same_agg:
         score = 0.99
     if physical:
         score = max(score, 0.8)
-    if _s(metric.get("aggregation")) == _s(cand.get("aggregation")):
+    if same_agg:
         if score < 0.99:
             score += 0.1
     elif "count_distinct" in (_s(metric.get("aggregation")),
@@ -584,18 +1015,86 @@ def _score_base_metric(cand: dict, metric: dict, maps: list) -> float:
         score -= 0.2
     else:
         score += 0.15
-    return min(1.0, max(0.0, score))
+    score = min(1.0, max(0.0, score))
+    # 覆盖护栏：无正信号时压到阈值以下，避免“结构相似”误吞新指标。
+    if physical:
+        if not same_agg:
+            score = min(score, COVERAGE_CAP)
+    elif maps:
+        # 指标已有物理映射，但候选来源表/列不同 → 不是同一指标。
+        score = min(score, COVERAGE_CAP)
+    elif sim < NAME_MATCH_FLOOR:
+        score = min(score, COVERAGE_CAP)
+    return score
+
+
+def _expr_key(value: Any) -> str:
+    """派生指标口径键：去表别名前缀、cast、空白与运算符空格。"""
+    text = re.sub(r"\b[a-z_][a-z0-9_]*\s*\.", "", _s(value), flags=re.I)
+    return _norm_expr(text)
+
+
+def _existing_code_conflict(kind: str, code: str, cand: dict,
+                            fact_catalog: dict, source: dict,
+                            expression: str = "") -> dict:
+    """同 code 已存在但口径不同 → 冲突问题（阻断 apply），避免静默覆盖。"""
+    metrics = ((fact_catalog.get("base_metrics") if kind == "base_metric"
+                else fact_catalog.get("derived_metrics")) or [])
+    existing = next((m for m in metrics if _s(m.get("code")) == code), None)
+    if not existing:
+        return {}
+    existing_id = _s(existing.get("metric_id"))
+    if kind == "derived_metric":
+        if _expr_key(existing.get("expression")) == _expr_key(expression):
+            return {}
+        proposed = _expr_key(expression)
+        current = _expr_key(existing.get("expression"))
+    else:
+        maps = ((fact_catalog.get("by_semantic") or {}).get((kind, existing_id))
+                or [])
+        same = (_s(existing.get("aggregation")) == _s(cand.get("aggregation"))
+                and _norm_filter(existing.get("filter_expression"))
+                == _norm_filter(cand.get("filter")))
+        count_like = _s(cand.get("aggregation")) in ("count", "count_distinct")
+        if same and maps and not count_like:
+            same = any(_s(m.get("source_schema")) == _s(source.get("schema"))
+                       and _s(m.get("source_table")) == _s(source.get("table"))
+                       and _s(m.get("source_column")) == _s(source.get("column"))
+                       for m in maps)
+        if same:
+            return {}
+        proposed = "%s|%s|%s" % (_s(cand.get("aggregation")),
+                                 _s(source.get("column")),
+                                 _norm_filter(cand.get("filter")))
+        current = "%s|%s|%s" % (_s(existing.get("aggregation")),
+                                "|".join(_s(m.get("source_column")) for m in maps),
+                                _norm_filter(existing.get("filter_expression")))
+    return {
+        "kind": "metric_conflict", "target": "metric:%s" % code, "code": code,
+        "existing_metric_id": existing_id,
+        "existing": {"code": _s(existing.get("code")),
+                     "name": _s(existing.get("name")),
+                     "formula": current},
+        "proposed": {"code": code, "name": _s(cand.get("label")
+                                             or cand.get("alias") or code),
+                     "formula": proposed},
+        "blocking": True,
+        "prompt": "指标 code 已存在但口径不同；请改 code 或确认覆盖，不静默覆盖",
+    }
 
 
 def _score_derived_metric(cand: dict, metric: dict) -> float:
+    """派生指标相似度（0..1）。
+
+    只有归一后表达式一致才算覆盖；名称相似度只用于排序，不能跨过覆盖阈值。
+    """
     text = " ".join(_s(metric.get(k)) for k in ("code", "name", "description"))
     alias = cand.get("label") or cand.get("alias") or cand.get("code")
-    if _norm_expr(metric.get("expression")) == _s(cand.get("expression")):
+    cand_expr = _expr_key(cand.get("expression"))
+    metric_expr = _expr_key(metric.get("expression"))
+    if cand_expr and cand_expr == metric_expr:
         return 0.99
-    return min(1.0, max(0.55 + 0.35 * _sim(alias, text),
-                       0.55 + 0.4 * _sim(cand.get("expression"),
-                                         metric.get("expression"))))
-
+    return min(COVERAGE_CAP, 0.30 + 0.55 * _sim(alias, text))
 
 
 def _match_metric(cand: dict, fact_catalog: dict) -> tuple[dict, float]:
@@ -651,16 +1150,29 @@ def _grain_keys(value):
     return [x.strip().lower() for x in re.split(r"[+,]", _s(value)) if x.strip()]
 
 def _fact_grain_keys(catalog, fact):
-    tables = (fact or {}).get("tables") or []
-    primary = None
-    for table in tables:
-        if table.get("is_primary") in (True, "t", "true"):
-            primary = table
-            break
-    if primary is None and tables:
-        primary = tables[0]
+    primary = _fact_primary_table(fact)
     keys = [_s(x).strip().lower() for x in (primary or {}).get("grain_keys") or [] if _s(x).strip()]
     return keys or _grain_keys((fact or {}).get("grain"))
+
+
+def _scenario_fact_grain_keys(analysis):
+    """场景 SQL 的 GROUP BY 列中，属于事实表（或无法判定为维度）的列。"""
+    tables = (analysis.get("parsed") or {}).get("tables") or []
+    role = {tuple(t["table_key"]): t.get("role") for t in tables}
+    alias_map = {_s(t.get("alias")).lower(): tuple(t["table_key"])
+                 for t in tables if t.get("alias")}
+    keys = []
+    for group in (analysis.get("parsed") or {}).get("group_by") or []:
+        for ref in group.get("refs") or []:
+            col = _s(ref.get("column")).strip().lower()
+            if not col:
+                continue
+            key = alias_map.get(_s(ref.get("alias")).lower())
+            if key and role.get(key) == "dimension":
+                continue
+            if col not in keys:
+                keys.append(col)
+    return keys
 
 def _scenario_grain_keys(analysis):
     keys = []
@@ -689,38 +1201,207 @@ def _grain_relation(scenario_keys, fact_keys):
     if s & f:
         return "partial"
     return "none"
-def _fact_identity(scenario_id: str, analysis: dict, answers: dict) -> dict:
-    """从 SQL 的主事实表推导 code/id；中文名与粒度来自用户回答或分组列。"""
+def _fact_identity(scenario: dict, analysis: dict, answers: dict,
+                   explicit_fact_id: str = "") -> dict:
+    """主事实表 → code/id；名称/粒度按 answers → 场景名 → SQL 声明/GROUP BY → 兜底。"""
     primary = {}
-    for table in analysis["parsed"].get("tables") or []:
-        if table.get("role") != "fact":
-            continue
-        if not primary or table.get("keyword") == "from":
+    tables = (analysis.get("parsed") or {}).get("tables") or []
+    primary_key = list(analysis.get("primary_fact_table") or [])
+    for table in tables:
+        if list(table.get("table_key") or []) == primary_key:
             primary = table
+            break
+    if not primary:
+        for table in tables:
+            if table.get("role") == "fact":
+                primary = table
+                break
     table = _s(primary.get("table"))
     code = re.sub(r"_(fact|facts|view)$", "", table, flags=re.I) or table
     code = _ident(code, "fact")
     fact_answers = (answers or {}).get("fact") or {}
-    grain_cols = []
-    for group in analysis["parsed"].get("group_by") or []:
-        for ref in group.get("refs") or []:
-            column = _s(ref.get("column"))
-            if column and column not in grain_cols:
-                grain_cols.append(column)
-    grain = _s(fact_answers.get("grain")) or " + ".join(grain_cols) or table
+    declared = [x for x in analysis.get("declared_grain") or [] if _s(x).strip()]
+    grain_cols = _scenario_fact_grain_keys(analysis)
+    grain = (_s(fact_answers.get("grain"))
+             or " + ".join(declared or grain_cols) or "row")
     code = _s(fact_answers.get("code")) or code
-    fact_id = _s(fact_answers.get("fact_id")) or ("fact_" + code)
+    name = (_s(fact_answers.get("name")) or _s((scenario or {}).get("name"))
+            or table)
+    fact_id = (_s(fact_answers.get("fact_id")) or _s(explicit_fact_id)
+               or ("fact_" + code))
+    description = _s(fact_answers.get("description"))
+    if not description:
+        description = "一行代表一条 %s 记录；粒度为 %s。" % (name, grain)
     return {
         "fact_id": fact_id,
         "code": code,
-        "name": _s(fact_answers.get("name")),
+        "name": name,
         "grain": grain,
-        "description": _s(fact_answers.get("description")),
+        "description": description,
         "primary_table": [primary.get("schema"), primary.get("table")]
         if primary else [],
     }
 
+def _merge_analyses(parts: list[dict]) -> dict:
+    """多场景合并：指标按（名称+口径）去重，字段按物理列去重，表/维度链接取并集。"""
+    merged = {
+        "scenario_id": "", "parsed": {"group_by": [], "tables": []},
+        "tables": [], "metrics": [], "fields": [], "dimension_links": [],
+        "unknown": [], "warnings": [], "fact_tables": [], "dimension_tables": [],
+        "primary_fact_table": [], "table_grains": {}, "fact_table_overrides": [],
+        "declared_grain": [], "grain_payload": {},
+    }
+    table_index: dict[tuple, dict] = {}
+    metric_index: dict[tuple, dict] = {}
+    field_index: dict[tuple, dict] = {}
+    for part in parts or []:
+        for table in part.get("tables") or []:
+            key = tuple(table.get("table_key") or [])
+            if key not in table_index:
+                table_index[key] = table
+                merged["tables"].append(table)
+            else:
+                item = table_index[key]
+                if item.get("role") == "unknown" and table.get("role") != "unknown":
+                    item.update(table)
+                elif item.get("role") != table.get("role") \
+                        and "unknown" not in (item.get("role"), table.get("role")):
+                    merged["warnings"].append({"kind": "table_role_conflict",
+                                               "table": list(key),
+                                               "roles": [item.get("role"), table.get("role")]})
+        merged["fact_table_overrides"].extend(part.get("fact_table_overrides") or [])
+        for metric in part.get("metrics") or []:
+            key = _metric_identity(metric)
+            if key in metric_index:
+                item = metric_index[key]
+                item["scenario_ids"] = list(dict.fromkeys(
+                    (item.get("scenario_ids") or []) + (metric.get("scenario_ids") or [])))
+                for field_name in ("label", "alias"):
+                    if not _s(item.get(field_name)) and _s(metric.get(field_name)):
+                        item[field_name] = metric[field_name]
+                continue
+            item = dict(metric, scenario_ids=list(metric.get("scenario_ids") or []))
+            metric_index[key] = item
+            merged["metrics"].append(item)
+        for field in part.get("fields") or []:
+            key = (tuple(field.get("table") or []), _s(field.get("column")))
+            existing = field_index.get(key)
+            if not existing:
+                item = dict(field, scenario_ids=list(field.get("scenario_ids") or []))
+                field_index[key] = item
+                merged["fields"].append(item)
+                continue
+            existing["scenario_ids"] = list(dict.fromkeys(
+                (existing.get("scenario_ids") or []) + (field.get("scenario_ids") or [])))
+            if not _s(existing.get("label")) and _s(field.get("label")):
+                existing["label"] = field["label"]
+            if field.get("boolean"):
+                existing["boolean"] = True
+            if _s(existing.get("role")) in ("", "display") \
+                    and _s(field.get("role")) not in ("", "display"):
+                existing["role"] = field["role"]
+        merged["dimension_links"].extend(part.get("dimension_links") or [])
+        merged["unknown"].extend(part.get("unknown") or [])
+        merged["warnings"].extend(part.get("warnings") or [])
+        seen = {json.dumps(g, sort_keys=True, ensure_ascii=False)
+                for g in merged["parsed"]["group_by"]}
+        for group in (part.get("parsed") or {}).get("group_by") or []:
+            text = json.dumps(group, sort_keys=True, ensure_ascii=False)
+            if text not in seen:
+                merged["parsed"]["group_by"].append(group)
+                seen.add(text)
+        for grain in part.get("declared_grain") or []:
+            if grain not in merged["declared_grain"]:
+                merged["declared_grain"].append(grain)
+    merged["parsed"]["tables"] = merged["tables"]
+    merged["fact_tables"] = [list(t["table_key"]) for t in merged["tables"]
+                             if t.get("role") == "fact"]
+    merged["dimension_tables"] = [list(t["table_key"]) for t in merged["tables"]
+                                  if t.get("role") == "dimension"]
+    merged["table_grains"] = {tuple(t["table_key"]): list(t.get("grain_keys") or [])
+                              for t in merged["tables"] if t.get("role") == "fact"}
+    if merged["fact_tables"]:
+        merged["primary_fact_table"] = (_primary_fact_key(merged["tables"])
+                                        or merged["fact_tables"][0])
+    merged["dimension_links"] = _dedupe_links(merged["dimension_links"])
+    merged["warnings"] = _dedupe_warnings(merged["warnings"])
+    seen_override, overrides = set(), []
+    for row in merged["fact_table_overrides"]:
+        key = (row.get("source_schema"), row.get("source_table"), row.get("role"))
+        if key in seen_override:
+            continue
+        seen_override.add(key)
+        overrides.append(row)
+    merged["fact_table_overrides"] = overrides
+    return merged
 
+
+
+
+def _metric_conflicts(metrics: list[dict]) -> list[dict]:
+    """同一名称对应不同口径 → 冲突问题（阻断 apply），不静默覆盖。"""
+    groups: dict[str, list[dict]] = {}
+    for cand in metrics or []:
+        label = _s(cand.get("label") or cand.get("alias") or cand.get("code"))
+        if label:
+            groups.setdefault(_norm(label), []).append(cand)
+    conflicts = []
+    for key, items in groups.items():
+        if len({_metric_formula_key(c) for c in items}) <= 1:
+            continue
+        conflicts.append({
+            "kind": "metric_conflict", "target": "metric:%s" % key,
+            "label": _s(items[0].get("label") or items[0].get("alias") or key),
+            "codes": sorted({_s(c.get("code")) for c in items}),
+            "expressions": sorted({_s(c.get("expression")) for c in items
+                                   if _s(c.get("expression"))}),
+            "filters": sorted({_s(c.get("filter")) for c in items if _s(c.get("filter"))}),
+            "scenarios": sorted({sid for c in items for sid in c.get("scenario_ids") or []}),
+            "blocking": True,
+            "prompt": "同名指标对应多个口径；请确认指标 code 或拆分命名，不覆盖已有定义",
+        })
+    return conflicts
+
+
+def _batch_grain(parts: list[dict], catalog: dict, target: dict,
+                 fact_catalog: dict) -> dict:
+    """批量场景逐条判定粒度；任一不兼容即阻断，不用合并列集合误判。"""
+    fact_grain = _fact_grain_keys(catalog, target) if target else []
+    known_fields = {_s(f.get("code")).lower()
+                    for f in (fact_catalog or {}).get("fact_fields") or []}
+    known_fields |= {_s(m.get("source_column")).lower()
+                     for m in (fact_catalog or {}).get("mappings") or []}
+    per, union, ok = [], [], True
+    relation = "new" if not target else "exact"
+    for part in parts or []:
+        sid = _s(part.get("scenario_id"))
+        declared = [x for x in part.get("declared_grain") or [] if _s(x).strip()]
+        keys = declared or _scenario_fact_grain_keys(part)
+        if target and not declared:
+            keys = [x for x in keys if x in fact_grain or x not in known_fields]
+        for grain in declared or keys:
+            if grain not in union:
+                union.append(grain)
+        if not target:
+            rel, item_ok = "new", True
+        elif declared:
+            rel = _grain_relation(keys, fact_grain)
+            item_ok = rel in ("exact", "fact_contains")
+        else:
+            # 与单场景一致：没有 `-- grain:` 声明时，GROUP BY 可能是维度列/派生列，
+            # 只记录关系（unknown），不误判为阻断。
+            rel = ("exact" if set(keys) == set(fact_grain)
+                   else ("fact_contains" if set(keys) <= set(fact_grain)
+                         else "unknown"))
+            item_ok = True
+        per.append({"scenario_id": sid, "scenario_grain": keys,
+                    "relation": rel, "compatible": item_ok})
+        if not item_ok:
+            ok, relation = False, rel
+        elif ok and relation in ("new", "exact") and rel != "exact":
+            relation = rel
+    return {"scenario": union, "fact": fact_grain, "relation": relation,
+            "compatible": ok, "per_scenario": per}
 
 
 # ---------------------------------------------------------------------------
@@ -732,7 +1413,7 @@ def _match_existing(analysis: dict, catalog: dict, fact_catalog: dict) -> dict:
                "dimensions": []}
     missing = {"base_metrics": [], "derived_metrics": [], "fact_fields": [],
                "dimensions": []}
-    threshold = 0.80
+    threshold = COVERAGE_THRESHOLD
     for cand in analysis.get("metrics") or []:
         metric, score = _match_metric(cand, fact_catalog)
         item = dict(cand, score=round(score, 3))
@@ -832,7 +1513,7 @@ def _table_grain(catalog: dict, key: tuple) -> list:
 
 
 def _fixed_source(cand: dict, fact_tables: list, primary_key: list,
-                  catalog: dict) -> dict:
+                  catalog: dict, analysis: dict | None = None) -> dict:
     source = dict(cand.get("source") or {})
     key = (_s(source.get("schema")), _s(source.get("table")))
     keys = [tuple(k) for k in fact_tables]
@@ -842,7 +1523,7 @@ def _fixed_source(cand: dict, fact_tables: list, primary_key: list,
                   "column": _s(source.get("column"))}
     column = _s(source.get("column"))
     if column in ("", "*"):
-        grain = _table_grain(catalog, key)
+        grain = _table_grain(catalog, key) or _analysis_table_grain(analysis or {}, key)
         column = _s(grain[-1]) if grain else "*"
     return {"schema": key[0], "table": key[1], "column": column}
 
@@ -873,12 +1554,15 @@ def _label_question(kind: str, code: str, alias: str) -> dict:
 
 
 def _fact_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
-                  target_source: str, fact_catalog: dict, answers: dict) -> dict:
+                  target_source: str, fact_catalog: dict, answers: dict,
+                  scenarios: list | None = None, explicit_fact_id: str = "",
+                  grain_payload: dict | None = None) -> dict:
     """事实 / 事实表 / binding 的动作与问题（指标/字段在 `_metric_actions`）。"""
     actions: list[dict] = []
     questions: list[dict] = []
     blocking: list[dict] = []
-    identity = _fact_identity(_s(scenario.get("scenario_id")), analysis, answers)
+    scenario_list = [s for s in (scenarios or [scenario]) if s]
+    identity = _fact_identity(scenario, analysis, answers, explicit_fact_id)
     if target:
         identity.update({
             "fact_id": _s(target.get("fact_id")), "code": _s(target.get("code")),
@@ -893,25 +1577,47 @@ def _fact_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
         known_fields |= {_s(m.get("source_column")).lower() for m in fact_catalog.get("mappings") or []}
         scenario_grain = [x for x in scenario_grain
                           if x in fact_grain or x not in known_fields]
-    if target and not declared:
-        grain_relation = "exact" if set(scenario_grain) == set(fact_grain) else ("fact_contains" if set(scenario_grain) <= set(fact_grain) else "unknown")
-        grain_ok = True
+    if grain_payload:
+        grain_payload = dict(grain_payload)
+        scenario_grain = grain_payload.get("scenario") or scenario_grain
+        fact_grain = grain_payload.get("fact") or fact_grain
+        grain_relation = _s(grain_payload.get("relation")) or "new"
+        grain_ok = bool(grain_payload.get("compatible", True))
     else:
-        grain_relation = _grain_relation(scenario_grain, fact_grain) if target else "new"
-        grain_ok = (not target) or grain_relation in ("exact", "fact_contains")
-    grain_payload = {"scenario": scenario_grain, "fact": fact_grain,
-                     "relation": grain_relation, "compatible": grain_ok}
+        if target and not declared:
+            grain_relation = "exact" if set(scenario_grain) == set(fact_grain) else (
+                "fact_contains" if set(scenario_grain) <= set(fact_grain) else "unknown")
+            grain_ok = True
+        else:
+            grain_relation = _grain_relation(scenario_grain, fact_grain) if target else "new"
+            grain_ok = (not target) or grain_relation in ("exact", "fact_contains")
+        grain_payload = {"scenario": scenario_grain, "fact": fact_grain,
+                         "relation": grain_relation, "compatible": grain_ok}
     fact_answers = (answers or {}).get("fact") or {}
     if target and not grain_ok:
-        blocking.append({"kind": "scenario_grain_mismatch", "scenario_grain": scenario_grain,
-                         "fact_grain": fact_grain, "relation": grain_relation})
+        mismatches = [x for x in grain_payload.get("per_scenario") or []
+                      if not x.get("compatible")]
+        mismatch = {"kind": "scenario_grain_mismatch",
+                    "scenario_grain": scenario_grain,
+                    "fact_grain": fact_grain, "relation": grain_relation}
+        if mismatches:
+            mismatch["scenarios"] = mismatches
+        blocking.append(mismatch)
         questions.append({"kind": "fact_creation_required", "target": "fact:create",
                           "proposed_grain": scenario_grain, "blocking": True,
                           "prompt": "场景粒度与事实粒度不兼容；是否新建事实对象？"})
-    if not target and not (fact_answers.get("create") or fact_answers.get("name")):
-        questions.append({"kind": "fact_creation", "target": "fact:create",
-                          "proposed_grain": scenario_grain, "blocking": True,
-                          "prompt": "没有匹配的事实对象；是否按场景粒度新建？"})
+    if not target:
+        bootstrap_ready = bool(_has_cjk(identity["name"])) and bool(identity["grain"])
+        if target_source in ("", "create"):
+            if not bootstrap_ready:
+                questions.append({"kind": "fact_creation", "target": "fact:create",
+                                  "proposed_grain": scenario_grain, "blocking": True,
+                                  "prompt": "没有匹配的事实对象；是否按场景粒度新建？"})
+            else:
+                questions.append({"kind": "fact_bootstrap", "target": "fact:create",
+                                  "proposed_name": identity["name"],
+                                  "proposed_grain": identity["grain"], "blocking": False,
+                                  "prompt": "未匹配事实对象；按场景名与声明粒度新建，确认后 apply"})
     if target_source == "explicit_missing":
         blocking.append({"kind": "fact_not_found", "fact_id": identity["fact_id"]})
     if target_source == "ambiguous":
@@ -928,25 +1634,29 @@ def _fact_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
         })
     fact_id, fact_code = identity["fact_id"], identity["code"]
     fact_tables = [tuple(k) for k in analysis.get("fact_tables") or []]
+    if not fact_tables:
+        fact_tables = [(row["source_schema"], row["source_table"])
+                       for row in analysis.get("fact_table_overrides") or []]
     if not target and not fact_tables:
         blocking.append({"kind": "no_fact_table",
-                         "hint": "SQL 中没有可识别的事实表；请在 answers.tables 指定"})
+                         "hint": "SQL 中没有可识别的事实表；请传 fact_table 参数或检查 FROM/JOIN"})
 
     existing_keys = {(_s(t.get("source_schema")), _s(t.get("source_table")))
                      for t in (target or {}).get("tables") or []}
-    primary_key = identity.get("primary_table") or []
+    primary_key = list(analysis.get("primary_fact_table") or [])
     if tuple(primary_key) not in fact_tables:
         primary_key = list(fact_tables[0]) if fact_tables else []
     plan_fact = {
         "fact_id": fact_id, "code": fact_code,
         "name": identity["name"], "grain": identity["grain"],
         "description": identity["description"], "create": not bool(target),
-        "fact_tables": [], "binding": {}, "base_metrics": [],
+        "fact_tables": [], "binding": {}, "bindings": [], "base_metrics": [],
         "derived_metrics": [], "fact_fields": [], "field_mappings": [],
         "enum_mappings": [], "fact_dimensions": [], "scenario_fact": {},
+        "grain_payload": grain_payload,
     }
 
-    if not target:
+    if not target and target_source != "ambiguous":
         if not _has_cjk(identity["name"]):
             questions.append({
                 "kind": "fact_label", "target": "fact:name", "code": fact_code,
@@ -974,8 +1684,11 @@ def _fact_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
             plan_fact["fact"] = dict({"fact_id": fact_id}, **patch)
             actions.append({"kind": "fact_update", "id": fact_id, "data": patch})
 
-    has_primary = any(t.get("is_primary") in (True, "t", "true")
+    has_primary = any(_table_role(t) == "primary"
                       for t in (target or {}).get("tables") or [])
+    table_roles = {tuple(t["table_key"]): _s(t.get("fact_role"))
+                   for t in (analysis.get("parsed") or {}).get("tables") or []
+                   if t.get("role") == "fact"}
     for key in fact_tables:
         if key in existing_keys:
             continue
@@ -984,13 +1697,22 @@ def _fact_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
                               (target or {}).get("tables") or []}
         if table_id in existing_table_ids:
             table_id = "%s_%s" % (table_id, len(existing_table_ids) + 1)
-        grain = ([] if not target else _table_grain(catalog, key)) or [
-            _s(x) for x in identity["grain"].split("+") if _s(x).strip()]
+        grain = (_analysis_table_grain(analysis, key)
+                 or ([] if not target else _table_grain(catalog, key))
+                 or [_s(x) for x in re.split(r"[+,]", identity["grain"])
+                     if _s(x).strip()])
+        role = table_roles.get(key) or ""
+        if role not in FACT_TABLE_ROLES:
+            role = ""
+        if not role or (role != "primary" and not has_primary
+                        and primary_key and tuple(primary_key) == key):
+            role = ("primary" if not has_primary and primary_key
+                    and tuple(primary_key) == key else "secondary")
+        has_primary = has_primary or role == "primary"
         item = {
             "fact_id": fact_id, "table_id": table_id,
             "source_schema": key[0], "source_table": key[1],
-            "is_primary": bool(not has_primary and primary_key
-                               and tuple(primary_key) == key),
+            "role": role,
             "grain_keys": [x.strip() for x in grain if x.strip()],
             "sort_order": 10 + len(plan_fact["fact_tables"]) * 10,
         }
@@ -998,24 +1720,39 @@ def _fact_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
         actions.append({"kind": "fact_table", "id": "%s::%s" % (fact_id, table_id),
                         "data": item})
 
-    service_id = _s(scenario.get("service_id"))
-    binding = _active_binding(fact_id, service_id) if target else {}
-    if service_id and not binding:
+    service_rows: list[dict] = []
+    for item in scenario_list:
+        service_id = _s(item.get("service_id"))
+        if service_id and service_id not in [x["service_id"] for x in service_rows]:
+            service_rows.append({"service_id": service_id,
+                                 "database_type": _s(item.get("database_type"))})
+    plan_fact["bindings"] = []
+    for index, service in enumerate(service_rows):
+        service_id = _s(service.get("service_id"))
+        if not service_id:
+            continue
+        binding = _active_binding(fact_id, service_id) if target else {}
+        if binding:
+            plan_fact["bindings"].append({"binding_id": _s(binding.get("binding_id")),
+                                          "service_id": service_id, "reuse": True})
+            continue
         binding_id = "bind_%s" % fact_id
-        if _binding_id_exists(binding_id):
+        if index > 0 or _binding_id_exists(binding_id):
             binding_id = "bind_%s_%s" % (fact_id, _ident(service_id))
-        plan_fact["binding"] = {
-            "binding_id": binding_id, "object_type": "fact",
-            "object_id": fact_id, "service_id": service_id,
-            "binding_type": "self_service", "tool_name": "", "status": "active",
-        }
-        actions.append({"kind": "binding", "id": binding_id,
-                        "data": plan_fact["binding"]})
-    else:
-        plan_fact["binding"] = {"binding_id": _s(binding.get("binding_id")),
-                                "reuse": True}
+        item = {"binding_id": binding_id, "object_type": "fact",
+                "object_id": fact_id, "service_id": service_id,
+                "binding_type": "self_service", "tool_name": "", "status": "active"}
+        plan_fact["bindings"].append(item)
+        actions.append({"kind": "binding", "id": binding_id, "data": item})
+    reusable = [b for b in plan_fact["bindings"] if b.get("binding_id")]
+    plan_fact["binding"] = ({"binding_id": reusable[0]["binding_id"],
+                             "service_id": reusable[0].get("service_id"),
+                             "reuse": bool(reusable[0].get("reuse"))}
+                            if reusable else {})
     if not plan_fact["binding"].get("binding_id"):
-        blocking.append({"kind": "binding_missing", "service_id": service_id})
+        blocking.append({"kind": "binding_missing",
+                         "service_id": _s(scenario.get("service_id")),
+                         "hint": "场景未绑定 MCP 服务；先补齐 scenario.service_id"})
     return {"actions": actions, "questions": questions, "blocking": blocking,
             "plan": dict(plan_fact, grain_ok=grain_ok), "grain": grain_payload}
 
@@ -1038,7 +1775,7 @@ def _mapping_id_map(binding_id):
 
 def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
                     plan_fact: dict, fact_catalog: dict, answers: dict,
-                    matched: dict) -> dict:
+                    matched: dict, scenarios: list | None = None) -> dict:
     """缺失指标 / 字段 / 映射 / 枚举 / 维度 / 场景关联 的动作与问题。"""
     actions: list[dict] = []
     questions: list[dict] = []
@@ -1048,139 +1785,270 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
     all_tables = list(dict.fromkeys(fact_tables + [
         (_s(t.get("source_schema")), _s(t.get("source_table")))
         for t in (target or {}).get("tables") or []]))
-    primary_key = list(fact_tables[0]) if fact_tables else []
+    primary_key = list(analysis.get("primary_fact_table") or [])
+    if tuple(primary_key) not in all_tables:
+        primary_key = list(fact_tables[0]) if fact_tables else []
     for table in (target or {}).get("tables") or []:
-        if table.get("is_primary") in (True, "t", "true"):
+        if _table_role(table) == "primary":
             primary_key = [_s(table.get("source_schema")),
                            _s(table.get("source_table"))]
-    binding_id = _s(plan_fact.get("binding", {}).get("binding_id"))
+            break
+    bindings = [b for b in plan_fact.get("bindings") or [] if b.get("binding_id")]
+    if not bindings:
+        binding = plan_fact.get("binding") or {}
+        bindings = [binding] if binding.get("binding_id") else [{}]
     base_ids = _code_id_map("analytics.base_metric", fact_id, "metric_id") if target else {}
     derived_ids = _code_id_map("analytics.derived_metric", fact_id, "metric_id") if target else {}
     field_ids = _code_id_map("analytics.fact_field", fact_id, "field_id") if target else {}
-    mapping_ids = _mapping_id_map(binding_id)
+    mapping_ids: dict[str, dict] = {}
+    for binding in bindings:
+        binding_id = _s(binding.get("binding_id"))
+        mapping_ids[binding_id] = _mapping_id_map(binding_id) if binding_id else {}
 
+    def scoped_answers(cand: dict) -> dict:
+        scenario_ids = [sid for sid in cand.get("scenario_ids") or [] if sid]
+        if not scenario_ids:
+            return answers
+        context = analysis.get("answers_context") or {}
+        if not context:
+            merged = answers
+            for sid in scenario_ids:
+                merged = _scoped_answers(merged, sid)
+            return merged
+        base_by_sid = context.get("base_by_sid") or {}
+        merged: dict = {}
+        for sid in scenario_ids:
+            merged = _merge_answers(merged, base_by_sid.get(sid) or {})
+        merged = _merge_answers(merged, context.get("user") or {})
+        for sid in scenario_ids:
+            merged = _scoped_answers(merged, sid)
+        return merged
+
+    def _binding_suffix(index: int, binding: dict) -> str:
+        if index == 0:
+            return ""
+        return "_" + _ident(binding.get("service_id") or binding.get("binding_id"))
+
+    def add_mappings(kind: str, semantic_id: str, code: str, source: dict,
+                     data_type: str, aggregation: str = "", expression: str = "",
+                     sort_order: int = 0) -> None:
+        for index, binding in enumerate(bindings):
+            binding_id = _s(binding.get("binding_id"))
+            existing = (mapping_ids.get(binding_id) or {}).get((kind, semantic_id), "")
+            prefix = "metric" if kind == "base_metric" else "field"
+            mapping_id = existing or ("map_%s_%s_%s%s" % (
+                fact_code, prefix, code, _binding_suffix(index, binding)))
+            mapping = {
+                "mapping_id": mapping_id, "binding_id": binding_id,
+                "semantic_kind": kind, "semantic_id": semantic_id,
+                "source_type": "mcp_table",
+                "source_schema": _s(source.get("schema")),
+                "source_table": _s(source.get("table")),
+                "source_column": _s(source.get("column")),
+                "data_type": data_type, "aggregation": aggregation,
+                "expression": expression, "sort_order": sort_order,
+                "status": "active",
+            }
+            plan_fact["field_mappings"].append(mapping)
+            actions.append({"kind": "field_mapping", "id": mapping_id,
+                            "data": mapping})
+
+    def add_enums(semantic_id: str, code: str, source: dict, labels: dict,
+                  sort_order: int = 0) -> None:
+        database_type = _s(scenario.get("database_type")).lower()
+        for index, binding in enumerate(bindings):
+            binding_id = _s(binding.get("binding_id"))
+            suffix = _binding_suffix(index, binding)
+            for physical, label in labels.items():
+                if not label:
+                    continue
+                physical_value = physical
+                if database_type == "postgresql":
+                    physical_value = "t" if physical == "true" else "f"
+                enum = {
+                    "enum_id": "enum_%s_%s_%s%s" % (fact_code, code, physical, suffix),
+                    "binding_id": binding_id, "semantic_kind": "non_metric_field",
+                    "semantic_id": semantic_id, "semantic_value": physical,
+                    "semantic_label": label, "source_schema": source["schema"],
+                    "source_table": source["table"], "source_column": source["column"],
+                    "physical_value": physical_value, "status": "active",
+                }
+                plan_fact["enum_mappings"].append(enum)
+                actions.append({"kind": "enum_mapping", "id": enum["enum_id"],
+                                "data": enum})
+
+
+    seen_metric_ids: set[str] = set()
     for index, cand in enumerate(matched["missing"]["base_metrics"]):
         code = _s(cand.get("code"))
         alias = _s(cand.get("alias"))
         label = _s(cand.get("label"))
         raw_code = _ident(code or alias or label)
-        answer = _metric_answer(answers, raw_code)
+        scoped = scoped_answers(cand)
+        answer = (_metric_answer(scoped, raw_code) or _metric_answer(scoped, label)
+                  or _metric_answer(scoped, alias))
         code = _ident(_s(answer.get("code")) or raw_code)
-        name = _label(answers, code, alias, label) or label or alias or code
+        name = _label(scoped, code, alias, label) or label or alias or code
         if not _has_cjk(name) and not cand.get("auto_count"):
             questions.append(_label_question("base_metric", code,
                                              label or alias or code))
+        aggregation = (_s(answer.get("aggregation"))
+                       or _s(cand.get("aggregation")) or "count")
+        source = _fixed_source(cand, all_tables, primary_key, catalog, analysis)
+        measure = (_s(answer.get("measure_expression"))
+                   or _measure_expression(dict(cand, aggregation=aggregation), source))
+        metric_grain = _s(answer.get("metric_grain")) or _metric_grain(analysis)
+        filter_expr = (_s(answer.get("filter_expression"))
+                       or _s(cand.get("filter")))
+        conflict = _existing_code_conflict(
+            "base_metric", code, dict(cand, aggregation=aggregation),
+            fact_catalog, source)
+        if conflict:
+            questions.append(conflict)
+            continue
         metric_id = base_ids.get(code, "") or "bm_%s_%s" % (fact_code, code)
-        aggregation = _s(cand.get("aggregation")) or "count"
-        source = _fixed_source(cand, all_tables, primary_key, catalog)
+        if metric_id in seen_metric_ids:
+            continue
+        seen_metric_ids.add(metric_id)
+        description = _s(answer.get("description")) or _default_metric_description(
+            cand, name, aggregation, measure, filter_expr, metric_grain)
+        unit = _s(answer.get("unit")) or _infer_unit(
+            source.get("column"), name, aggregation)
+        additivity = _s(answer.get("additivity")) or _default_additivity(
+            dict(cand, aggregation=aggregation))
+        synonyms = answer.get("synonyms")
+        if not isinstance(synonyms, list):
+            synonyms = _synonyms(name, label, alias, code)
+        additivity_scope = answer.get("additivity_scope")
+        if not isinstance(additivity_scope, dict):
+            additivity_scope = {}
         item = {
             "metric_id": metric_id, "fact_id": fact_id, "code": code,
             "name": name,
-            "description": _s(answer.get("description")),
+            "description": description,
             "data_type": _s(answer.get("data_type"))
             or ("integer" if aggregation in ("count", "count_distinct")
                 else "numeric"),
-            "unit": _s(answer.get("unit")),
+            "unit": unit,
             "aggregation": _s(answer.get("aggregation")) or aggregation,
-            "additivity": _s(answer.get("additivity"))
-            or ("non_additive" if aggregation in ("avg", "min", "max")
-                else "additive"),
-            "filter_expression": _s(answer.get("filter_expression"))
-            or _s(cand.get("filter")),
-            "format": _s(answer.get("format")),
+            "additivity": additivity,
+            "additivity_scope": additivity_scope,
+            "measure_field_id": _s(answer.get("measure_field_id")),
+            "measure_expression": measure,
+            "filter_expression": filter_expr,
+            "filter_description": (_s(answer.get("filter_description"))
+                                   or _default_filter_description(filter_expr)),
+            "metric_grain": metric_grain,
+            "synonyms": synonyms,
             "sort_order": int(answer.get("sort_order") or 100 + index * 10),
             "status": "active",
         }
         plan_fact["base_metrics"].append(item)
         actions.append({"kind": "base_metric", "id": metric_id, "data": item})
-        mapping = {
-            "mapping_id": mapping_ids.get(("base_metric", metric_id), "")
-            or "map_%s_metric_%s" % (fact_code, code),
-            "binding_id": binding_id, "semantic_kind": "base_metric",
-            "semantic_id": metric_id, "source_type": "mcp_table",
-            "source_schema": source["schema"], "source_table": source["table"],
-            "source_column": source["column"], "data_type": item["data_type"],
-            "aggregation": aggregation, "expression": item["filter_expression"],
-            "sort_order": item["sort_order"], "note": name, "status": "active",
-        }
-        plan_fact["field_mappings"].append(mapping)
-        actions.append({"kind": "field_mapping", "id": mapping["mapping_id"],
-                        "data": mapping})
+        add_mappings("base_metric", metric_id, code, source, item["data_type"],
+                     aggregation, item["filter_expression"], item["sort_order"])
 
     for index, cand in enumerate(matched["missing"]["derived_metrics"]):
         code = _ident(_s(cand.get("code")) or _s(cand.get("alias")))
         alias = _s(cand.get("alias"))
         label = _s(cand.get("label"))
-        answer = _metric_answer(answers, code)
-        name = _label(answers, code, alias, label) or label or alias or code
+        scoped = scoped_answers(cand)
+        answer = (_metric_answer(scoped, code) or _metric_answer(scoped, label)
+                  or _metric_answer(scoped, alias))
+        code = _ident(_s(answer.get("code")) or code)
+        name = _label(scoped, code, alias, label) or label or alias or code
         if not _has_cjk(name):
             questions.append(_label_question("derived_metric", code,
                                              label or alias or code))
-        metric_id = derived_ids.get(code, "") or "dm_%s_%s" % (fact_code, code)
         expression = _s(answer.get("expression")) or _s(cand.get("expression"))
-        dependencies = list(answer.get("dependencies") or [])
-        if not dependencies:
-            dependencies = [
-                _s(m.get("metric_id"))
-                for m in plan_fact["base_metrics"]
-                if _norm(m.get("code")) and re.search(
-                    r"(?<![a-z0-9_])%s(?![a-z0-9_])" % re.escape(_norm(m.get("code"))),
-                    expression)]
+        conflict = _existing_code_conflict(
+            "derived_metric", code, cand, fact_catalog, {}, expression)
+        if conflict:
+            questions.append(conflict)
+            continue
+        metric_id = derived_ids.get(code, "") or "dm_%s_%s" % (fact_code, code)
+        if metric_id in seen_metric_ids:
+            continue
+        seen_metric_ids.add(metric_id)
+        metric_grain = _s(answer.get("metric_grain")) or _metric_grain(analysis)
+        description = (_s(answer.get("description"))
+                       or "按表达式 `%s` 计算；事实粒度：%s。"
+                          % (expression or "—", metric_grain or "—"))
+        unit = (_s(answer.get("unit"))
+                or _infer_unit("", name, "avg"))
+        synonyms = answer.get("synonyms")
+        if not isinstance(synonyms, list):
+            synonyms = _synonyms(name, label, alias, code)
         item = {
             "metric_id": metric_id, "fact_id": fact_id, "code": code,
             "name": name,
-            "description": _s(answer.get("description")),
+            "description": description,
             "expression_language": _s(answer.get("expression_language")) or "pseudo",
             "expression": expression,
-            "unit": _s(answer.get("unit")), "format": _s(answer.get("format")),
-            "dependencies": dependencies,
+            "unit": unit,
+            "metric_grain": metric_grain,
+            "synonyms": synonyms,
             "sort_order": int(answer.get("sort_order") or 100 + index * 10),
             "status": "active",
         }
         plan_fact["derived_metrics"].append(item)
         actions.append({"kind": "derived_metric", "id": metric_id, "data": item})
+    seen_field_ids: set[str] = set()
     for index, cand in enumerate(matched["missing"]["fact_fields"]):
         column = _s(cand.get("column"))
         code = _ident(_s(cand.get("code")) or column, column)
         alias = _s(cand.get("alias")) or column
         label = _s(cand.get("label"))
-        answer = _field_answer(answers, column)
-        name = _label(answers, code, column) or _strip_enum_hint(label) \
+        scoped = scoped_answers(cand)
+        answer = _field_answer(scoped, column) or _field_answer(scoped, code)
+        name = _label(scoped, code, column) or _strip_enum_hint(label) \
             or alias or code
         if not _has_cjk(name):
             questions.append(_label_question("fact_field", code,
                                              _strip_enum_hint(label) or alias))
         is_bool = bool(cand.get("boolean"))
-        enums = (_enum_answer(answers, code, column)
+        enums = (_enum_answer(scoped, code, column)
                  or _enum_hint(label) or _enum_hint(alias))
         is_enum = bool(answer.get("is_enum", is_bool or bool(enums)))
-        field_type = _s(answer.get("data_type")) or ("boolean" if is_bool
-                                                     else "text")
+        field_type = (_s(answer.get("data_type"))
+                      or _s(cand.get("data_type"))
+                      or ("boolean" if is_bool else "text"))
         role = _s(answer.get("role")) or _s(cand.get("role")) or "display"
+        semantic_role = (_s(answer.get("semantic_role"))
+                        or _semantic_role(role, dict(cand, boolean=is_bool)))
         field_id = field_ids.get(code, "") or "ff_%s_%s" % (fact_code, code)
-        source = _fixed_source(cand, all_tables, primary_key, catalog)
+        if field_id in seen_field_ids:
+            continue
+        seen_field_ids.add(field_id)
+        source = _fixed_source(cand, all_tables, primary_key, catalog, analysis)
+        synonyms = answer.get("synonyms")
+        if not isinstance(synonyms, list):
+            synonyms = _synonyms(name, alias, code)
+        description = _s(answer.get("description"))
+        if not description and semantic_role == "measure":
+            description = next(
+                (_s(m.get("description")) for m in plan_fact["base_metrics"]
+                 if _s(m.get("measure_expression")) == code
+                 and _s(m.get("description"))),
+                "度量字段：%s。" % name)
         item = {
             "field_id": field_id, "fact_id": fact_id, "code": code, "name": name,
-            "description": _s(answer.get("description")),
-            "data_type": field_type, "role": role, "is_enum": is_enum,
+            "description": description,
+            "data_type": field_type, "role": role,
+            "semantic_role": semantic_role,
+            "unit": _s(answer.get("unit")) or _infer_unit(
+                source.get("column"), name, ""),
+            "synonyms": synonyms,
+            "is_nullable": bool(answer.get("is_nullable", True)),
+            "value_domain": _s(answer.get("value_domain")),
+            "is_enum": is_enum,
             "sort_order": int(answer.get("sort_order") or 100 + index * 10),
             "status": "active",
         }
         plan_fact["fact_fields"].append(item)
         actions.append({"kind": "fact_field", "id": field_id, "data": item})
-        mapping = {
-            "mapping_id": mapping_ids.get(("non_metric_field", field_id), "")
-            or "map_%s_field_%s" % (fact_code, code),
-            "binding_id": binding_id, "semantic_kind": "non_metric_field",
-            "semantic_id": field_id, "source_type": "mcp_table",
-            "source_schema": source["schema"], "source_table": source["table"],
-            "source_column": source["column"], "data_type": field_type,
-            "aggregation": "", "expression": "",
-            "sort_order": item["sort_order"], "note": name, "status": "active",
-        }
-        plan_fact["field_mappings"].append(mapping)
-        actions.append({"kind": "field_mapping", "id": mapping["mapping_id"],
-                        "data": mapping})
+        add_mappings("non_metric_field", field_id, code, source, field_type,
+                     "", "", item["sort_order"])
         labels = {"true": _s(enums.get("true")),
                   "false": _s(enums.get("false"))}
         if is_bool and not all(labels.values()):
@@ -1190,24 +2058,20 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
                 "prompt": "请补充「%s」枚举值 true/false 的中文含义"
                           % (_strip_enum_hint(label) or alias or code),
                 "blocking": True})
-        for physical, label in labels.items():
-            if not label:
-                continue
-            physical_value = physical
-            if _s(scenario.get("database_type")).lower() == "postgresql":
-                physical_value = "t" if physical == "true" else "f"
-            enum = {
-                "enum_id": "enum_%s_%s_%s" % (fact_code, code, physical),
-                "binding_id": binding_id, "semantic_kind": "non_metric_field",
-                "semantic_id": field_id, "semantic_value": physical,
-                "semantic_label": label, "source_schema": source["schema"],
-                "source_table": source["table"], "source_column": source["column"],
-                "physical_value": physical_value, "physical_label": physical_value,
-                "status": "active",
-            }
-            plan_fact["enum_mappings"].append(enum)
-            actions.append({"kind": "enum_mapping", "id": enum["enum_id"],
-                            "data": enum})
+        add_enums(field_id, code, source, labels, item["sort_order"])
+
+    # 度量字段先登记后，回填 base_metric.measure_field_id；只链接 measure 角色，
+    # 不把 count 的计数键误当成数值度量。
+    measure_field_ids = {
+        _s(f.get("code")): _s(f.get("field_id"))
+        for f in plan_fact.get("fact_fields") or []
+        if _s(f.get("semantic_role")) == "measure"
+    }
+    for metric in plan_fact.get("base_metrics") or []:
+        if _s(metric.get("measure_field_id")):
+            continue
+        measure_code = _s(metric.get("measure_expression"))
+        metric["measure_field_id"] = measure_field_ids.get(measure_code, "")
 
     for index, link in enumerate(matched["missing"]["dimensions"]):
         dim = catalog["dimensions_by_id"].get(_s(link.get("dimension_id"))) or {}
@@ -1227,16 +2091,26 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
 
     scenario_id = _s(scenario.get("scenario_id"))
     grain_ok = bool(plan_fact.get("grain_ok", True))
-    linked = _one(
-        "SELECT scenario_id FROM analytics.scenario_fact "
-        " WHERE scenario_id=%s AND fact_id=%s" % (_q(scenario_id), _q(fact_id)))
-    if grain_ok and not linked:
-        item = {"scenario_id": scenario_id, "fact_id": fact_id,
+    grain_by_sid = {_s(x.get("scenario_id")): bool(x.get("compatible"))
+                    for x in (plan_fact.get("grain_payload") or {}).get("per_scenario") or []}
+    plan_fact["scenario_facts"] = []
+    for item_scenario in [s for s in (scenarios or [scenario]) if s]:
+        sid = _s(item_scenario.get("scenario_id"))
+        if not sid or not grain_by_sid.get(sid, grain_ok):
+            continue
+        linked = _one(
+            "SELECT scenario_id FROM analytics.scenario_fact "
+            " WHERE scenario_id=%s AND fact_id=%s" % (_q(sid), _q(fact_id)))
+        if linked:
+            continue
+        item = {"scenario_id": sid, "fact_id": fact_id,
                 "sort_order": 10, "note": "从场景 SQL 提取语义层",
                 "status": "active"}
-        plan_fact["scenario_fact"] = item
+        plan_fact["scenario_facts"].append(item)
+        if sid == scenario_id or not plan_fact.get("scenario_fact"):
+            plan_fact["scenario_fact"] = item
         actions.append({"kind": "scenario_fact",
-                        "id": "%s::%s" % (scenario_id, fact_id), "data": item})
+                        "id": "%s::%s" % (sid, fact_id), "data": item})
 
     return {"actions": actions, "questions": questions, "blocking": blocking}
 
@@ -1260,10 +2134,12 @@ def _preflight(scenario: dict, scenario_facts: list,
         binding = _active_binding(_s(fact.get("fact_id")), service_id)
         binding_checks.append({"fact_id": fact.get("fact_id"),
                                "bound": bool(binding),
-                               "binding_id": _s(binding.get("binding_id"))})
+                               "binding_id": _s(binding.get("binding_id")),
+                               "action": "reuse" if binding else "create"})
     checks["fact_bindings"] = (all(x["bound"] for x in binding_checks)
                                if binding_checks else True)
     checks["fact_binding_checks"] = binding_checks
+    checks["binding_actions"] = [x for x in binding_checks if not x["bound"]]
     blocking = []
     if not scenario:
         blocking.append({"kind": "scenario_not_found"})
@@ -1282,82 +2158,182 @@ def _preflight(scenario: dict, scenario_facts: list,
         blocking.append({"kind": "service_mismatch",
                          "scenario_service_id": service_id,
                          "mapping_service_id": mapping_service_id})
-    for item in binding_checks:
-        if not item["bound"]:
-            blocking.append({"kind": "scenario_fact_binding_missing",
-                             "fact_id": item["fact_id"],
-                             "service_id": service_id})
     return checks, blocking
 
 
-def _plan_core(scenario_id: str, fact_id: str = "", answers: dict | None = None,
-               mapping_service_id: str = "") -> dict:
-    scenario_id = _s(scenario_id).strip()
-    answers = answers if isinstance(answers, dict) else {}
-    scenario = _load_scenario(scenario_id)
-    if not scenario:
+def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = None,
+               mapping_service_id: str = "", scenario_ids: list | None = None,
+               fact_table: Any = None, dimension_tables: Any = None) -> dict:
+    ids = _scenario_id_list(scenario_id, scenario_ids)
+    if not ids:
+        return {"ok": False, "error": "invalid_argument", "scenario_id": "",
+                "scenario_ids": [], "hint": "必须提供 scenario_id 或 scenario_ids"}
+    scenarios: dict[str, dict] = {}
+    missing = []
+    for sid in ids:
+        scenario = _load_scenario(sid)
+        if scenario:
+            scenarios[sid] = scenario
+        else:
+            missing.append(sid)
+    if missing:
         return {"ok": False, "error": "scenario_not_found",
-                "scenario_id": scenario_id,
+                "scenario_id": ids[0], "scenario_ids": ids,
+                "missing_scenario_ids": missing,
                 "hint": "先调用 scenario_lookup(scenario_id=...) 确认场景存在"}
-    scenario_semantics = scenario.get("semantic_json") or {}
-    answers = _merge_answers(
-        (scenario_semantics.get("answers") or {})
-        if isinstance(scenario_semantics, dict) else {}, answers)
-    scenario_facts = _scenario_facts(scenario_id)
-    checks, blocking = _preflight(scenario, scenario_facts, mapping_service_id)
-    parsed = ke_semantic_sql.parse_sql(_s(scenario.get("source_sql")))
+    scenarios_list = [scenarios[sid] for sid in ids]
+    user_answers, ignored_user = _clean_answers(
+        answers if isinstance(answers, dict) else {})
+    base_by_sid: dict[str, dict] = {}
+    base_answers: dict = {}
+    ignored_base: set[str] = set()
+    for sid in ids:
+        semantics = scenarios[sid].get("sql_semantics") or {}
+        raw = semantics.get("answers") if isinstance(semantics, dict) else {}
+        if isinstance(semantics, dict) and isinstance(
+                semantics.get("field_comments"), dict):
+            raw = _merge_answers(raw, {
+                "field_comments": semantics.get("field_comments")})
+        clean_base, ignored = _clean_answers(raw)
+        base_by_sid[sid] = clean_base
+        base_answers = _merge_answers(base_answers, clean_base)
+        ignored_base.update(ignored)
+    answers = _apply_field_comments(
+        _merge_answers(base_answers, user_answers))
+    ignored_answers = sorted(ignored_base | set(ignored_user))
+    checks_list, blocking, facts_by_sid = [], [], {}
+    for sid in ids:
+        scenario_facts = _scenario_facts(sid)
+        facts_by_sid[sid] = scenario_facts
+        checks, part_blocking = _preflight(scenarios[sid], scenario_facts,
+                                           mapping_service_id)
+        if len(ids) > 1:
+            checks = dict(checks, scenario_id=sid)
+        checks_list.append(checks)
+        for item in part_blocking:
+            item = dict(item)
+            if len(ids) > 1:
+                item.setdefault("scenario_id", sid)
+            blocking.append(item)
+    scenario_facts, seen_facts = [], set()
+    for sid in ids:
+        for fact in facts_by_sid[sid]:
+            fact_id_value = _s(fact.get("fact_id"))
+            if fact_id_value and fact_id_value not in seen_facts:
+                seen_facts.add(fact_id_value)
+                scenario_facts.append(fact)
     catalog = _load_catalog()
-    analysis = _analyze(parsed, catalog, fact_id) if parsed.get("ok") else {
-        "parsed": parsed, "tables": [], "metrics": [], "fields": [],
-        "dimension_links": [], "warnings": [], "fact_tables": [],
-        "dimension_tables": [], "unknown": []}
+    parsed_by_sid: dict[str, dict] = {}
+    for sid in ids:
+        parsed = ke_semantic_sql.parse_sql(_s(scenarios[sid].get("source_sql")))
+        parsed_by_sid[sid] = parsed
+        if not parsed.get("ok"):
+            blocking.append({"kind": "sql_unsupported",
+                             "unsupported": parsed.get("unsupported"),
+                             "scenario_id": sid})
+
+    def _part_for(sid: str, target_id: str = "") -> dict | None:
+        parsed = parsed_by_sid.get(sid) or {}
+        if not parsed.get("ok"):
+            return None
+        part = _analyze(parsed, catalog, target_id or fact_id, fact_table,
+                        dimension_tables, scenario_id=sid)
+        part["declared_grain"] = _declared_grain(
+            _s(scenarios[sid].get("source_sql")))
+        return part
+
+    parts = [part for part in (_part_for(sid) for sid in ids) if part]
+    analysis = _merge_analyses(parts) if parts else {
+        "scenario_id": "", "parsed": {"group_by": [], "tables": []},
+        "tables": [], "metrics": [], "fields": [], "dimension_links": [],
+        "unknown": [], "warnings": [], "fact_tables": [], "dimension_tables": [],
+        "primary_fact_table": [], "table_grains": {}, "fact_table_overrides": [],
+        "declared_grain": [], "grain_payload": {}}
+    answers_context = {"base_by_sid": base_by_sid, "user": answers}
+    analysis["answers_context"] = answers_context
     target, target_source = (None, "")
-    if parsed.get("ok"):
+    linked_fact_ids = {_s(f.get("fact_id")) for f in scenario_facts
+                       if _s(f.get("fact_id"))}
+    if len(ids) > 1 and len(linked_fact_ids) > 1 and not fact_id:
+        target, target_source = {}, "ambiguous"
+    elif parts:
         target, target_source = _resolve_target(
             analysis, catalog, scenario_facts, fact_id)
         if target and (answers.get("fact") or {}).get("create"):
             target, target_source = None, "create"
+        if target_source == "explicit_missing" and fact_table:
+            target, target_source = None, "create"
         if target and not fact_id:
             # 重新分析一次：count(*) 之类没有显式列时，来源列按目标事实的主表粒度键补
-            analysis = _analyze(parsed, catalog, _s(target.get("fact_id")))
-    analysis["declared_grain"] = _declared_grain(_s(scenario.get("source_sql")))
+            parts = [part for part in
+                     (_part_for(sid, _s(target.get("fact_id"))) for sid in ids) if part]
+            analysis = _merge_analyses(parts)
+            analysis["answers_context"] = answers_context
     fact_catalog = _load_fact_catalog(_s(target.get("fact_id"))) if target else {
         "base_metrics": [], "derived_metrics": [], "fact_fields": [],
         "mappings": [], "fact_dimensions": [], "by_semantic": {}}
+    if len(ids) > 1:
+        analysis["grain_payload"] = _batch_grain(parts, catalog, target, fact_catalog)
     matched = _match_existing(analysis, catalog, fact_catalog)
-    facts_part = _fact_actions(scenario, catalog, analysis, target,
-                               target_source, fact_catalog, answers)
-    metrics_part = _metric_actions(scenario, catalog, analysis, target,
+    primary_scenario = scenarios[ids[0]]
+    facts_part = _fact_actions(primary_scenario, catalog, analysis, target,
+                               target_source, fact_catalog, answers,
+                               scenarios=scenarios_list, explicit_fact_id=fact_id,
+                               grain_payload=analysis.get("grain_payload"))
+    metrics_part = _metric_actions(primary_scenario, catalog, analysis, target,
                                    facts_part["plan"], fact_catalog, answers,
-                                   matched)
+                                   matched, scenarios=scenarios_list)
     actions = facts_part["actions"] + metrics_part["actions"]
-    questions = facts_part["questions"] + metrics_part["questions"]
+    questions = (_metric_conflicts(analysis.get("metrics"))
+                 + facts_part["questions"] + metrics_part["questions"])
     blocking = blocking + facts_part["blocking"] + metrics_part["blocking"]
-    if not parsed.get("ok"):
-        blocking.append({"kind": "sql_unsupported",
-                         "unsupported": parsed.get("unsupported")})
-    ok = bool(parsed.get("ok")) and not blocking
+    ok = bool(parts) and not blocking
     ready = ok and not any(q.get("blocking") for q in questions)
     plan_fact = facts_part["plan"]
+    services = list(dict.fromkeys(
+        [_s(s.get("service_id")) for s in scenarios_list if _s(s.get("service_id"))]
+        + [_s(b.get("service_id")) for b in plan_fact.get("bindings") or []
+           if _s(b.get("service_id"))]))
     payload = {
-        "scenario_id": scenario_id, "sql_hash": parsed.get("sql_hash"),
+        "scenario_ids": ids,
+        "sql_hashes": {sid: (parsed_by_sid.get(sid) or {}).get("sql_hash")
+                       for sid in ids},
         "fact_id": plan_fact.get("fact_id"), "answers": answers,
         "actions": actions, "questions": questions,
     }
     plan_id = hashlib.sha256(json.dumps(
         payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:32]
+    table_roles = {}
+    for table in analysis.get("tables") or []:
+        key = "%s.%s" % (_s(table.get("schema")), _s(table.get("table")))
+        table_roles[key] = {"role": table.get("role"),
+                            "role_source": table.get("role_source"),
+                            "fact_role": table.get("fact_role")}
+    joins = []
+    for parsed in parsed_by_sid.values():
+        joins.extend(parsed.get("joins") or [])
     return {
-        "ok": ok, "scenario_id": scenario_id,
-        "scenario": {"name": scenario.get("name"),
-                     "service_id": scenario.get("service_id"),
-                     "service_name": scenario.get("service_name"),
-                     "database_type": scenario.get("database_type"),
-                     "source_sql": scenario.get("source_sql")},
-        "preflight": checks, "blocking": blocking,
-        "sql": {"hash": parsed.get("sql_hash"),
-                "unsupported": parsed.get("unsupported"),
-                "tables": analysis["tables"],
-                "joins": parsed.get("joins") or []},
+        "ok": ok, "scenario_id": ids[0], "scenario_ids": ids,
+        "scenario": {"name": primary_scenario.get("name"),
+                     "service_id": primary_scenario.get("service_id"),
+                     "service_name": primary_scenario.get("service_name"),
+                     "database_type": primary_scenario.get("database_type"),
+                     "source_sql": primary_scenario.get("source_sql")},
+        "scenarios": [{"scenario_id": sid,
+                       "name": scenarios[sid].get("name"),
+                       "service_id": scenarios[sid].get("service_id"),
+                       "sql_hash": (parsed_by_sid.get(sid) or {}).get("sql_hash")}
+                      for sid in ids],
+        "preflight": (checks_list[0] if len(ids) == 1
+                      else {"ok": not blocking, "scenarios": checks_list}),
+        "blocking": blocking,
+        "sql": {"hash": (parsed_by_sid.get(ids[0]) or {}).get("sql_hash"),
+                "hashes": {sid: (parsed_by_sid.get(sid) or {}).get("sql_hash")
+                           for sid in ids},
+                "unsupported": [p.get("unsupported") for p in parsed_by_sid.values()
+                                if not p.get("ok")],
+                "tables": analysis["tables"], "joins": joins},
+        "table_roles": table_roles,
         "target_fact": ({"fact_id": target.get("fact_id"),
                          "code": target.get("code"),
                          "name": target.get("name"),
@@ -1369,49 +2345,107 @@ def _plan_core(scenario_id: str, fact_id: str = "", answers: dict | None = None,
         "questions": questions, "ready_to_apply": ready,
         "plan": plan_fact, "actions": actions,
         "warnings": analysis.get("warnings") or [],
+        "ignored_answers": ignored_answers, "services": services,
         "plan_id": plan_id,
-        "hint": ("有中文含义/枚举值/事实选择问题；先向用户确认，不要猜。"
+        "hint": ("有中文含义/枚举值/指标口径/事实选择问题；先向用户确认，不要猜。"
                  if questions else
                  ("语义层已完整；可先 dry_run 预览 diff，再 confirm=true apply。"
-                  if ready else "前置条件未通过；先修复场景/服务/绑定，不要继续写库。")),
+                  if ready else "前置条件未通过；先修复 blocking 项，不要继续写库。")),
     }
 
 
 def scenario_semantic_plan(scenario_id: str = "", fact_id: str = "",
                            answers: dict | None = None,
-                           mapping_service_id: str = "") -> dict:
-    """只读计划：SQL 表/列 → 现有语义层差异 + 确认问题 + 待执行动作。"""
-    if not _s(scenario_id).strip():
+                           mapping_service_id: str = "",
+                           scenario_ids: list | None = None,
+                           fact_table: Any = None,
+                           dimension_tables: Any = None) -> dict:
+    """只读计划：SQL 表/列 → 现有语义层差异 + 确认问题 + 待执行动作。
+
+    `scenario_ids` 批量时一次合并分析、一个 plan_id；`scenario_id` 保持向后兼容。
+    """
+    if not _scenario_id_list(scenario_id, scenario_ids):
         return {"ok": False, "error": "invalid_argument",
-                "hint": "必须提供 scenario_id"}
-    return _plan_core(scenario_id, fact_id, answers, mapping_service_id)
+                "hint": "必须提供 scenario_id 或 scenario_ids"}
+    return _plan_core(scenario_id, fact_id, answers, mapping_service_id,
+                      scenario_ids, fact_table, dimension_tables)
 
 
 def scenario_semantic_validate(scenario_id: str = "",
-                               mapping_service_id: str = "") -> dict:
-    """只读前置校验：场景 active、service active、来源事实有 active binding、SQL 可解析。"""
-    scenario = _load_scenario(_s(scenario_id).strip())
-    if not scenario:
-        return {"ok": False, "error": "scenario_not_found",
-                "scenario_id": scenario_id}
-    scenario_facts = _scenario_facts(_s(scenario_id))
-    checks, blocking = _preflight(scenario, scenario_facts, mapping_service_id)
-    parsed = ke_semantic_sql.parse_sql(_s(scenario.get("source_sql")))
+                               mapping_service_id: str = "",
+                               scenario_ids: list | None = None,
+                               fact_table: Any = None,
+                               dimension_tables: Any = None) -> dict:
+    """只读前置校验：场景 active、service active、SQL 可解析。
+
+    缺失 binding 不再阻断：返回 `binding_actions[].action=create`，由 plan/apply 补齐。
+    """
+    ids = _scenario_id_list(scenario_id, scenario_ids)
+    if not ids:
+        return {"ok": False, "error": "invalid_argument",
+                "hint": "必须提供 scenario_id 或 scenario_ids"}
     catalog = _load_catalog()
-    analysis = _analyze(parsed, catalog) if parsed.get("ok") else {"tables": []}
+    results, blocking = [], []
+    for sid in ids:
+        scenario = _load_scenario(sid)
+        if not scenario:
+            item = {"ok": False, "scenario_id": sid,
+                    "error": "scenario_not_found",
+                    "preflight": {}, "blocking": [{"kind": "scenario_not_found"}],
+                    "sql_ok": False, "unsupported": [], "tables": [],
+                    "facts": [], "binding_actions": []}
+            results.append(item)
+            blocking.append({"kind": "scenario_not_found", "scenario_id": sid})
+            continue
+        facts = _scenario_facts(sid)
+        checks, part_blocking = _preflight(scenario, facts, mapping_service_id)
+        parsed = ke_semantic_sql.parse_sql(_s(scenario.get("source_sql")))
+        analysis = (_analyze(parsed, catalog, fact_table=fact_table,
+                             dimension_tables=dimension_tables, scenario_id=sid)
+                    if parsed.get("ok") else {"tables": []})
+        item = {
+            "ok": not part_blocking and bool(parsed.get("ok")),
+            "scenario_id": sid, "preflight": checks,
+            "blocking": part_blocking, "sql_ok": bool(parsed.get("ok")),
+            "unsupported": parsed.get("unsupported") or [],
+            "tables": analysis.get("tables") or [],
+            "binding_actions": checks.get("binding_actions") or [],
+            "service": {"service_id": scenario.get("service_id"),
+                        "service_name": scenario.get("service_name"),
+                        "database_type": scenario.get("database_type"),
+                        "status": scenario.get("service_status")},
+            "facts": facts,
+        }
+        results.append(item)
+        for entry in part_blocking:
+            entry = dict(entry)
+            if len(ids) > 1:
+                entry.setdefault("scenario_id", sid)
+            blocking.append(entry)
+    if len(ids) == 1:
+        out = dict(results[0], scenario_ids=ids)
+        out["hint"] = ("前置校验通过；下一步用绑定 MCP 服务执行场景 SQL，"
+                       "再调用 scenario_semantic_plan") if out["ok"] \
+            else "前置校验未通过；先修复 blocking 项，不要继续提取语义层"
+        return out
+    tables, seen = [], set()
+    for item in results:
+        for table in item.get("tables") or []:
+            key = tuple(table.get("table_key") or [])
+            if key not in seen:
+                seen.add(key)
+                tables.append(table)
     return {
-        "ok": not blocking and bool(parsed.get("ok")),
-        "scenario_id": _s(scenario_id), "preflight": checks,
-        "blocking": blocking, "sql_ok": bool(parsed.get("ok")),
-        "unsupported": parsed.get("unsupported") or [],
-        "tables": analysis.get("tables") or [],
-        "service": {"service_id": scenario.get("service_id"),
-                    "service_name": scenario.get("service_name"),
-                    "database_type": scenario.get("database_type"),
-                    "status": scenario.get("service_status")},
-        "facts": scenario_facts,
-        "hint": ("前置校验通过；下一步用绑定 MCP 服务执行场景 SQL，"
-                 "再调用 scenario_semantic_plan") if not blocking
+        "ok": all(item["ok"] for item in results),
+        "scenario_id": ids[0], "scenario_ids": ids,
+        "blocking": blocking, "sql_ok": all(item["sql_ok"] for item in results),
+        "unsupported": [x for item in results for x in item.get("unsupported") or []],
+        "tables": tables,
+        "binding_actions": [x for item in results
+                            for x in item.get("binding_actions") or []],
+        "scenarios": results,
+        "hint": ("前置校验通过；下一步执行各场景 SQL 后调用一次批量 "
+                 "scenario_semantic_plan(scenario_ids=[...])") if not blocking
         else "前置校验未通过；先修复 blocking 项，不要继续提取语义层",
     }
 
@@ -1455,25 +2489,25 @@ def _action_sql(action: dict) -> str:
     if kind == "fact_table":
         return (
             "INSERT INTO analytics.fact_table "
-            "(fact_id, table_id, source_schema, source_table, is_primary, "
+            "(fact_id, table_id, source_schema, source_table, role, "
             " grain_keys, sort_order, status) VALUES "
             "(%s, %s, %s, %s, %s, %s, %d, 'active') "
             "ON CONFLICT (fact_id, table_id) DO UPDATE SET "
             "source_schema=EXCLUDED.source_schema, "
             "source_table=EXCLUDED.source_table, "
-            "is_primary=EXCLUDED.is_primary, grain_keys=EXCLUDED.grain_keys, "
+            "role=EXCLUDED.role, grain_keys=EXCLUDED.grain_keys, "
             "sort_order=EXCLUDED.sort_order, status=EXCLUDED.status;"
             % (_lit(data.get("fact_id")), _lit(data.get("table_id")),
                _lit(data.get("source_schema")), _lit(data.get("source_table")),
-               "true" if data.get("is_primary") else "false",
+               _lit(_table_role(data)),
                _jsonb(data.get("grain_keys") or []),
                int(data.get("sort_order") or 0)))
     if kind == "binding":
         return (
             "INSERT INTO analytics.binding "
             "(binding_id, object_type, object_id, service_id, binding_type, "
-            " tool_name, status, metadata_hash) VALUES "
-            "(%s, 'fact', %s, %s, %s, %s, 'active', '{}'::jsonb) "
+            " tool_name, status) VALUES "
+            "(%s, 'fact', %s, %s, %s, %s, 'active') "
             "ON CONFLICT (binding_id) DO UPDATE SET "
             "object_type=EXCLUDED.object_type, object_id=EXCLUDED.object_id, "
             "service_id=EXCLUDED.service_id, binding_type=EXCLUDED.binding_type, "
@@ -1483,62 +2517,89 @@ def _action_sql(action: dict) -> str:
                _lit(data.get("binding_type") or "self_service"),
                _lit(data.get("tool_name"))))
     if kind == "base_metric":
+        measure_field = (_lit(data.get("measure_field_id"))
+                         if _s(data.get("measure_field_id")) else "NULL")
         return (
             "INSERT INTO analytics.base_metric "
             "(metric_id, fact_id, code, name, description, data_type, unit, "
-            " aggregation, additivity, filter_expression, format, sort_order, status) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, 'active') "
+            " aggregation, additivity, additivity_scope, measure_field_id, "
+            " measure_expression, filter_expression, filter_description, "
+            " metric_grain, synonyms, sort_order, status) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+            "        %s, %s, %s, %s, %s, %d, 'active') "
             "ON CONFLICT (metric_id) DO UPDATE SET fact_id=EXCLUDED.fact_id, "
             "code=EXCLUDED.code, name=EXCLUDED.name, "
             "description=EXCLUDED.description, data_type=EXCLUDED.data_type, "
             "unit=EXCLUDED.unit, aggregation=EXCLUDED.aggregation, "
             "additivity=EXCLUDED.additivity, "
+            "additivity_scope=EXCLUDED.additivity_scope, "
+            "measure_field_id=EXCLUDED.measure_field_id, "
+            "measure_expression=EXCLUDED.measure_expression, "
             "filter_expression=EXCLUDED.filter_expression, "
-            "format=EXCLUDED.format, sort_order=EXCLUDED.sort_order, "
+            "filter_description=EXCLUDED.filter_description, "
+            "metric_grain=EXCLUDED.metric_grain, "
+            "synonyms=EXCLUDED.synonyms, "
+            "sort_order=EXCLUDED.sort_order, "
             "status=EXCLUDED.status;"
             % (_lit(data.get("metric_id")), _lit(data.get("fact_id")),
                _lit(data.get("code")), _lit(data.get("name")),
                _lit(data.get("description")), _lit(data.get("data_type")),
                _lit(data.get("unit")), _lit(data.get("aggregation")),
                _lit(data.get("additivity") or "additive"),
-               _lit(data.get("filter_expression")), _lit(data.get("format")),
+               _jsonb(data.get("additivity_scope") or {}),
+               measure_field,
+               _lit(data.get("measure_expression")),
+               _lit(data.get("filter_expression")),
+               _lit(data.get("filter_description")),
+               _lit(data.get("metric_grain")),
+               _jsonb(data.get("synonyms") or []),
                int(data.get("sort_order") or 0)))
     if kind == "derived_metric":
         return (
             "INSERT INTO analytics.derived_metric "
             "(metric_id, fact_id, code, name, description, expression_language, "
-            " expression, unit, format, dependencies, sort_order, status) "
+            " expression, unit, metric_grain, synonyms, sort_order, status) "
             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, 'active') "
             "ON CONFLICT (metric_id) DO UPDATE SET fact_id=EXCLUDED.fact_id, "
             "code=EXCLUDED.code, name=EXCLUDED.name, "
             "description=EXCLUDED.description, "
             "expression_language=EXCLUDED.expression_language, "
             "expression=EXCLUDED.expression, unit=EXCLUDED.unit, "
-            "format=EXCLUDED.format, dependencies=EXCLUDED.dependencies, "
+            "metric_grain=EXCLUDED.metric_grain, "
+            "synonyms=EXCLUDED.synonyms, "
             "sort_order=EXCLUDED.sort_order, status=EXCLUDED.status;"
             % (_lit(data.get("metric_id")), _lit(data.get("fact_id")),
                _lit(data.get("code")), _lit(data.get("name")),
                _lit(data.get("description")),
                _lit(data.get("expression_language") or "pseudo"),
                _lit(data.get("expression")), _lit(data.get("unit")),
-               _lit(data.get("format")),
-               _jsonb(data.get("dependencies") or []),
+               _lit(data.get("metric_grain")),
+               _jsonb(data.get("synonyms") or []),
                int(data.get("sort_order") or 0)))
     if kind == "fact_field":
         return (
             "INSERT INTO analytics.fact_field "
             "(field_id, fact_id, code, name, description, data_type, role, "
+            " semantic_role, unit, synonyms, is_nullable, value_domain, "
             " is_enum, sort_order, status) VALUES "
-            "(%s, %s, %s, %s, %s, %s, %s, %s, %d, 'active') "
+            "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, 'active') "
             "ON CONFLICT (field_id) DO UPDATE SET fact_id=EXCLUDED.fact_id, "
             "code=EXCLUDED.code, name=EXCLUDED.name, "
             "description=EXCLUDED.description, data_type=EXCLUDED.data_type, "
-            "role=EXCLUDED.role, is_enum=EXCLUDED.is_enum, "
+            "role=EXCLUDED.role, semantic_role=EXCLUDED.semantic_role, "
+            "unit=EXCLUDED.unit, synonyms=EXCLUDED.synonyms, "
+            "is_nullable=EXCLUDED.is_nullable, "
+            "value_domain=EXCLUDED.value_domain, is_enum=EXCLUDED.is_enum, "
             "sort_order=EXCLUDED.sort_order, status=EXCLUDED.status;"
             % (_lit(data.get("field_id")), _lit(data.get("fact_id")),
                _lit(data.get("code")), _lit(data.get("name")),
                _lit(data.get("description")), _lit(data.get("data_type")),
                _lit(data.get("role") or "display"),
+               _lit(data.get("semantic_role") or "descriptive"),
+               _lit(data.get("unit")),
+               _jsonb(data.get("synonyms") or []),
+               "true" if data.get("is_nullable", True) else "false",
+               _lit(data.get("value_domain")),
                "true" if data.get("is_enum") else "false",
                int(data.get("sort_order") or 0)))
     if kind == "field_mapping":
@@ -1546,15 +2607,15 @@ def _action_sql(action: dict) -> str:
             "INSERT INTO analytics.field_mapping "
             "(mapping_id, binding_id, semantic_kind, semantic_id, source_type, "
             " source_schema, source_table, source_column, data_type, aggregation, "
-            " expression, sort_order, note, status) VALUES "
-            "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, 'active') "
+            " expression, sort_order, status) VALUES "
+            "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, 'active') "
             "ON CONFLICT (binding_id, semantic_kind, semantic_id) DO UPDATE SET "
             "source_type=EXCLUDED.source_type, "
             "source_schema=EXCLUDED.source_schema, "
             "source_table=EXCLUDED.source_table, "
             "source_column=EXCLUDED.source_column, data_type=EXCLUDED.data_type, "
             "aggregation=EXCLUDED.aggregation, expression=EXCLUDED.expression, "
-            "sort_order=EXCLUDED.sort_order, note=EXCLUDED.note, "
+            "sort_order=EXCLUDED.sort_order, "
             "status=EXCLUDED.status;"
             % (_lit(data.get("mapping_id")), _lit(data.get("binding_id")),
                _lit(data.get("semantic_kind")), _lit(data.get("semantic_id")),
@@ -1562,28 +2623,27 @@ def _action_sql(action: dict) -> str:
                _lit(data.get("source_schema")), _lit(data.get("source_table")),
                _lit(data.get("source_column")), _lit(data.get("data_type")),
                _lit(data.get("aggregation")), _lit(data.get("expression")),
-               int(data.get("sort_order") or 0), _lit(data.get("note"))))
+               int(data.get("sort_order") or 0)))
     if kind == "enum_mapping":
         return (
             "INSERT INTO analytics.enum_mapping "
             "(enum_id, binding_id, semantic_kind, semantic_id, semantic_value, "
             " semantic_label, source_schema, source_table, source_column, "
-            " physical_value, physical_label, status) VALUES "
-            "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'active') "
+            " physical_value, status) VALUES "
+            "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'active') "
             "ON CONFLICT (binding_id, semantic_kind, semantic_id, semantic_value) "
             "DO UPDATE SET semantic_label=EXCLUDED.semantic_label, "
             "source_schema=EXCLUDED.source_schema, "
             "source_table=EXCLUDED.source_table, "
             "source_column=EXCLUDED.source_column, "
-            "physical_value=EXCLUDED.physical_value, "
-            "physical_label=EXCLUDED.physical_label, status=EXCLUDED.status;"
+            "physical_value=EXCLUDED.physical_value, status=EXCLUDED.status;"
             % (_lit(data.get("enum_id")), _lit(data.get("binding_id")),
                _lit(data.get("semantic_kind")), _lit(data.get("semantic_id")),
                _lit(data.get("semantic_value")),
                _lit(data.get("semantic_label")),
                _lit(data.get("source_schema")), _lit(data.get("source_table")),
-               _lit(data.get("source_column")), _lit(data.get("physical_value")),
-               _lit(data.get("physical_label"))))
+               _lit(data.get("source_column")),
+               _lit(data.get("physical_value"))))
     if kind == "fact_dimension":
         return (
             "INSERT INTO analytics.fact_dimension "
@@ -1618,19 +2678,24 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
                             plan_id: str = "", confirm: bool = False,
                             dry_run: bool = True,
                             mapping_service_id: str = "",
-                            session_no: str = "") -> dict:
+                            session_no: str = "",
+                            scenario_ids: list | None = None,
+                            fact_table: Any = None,
+                            dimension_tables: Any = None) -> dict:
     """确认后写入语义层（唯一写入口）。
 
     必须满足：`confirm=true` + 传入 plan 的 `plan_id` + `dry_run=false`。
-    只写 analytics 配置表；写后同步页面/图关系并重新校验。
+    `scenario_ids` 批量时一次事务写全部动作、一个 plan_id；只同步相关服务页。
     """
     if not _write_enabled():
         return {"ok": False, "error": "analytics_write_disabled",
                 "hint": "设置 BODHI_ANALYTICS_WRITE=1 后才允许写语义层"}
-    if not _s(scenario_id).strip() or not _s(plan_id).strip():
+    ids = _scenario_id_list(scenario_id, scenario_ids)
+    if not ids or not _s(plan_id).strip():
         return {"ok": False, "error": "invalid_argument",
-                "hint": "scenario_id 与 plan_id 必填；先调用 scenario_semantic_plan"}
-    plan = _plan_core(scenario_id, fact_id, answers, mapping_service_id)
+                "hint": "scenario_id/scenario_ids 与 plan_id 必填；先调用 scenario_semantic_plan"}
+    plan = _plan_core(scenario_id, fact_id, answers, mapping_service_id,
+                      ids, fact_table, dimension_tables)
     if not plan.get("ok"):
         return {"ok": False, "error": "plan_blocked",
                 "blocking": plan.get("blocking"),
@@ -1679,16 +2744,19 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
                 "plan_id": plan.get("plan_id"), "detail": str(exc)[:500]}
     fact = plan.get("plan") or {}
     target_fact = _s(fact.get("fact_id"))
-    service_id = _s((plan.get("scenario") or {}).get("service_id"))
+    scenario_list = [x for x in (plan.get("scenario_ids") or ids) if _s(x)]
+    primary_service = _s((plan.get("scenario") or {}).get("service_id"))
+    services = [_s(x) for x in plan.get("services") or [] if _s(x)]
     dimension_ids = [
         _s(d.get("dimension_id")) for d in fact.get("fact_dimensions") or []
         if _s(d.get("dimension_id"))]
     affected = {
         "fact": [target_fact] if target_fact else [],
         "dimension": dimension_ids,
-        "scenario": [scenario_id],
-        "service": [],
+        "scenario": scenario_list,
     }
+    if services:
+        affected["service"] = services
     try:
         pages_raw = ke_analytics.sync_pages_affected(
             kb_id, affected, dry_run=False)
@@ -1699,25 +2767,38 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
     except Exception as exc:  # noqa: BLE001
         pages = {"error": str(exc)[:400]}
     try:
-        mapping = ke_analytics.mapping_lookup("fact", target_fact, service_id)
-        scenario_check = ke_analytics.scenario_lookup(scenario_id=scenario_id)
+        mapping = ke_analytics.mapping_lookup("fact", target_fact, primary_service)
     except Exception as exc:  # noqa: BLE001
         mapping = {"ok": False, "error": str(exc)[:300]}
-        scenario_check = {"ok": False, "error": str(exc)[:300]}
-    after = _plan_core(scenario_id, fact_id, answers, mapping_service_id)
+    scenario_checks = []
+    for sid in scenario_list:
+        try:
+            scenario_checks.append(ke_analytics.scenario_lookup(scenario_id=sid))
+        except Exception as exc:  # noqa: BLE001
+            scenario_checks.append({"ok": False, "error": str(exc)[:300]})
+    scenario_block = {
+        "ok": bool(scenario_checks) and all(x.get("ok") for x in scenario_checks),
+        "count": sum(int(x.get("count") or 0) for x in scenario_checks),
+        "error": next((x.get("error") for x in scenario_checks if x.get("error")), None),
+    }
+    if len(scenario_list) > 1:
+        scenario_block["scenarios"] = [
+            {"scenario_id": sid, "ok": check.get("ok"),
+             "count": check.get("count"), "error": check.get("error")}
+            for sid, check in zip(scenario_list, scenario_checks)]
+    after = _plan_core(scenario_id, fact_id, answers, mapping_service_id,
+                       ids, fact_table, dimension_tables)
     return {
         "ok": True, "applied": True, "dry_run": False,
         "plan_id": plan.get("plan_id"), "summary": summary,
-        "fact_id": target_fact,
+        "fact_id": target_fact, "scenario_ids": scenario_list,
         "pages": pages,
         "validation": {
             "mapping": {"ok": mapping.get("ok"),
                         "status": mapping.get("status"),
                         "fact_tables": mapping.get("fact_tables"),
                         "mapping_error": mapping.get("mapping_error")},
-            "scenario": {"ok": scenario_check.get("ok"),
-                         "count": scenario_check.get("count"),
-                         "error": scenario_check.get("error")},
+            "scenario": scenario_block,
             "remaining_actions": len(after.get("actions") or []),
             "converged": not (after.get("actions") or []),
         },

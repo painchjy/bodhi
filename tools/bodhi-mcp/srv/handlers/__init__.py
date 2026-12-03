@@ -37,7 +37,7 @@ KB_SCOPED_WRITE = {
     "audit_plan", "audit_purge", "kb_import", "retag_preview", "retag_apply",
     "retag_rollback", "import_probe", "import_plan", "import_apply", "import_state",
     "import_refresh", "page_attributes_set", "clean_alias_noise", "ext_doc_push",
-    "scenario_semantic_apply",
+    "scenario_save", "scenario_semantic_apply", "metric_trace_apply",
 }
 KB_SCOPED_TOOLS = KB_SCOPED_READ | KB_SCOPED_WRITE
 
@@ -126,4 +126,5 @@ from srv.handlers import media as _media  # noqa: E402,F401
 from srv.handlers import ext_docs as _ext_docs  # noqa: E402,F401
 # 2026-10-30：规则工程工具（ke_rule_check 体检）
 from srv.handlers import rules as _rules  # noqa: E402,F401
+from srv.handlers import trace as _trace  # noqa: E402,F401
 

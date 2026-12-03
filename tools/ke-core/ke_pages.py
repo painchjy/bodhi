@@ -1240,6 +1240,42 @@ def _contract_head(spec: dict) -> list[str]:
     return lines
 
 
+def render_extra_sections(spec: dict) -> list[str]:
+    """`extra_sections`：entity 页在属性段之后追加的**只读展示段**（不写数据属性）。
+
+    形状（宽松，便于投影类页面按需追加）：
+      `[{"title": "## 场景校验", "body": "..."}]`
+      `[{"title": "场景校验", "lines": ["- a", "- b"]}]`
+      `["## 即用 markdown"]`
+
+    约束：段标题只能是调用方给的展示内容，**不参与本体/属性校验**；正文仍以属性段为准。
+    """
+    out: list[str] = []
+    for sec in (spec.get("extra_sections") or []):
+        if isinstance(sec, str):
+            body = sec.strip()
+            title = ""
+        elif isinstance(sec, dict):
+            title = str(sec.get("title") or "").strip()
+            body = sec.get("body")
+            if body is None:
+                body = sec.get("content")
+            if body is None:
+                body = "\n".join(str(x) for x in (sec.get("lines") or []))
+            if isinstance(body, (list, tuple)):
+                body = "\n".join(str(x) for x in body)
+            body = str(body or "").strip()
+        else:
+            continue
+        if not body:
+            continue
+        if title:
+            heading = title if title.startswith("#") else "## %s" % title
+            out += [heading, ""]
+        out += [body, ""]
+    return out
+
+
 def render_entity_content(kb_id: str, spec: dict) -> str:
     """M-entity：由数据属性**自动生成**正文（首段=定义属性；属性段不重复该键）。"""
     attrs = dict(spec.get("attributes") or {})
@@ -1256,6 +1292,7 @@ def render_entity_content(kb_id: str, spec: dict) -> str:
     if first_text:
         lines += [first_text, ""]
     lines += render_attributes_section(spec["page_type"], attrs, skip_keys=[dkey] if first_text else [])
+    lines += render_extra_sections(spec)
     src = dict(spec.get("source") or {})
     lines += [EVIDENCE_SECTION, "",
               "- %s%s" % (src.get("source_text") or "（未提供逐字原文）",

@@ -1,6 +1,6 @@
 BEGIN;
-ALTER TABLE analytics.scenario ADD COLUMN IF NOT EXISTS semantic_json jsonb NOT NULL DEFAULT '{}'::jsonb;
-UPDATE analytics.scenario SET semantic_json = $json${
+ALTER TABLE analytics.scenario ADD COLUMN IF NOT EXISTS sql_semantics jsonb NOT NULL DEFAULT '{}'::jsonb;
+UPDATE analytics.scenario SET sql_semantics = $json${
   "version": 1,
   "answers": {
     "fact": {
@@ -548,7 +548,7 @@ UPDATE analytics.scenario SET semantic_json = $json${
     ]
   }
 }$json$::jsonb WHERE scenario_id = 'sc_semantic_agent_turn_full';
-UPDATE analytics.scenario SET semantic_json = $json${
+UPDATE analytics.scenario SET sql_semantics = $json${
   "version": 1,
   "answers": {
     "fact": {
