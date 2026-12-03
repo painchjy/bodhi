@@ -41,7 +41,7 @@
 
 | 步 | 动作 | 验收（不通过就别往下走）|
 |---|---|---|
-| **1** | 部署 02 运行时完整包（`bodhi2-02`）：解到 `/opt/bodhi2` 后 `sudo bash install.sh --components mcp,diag,admin --init-db` | `bodhi2-mcp` 8765、`bodhi2-agent-diag` 8771、`bodhi2-analytics-admin` 8781 全部 healthy；selfcheck 51 个工具 |
+| **1** | 部署 02 运行时完整包（`bodhi2-02`）：解到 `/opt/bodhi2` 后 `sudo bash install.sh --components mcp,diag,admin --init-db` | `bodhi2-mcp` 8765、`bodhi2-agent-diag` 8771、`bodhi2-analytics-admin` 8781 全部 healthy；selfcheck 55 个工具 |
 | **2** | 在 WeKnora 里注册 MCP 服务（UI 或 SQL）：`bodhi_ontology` → 8765；`agent_diag` → 8771；如需 DWS 分析，注册 `dsdf_mcp` → 8772 | 平台 → MCP 服务里能看到服务，工具可列出 |
 | **3** | 导入本体模型知识库（`bodhi2-03`：**TTL + 用户导出/导入**；不使用 seed）| 页数/类型符合你们的 TTL 版本 |
 | **4** | 建业务库 + 配 `wiki_config`（`KB-CONFIG.md` §3）| 上传一篇文档能出 wiki 页 |
@@ -113,7 +113,7 @@ vi config/common.env      # BODHI_DB_HOST=127.0.0.1 / 可达 IP；数据库口�
 
 | # | 检查 | 期望 |
 |---|---|---|
-| 1 | `selfcheck.py --url http://…:8765/mcp` | `tools/list OK（51 个）` + `skills()` 可列出 |
+| 1 | `selfcheck.py --url http://…:8765/mcp` | `tools/list OK（55 个）` + `skills()` 可列出 |
 | 2 | 智能体一轮只读任务 | `logs/mcp_calls_*.log` 有 `skills`/`audit_scan` 记录（模型侧工具数见 `AGENTS-SQL.md`） |
 | 3 | 本体模型库 | **178 页**（类 50 / 本体关系 83 / **数据属性 36** / 模块 6 / 轻量版 2 / 索引 1）；目录每模块下只有「数据属性」「本体关系」；`curl <mcp>/bodhi/ontology/models` 返回 5 个模型 |
 | 4 | 业务库上传+抽取 | 页面类型都在本体里，且**有溯源**（`source_refs` 非空 **或** 图上已挂 `bmm:sourceSession` 会话边）|

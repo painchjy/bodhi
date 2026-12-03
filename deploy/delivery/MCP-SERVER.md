@@ -2,12 +2,12 @@
 
 > 交付物：`bodhi2-02-mcp-server.tar.gz`（**包内就是「仓库根」**：`tools/ artifacts/ skills/ logs/` —— 不再套内层 tar，
 > 解包到 `/opt/bodhi2` 后用 systemd 启动；**零第三方 Python 依赖**：只用标准库 + `psql` 客户端）
-> 作用：给 WeKnora 提供 **51 个 MCP 工具（2026-11-23）**（领域建模分批 / 设计落库 / 巡检 / 技能目录 / 总览页 / 候选关联 / 任务回执 / **类型迁移两段式** / **跨库上下文映射·渲染·概念页写路径·权威副本治理** / **结构化数据批量建模（探表·计划·执行·刷新）** / **巡检一步硬删** / **文档评审（规则清单·图检索·参考规范·结论落页）** / **数据属性写口（`page_attributes_set`，方案 D）** / **多模态识别（`image_extract` 取文档内嵌图）** / **运维·图→正文重建（`rebuild_wiki_from_graph`）** / **运维·清别名噪音（`clean_alias_noise`）** / **运维·知识库导出/导入（`kb_export` + `kb_import`，含 PG+Neo4j 六项一致性比对）** …）
+> 作用：给 WeKnora 提供 **55 个 MCP 工具（2026-12-03）**（领域建模分批 / 设计落库 / 巡检 / 技能目录 / 总览页 / 候选关联 / 任务回执 / **类型迁移两段式** / **跨库上下文映射·渲染·概念页写路径·权威副本治理** / **结构化数据批量建模（探表·计划·执行·刷新）** / **巡检一步硬删** / **文档评审（规则清单·图检索·参考规范·结论落页）** / **数据属性写口（`page_attributes_set`，方案 D）** / **多模态识别（`image_extract` 取文档内嵌图）** / **运维·图→正文重建（`rebuild_wiki_from_graph`）** / **运维·清别名噪音（`clean_alias_noise`）** / **运维·知识库导出/导入（`kb_export` + `kb_import`，含 PG+Neo4j 六项一致性比对）** …）
 > 依赖：Python ≥ 3.10、`postgresql-client`（提供 `psql`）、可读 WeKnora 的 Postgres；Neo4j **可选**。
 >
 > **不需要 PyYAML**：技能的 front-matter 优先用 PyYAML 解析，取不到时走 `tools/ke-core/ke_yamlmini.py`
 > 的零依赖子集解析（我们逐键比对过，5 个技能结果一致）。**实测**：在只有 Python + psql 的干净镜像里
-> `selfcheck.py` 全绿（initialize / tools/list **51 个** / skills() **3 个**）。
+> `selfcheck.py` 全绿（initialize / tools/list **55 个** / skills() **3 个**）。
 
 ## 0. 02 包组件矩阵（2026-11-23）
 
@@ -230,11 +230,11 @@ sudo bash install.sh --components mcp,diag,admin --init-db
 ```
 
 安装器会：
-- 检查 `tools/ke-core/ke_db.py`、`tools/analytics-admin/server.py`、`tools/agent-diag/server.py`、51 个工具定义；
+- 检查 `tools/ke-core/ke_db.py`、`tools/analytics-admin/server.py`、`tools/agent-diag/server.py`、55 个工具定义；
 - 生成 `config/*.env`；改好 `config/common.env` 的 `BODHI_DB_HOST`（宿主机可达地址）后重跑；
 - 安装 `bodhi2-*.service` 到 `/etc/systemd/system` 并 `enable --now`；
 - 检查 8765/8771/8781 端口，避免旧容器/旧进程继续占用；
-- 自检 `selfcheck.py --expect-tools 51` 和 8771/8781 HTTP。
+- 自检 `selfcheck.py --expect-tools 55` 和 8771/8781 HTTP。
 
 启停：
 
@@ -276,8 +276,8 @@ bodhi2-analytics-admin.log / bodhi2-analytics-admin.err.log
 ```bash
 # 1) 进程/端口
 curl -s -o /dev/null -w 'bodhi/version %{http_code}\n' http://127.0.0.1:8765/bodhi/version
-# 2) MCP 协议（必须是 51 个工具）
-python3 /opt/bodhi2/selfcheck.py --url http://127.0.0.1:8765/mcp --expect-tools 51
+# 2) MCP 协议（必须是 55 个工具）
+python3 /opt/bodhi2/selfcheck.py --url http://127.0.0.1:8765/mcp --expect-tools 55
 # 3) 管理台 / diag
 curl -fsS http://127.0.0.1:8771/
 curl -fsS http://127.0.0.1:8781/ | head
@@ -287,11 +287,11 @@ curl -fsS http://127.0.0.1:8781/ | head
 
 ```text
 initialize  OK
-tools/list  OK（51 个）
+tools/list  OK（55 个）
 skills()    OK（3 个）
 ```
 
-旧文档里的 38/44 个工具是历史口径；r6 发布以 **51** 为准。
+旧文档里的 38/44 个工具是历史口径；r6 发布以 **55** 为准。
 
 ## 6. 在 WeKnora 里注册这个 MCP 服务
 

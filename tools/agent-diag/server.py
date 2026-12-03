@@ -82,6 +82,18 @@ def describe_table(table: str, schema: str = "diag", service_id: str = "") -> di
             "columns": rows, "count": len(rows)}
 
 
+def _strip_leading_sql_comments(sql: str) -> str:
+    """去掉 SQL 开头的 `--` / `/* */` 注释后再做只读校验（注释不参与执行判定）。"""
+    text = sql or ""
+    while True:
+        match = re.match(r"^\s*--[^\n]*(?:\n|$)", text)
+        if not match:
+            match = re.match(r"^\s*/\*.*?\*/", text, re.S)
+        if not match:
+            return text.lstrip()
+        text = text[match.end():]
+
+
 def run_select(sql: str, max_rows: int = 200, service_id: str = "") -> dict:
     svc = _active_service(service_id)
     text = str(sql or "").strip()
@@ -90,13 +102,14 @@ def run_select(sql: str, max_rows: int = 200, service_id: str = "") -> dict:
     if len(text) > 20000:
         raise ValueError("sql 过长（>20000 字符）")
     body = text[:-1].rstrip() if text.endswith(";") else text
-    if ";" in body:
+    validation = _strip_leading_sql_comments(body)
+    if ";" in validation:
         raise ValueError("只允许单条 SQL")
-    if not re.match(r"^(select|with)\b", body, re.I):
+    if not re.match(r"^(select|with)\b", validation, re.I):
         raise ValueError("只允许 SELECT / WITH 只读查询")
-    if _FORBIDDEN.search(body):
+    if _FORBIDDEN.search(validation):
         raise ValueError("检测到非只读关键字")
-    if re.search(r"\b(public|pg_catalog|information_schema)\s*\.", body, re.I):
+    if re.search(r"\b(public|pg_catalog|information_schema)\s*\.", validation, re.I):
         raise ValueError("只允许访问 analytics / diag 业务表")
     limit = max(1, min(int(max_rows or 200), 1000))
     wrapped = "SELECT * FROM (%s) AS _analytics_q LIMIT %d" % (body, limit + 1)

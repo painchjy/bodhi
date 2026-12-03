@@ -2,7 +2,7 @@
 """bodhi2 MCP 服务自检（只读）：握手 → tools/list → skills()。
 
 用法：
-    python3 selfcheck.py [--url http://127.0.0.1:8765/mcp] [--expect-tools 51]
+    python3 selfcheck.py [--url http://127.0.0.1:8765/mcp] [--expect-tools 55]
 
 只依赖标准库；不写任何数据。退出码：0 全通，1 有失败项。
 """
@@ -43,8 +43,8 @@ def rpc(url: str, method: str, params: dict | None, session: str = "", rpc_id: i
 def main() -> int:
     ap = argparse.ArgumentParser(description="bodhi2 MCP 自检（只读）")
     ap.add_argument("--url", default="http://127.0.0.1:8765/mcp")
-    ap.add_argument("--expect-tools", type=int, default=51,
-                    help="期望的工具个数（2026-11-23 实测 51）")
+    ap.add_argument("--expect-tools", type=int, default=55,
+                    help="期望的工具个数（2026-12-03 实测 55：含 metric_trace_*）")
 
     args = ap.parse_args()
     ok = True

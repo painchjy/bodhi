@@ -889,6 +889,106 @@
   ],
   "type": "object"
  },
+ "metric_trace_apply": {
+  "properties": {
+   "answers": {
+    "type": "object"
+   },
+   "confirm": {
+    "type": "boolean"
+   },
+   "detail_fact_id": {
+    "type": "string"
+   },
+   "dry_run": {
+    "type": "boolean"
+   },
+   "fact_id": {
+    "type": "string"
+   },
+   "kb_id": {
+    "type": "string"
+   },
+   "metric_code": {
+    "type": "string"
+   },
+   "metric_id": {
+    "type": "string"
+   },
+   "plan_id": {
+    "type": "string"
+   },
+   "relation_id": {
+    "type": "string"
+   },
+   "scenario_ids": {
+    "items": {
+     "type": "string"
+    },
+    "type": "array"
+   },
+   "session_no": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "kb_id",
+   "plan_id",
+   "confirm",
+   "fact_id"
+  ],
+  "type": "object"
+ },
+ "metric_trace_lookup": {
+  "properties": {
+   "fact_id": {
+    "type": "string"
+   },
+   "metric_code": {
+    "type": "string"
+   },
+   "metric_id": {
+    "type": "string"
+   }
+  },
+  "type": "object"
+ },
+ "metric_trace_plan": {
+  "properties": {
+   "answers": {
+    "description": "relation{join_keys,cardinality,relation_type}、derived_operands[{metric,operand,role,ordinal}]、traces{指标:{detail_field,aggregation_expression}}",
+    "type": "object"
+   },
+   "detail_fact_id": {
+    "description": "明细事实 ID；也可在 answers.relation.to_fact_id 给",
+    "type": "string"
+   },
+   "fact_id": {
+    "description": "指标事实 ID",
+    "type": "string"
+   },
+   "metric_code": {
+    "description": "指标 code，可空；空时按 fact_id 取全部指标",
+    "type": "string"
+   },
+   "metric_id": {
+    "type": "string"
+   },
+   "relation_id": {
+    "type": "string"
+   },
+   "scenario_ids": {
+    "items": {
+     "type": "string"
+    },
+    "type": "array"
+   }
+  },
+  "required": [
+   "fact_id"
+  ],
+  "type": "object"
+ },
  "migrate_article_body": {
   "properties": {
    "dry_run": {
@@ -1234,8 +1334,103 @@
   },
   "type": "object"
  },
+ "scenario_save": {
+  "additionalProperties": false,
+  "properties": {
+   "confirm": {
+    "description": "写库必须 true：用户已确认预览",
+    "type": "boolean"
+   },
+   "description": {
+    "description": "可选：场景说明",
+    "type": "string"
+   },
+   "dry_run": {
+    "description": "默认 true：只校验 + 预览，不写库",
+    "type": "boolean"
+   },
+   "fact_id": {
+    "description": "可选：已有事实 ID",
+    "type": "string"
+   },
+   "fact_name": {
+    "description": "可选：新建事实的中文名",
+    "type": "string"
+   },
+   "fact_table": {
+    "description": "可选事实表：'schema.table' 或 {schema,table,table_id,role,grain_keys}（可列表）；不传则按 SQL FROM 推断",
+    "type": [
+     "string",
+     "object",
+     "array"
+    ]
+   },
+   "grain": {
+    "description": "可选：事实粒度",
+    "type": "string"
+   },
+   "intent": {
+    "description": "场景目的/意图（可为空）",
+    "type": "string"
+   },
+   "kb_id": {
+    "description": "目标知识库 UUID",
+    "type": "string"
+   },
+   "max_rows": {
+    "description": "run_select 校验行数上限，默认 20",
+    "type": "integer"
+   },
+   "name": {
+    "description": "场景名称（update 时用于相似度）",
+    "type": "string"
+   },
+   "scenario_id": {
+    "description": "可选：显式目标场景 ID（ambiguous 时必须）",
+    "type": "string"
+   },
+   "service_id": {
+    "description": "analytics.mcp_service.service_id（二选一）",
+    "type": "string"
+   },
+   "service_name": {
+    "description": "analytics.mcp_service.service_name（与平台服务同名）",
+    "type": "string"
+   },
+   "session_no": {
+    "description": "可选：会话编号（库范围校验用）",
+    "type": "string"
+   },
+   "source_sql": {
+    "description": "单条只读 SELECT/WITH",
+    "type": "string"
+   },
+   "timeout": {
+    "description": "run_select 超时秒数，默认 30",
+    "type": "number"
+   }
+  },
+  "required": [
+   "kb_id",
+   "name",
+   "source_sql"
+  ],
+  "type": "object"
+ },
  "scenario_semantic_apply": {
   "additionalProperties": false,
+  "anyOf": [
+   {
+    "required": [
+     "scenario_id"
+    ]
+   },
+   {
+    "required": [
+     "scenario_ids"
+    ]
+   }
+  ],
   "properties": {
    "answers": {
     "description": "与 plan 相同的用户回答（中文名/枚举/事实名与粒度）",
@@ -1245,6 +1440,14 @@
     "description": "必须为 true：用户已确认 diff",
     "type": "boolean"
    },
+   "dimension_tables": {
+    "description": "维度表角色覆盖：schema.table 或 [{schema,table,role}]；不传则按 SQL JOIN 与已登记表推断",
+    "type": [
+     "string",
+     "array",
+     "object"
+    ]
+   },
    "dry_run": {
     "description": "默认 true：只回待写动作，不写库",
     "type": "boolean"
@@ -1252,6 +1455,14 @@
    "fact_id": {
     "description": "可选：目标事实 ID",
     "type": "string"
+   },
+   "fact_table": {
+    "description": "事实表角色覆盖：schema.table 或 [{schema,table,role,grain_keys}]；不传则按 SQL FROM/JOIN 与已登记表推断",
+    "type": [
+     "string",
+     "array",
+     "object"
+    ]
    },
    "kb_id": {
     "description": "同步知识页的目标库 UUID",
@@ -1266,8 +1477,15 @@
     "type": "string"
    },
    "scenario_id": {
-    "description": "标准取数场景 ID",
+    "description": "标准取数场景 ID（单场景）",
     "type": "string"
+   },
+   "scenario_ids": {
+    "description": "批量场景 ID；与 scenario_id 二选一，批量时一次 plan/apply",
+    "items": {
+     "type": "string"
+    },
+    "type": "array"
    },
    "session_no": {
     "description": "可选：会话编号（库范围校验用）",
@@ -1275,7 +1493,6 @@
    }
   },
   "required": [
-   "scenario_id",
    "kb_id",
    "plan_id",
    "confirm"
@@ -1284,44 +1501,108 @@
  },
  "scenario_semantic_plan": {
   "additionalProperties": false,
+  "anyOf": [
+   {
+    "required": [
+     "scenario_id"
+    ]
+   },
+   {
+    "required": [
+     "scenario_ids"
+    ]
+   }
+  ],
   "properties": {
    "answers": {
-    "description": "用户确认后的回答：labels{code:中文名}、enums{code:{true/false:标签}}、fact{name,grain,code}、fields{col:{data_type,role}}、metrics{code:{unit,data_type}}",
+    "description": "用户确认后的回答：labels{code:中文名}、enums{code:{true/false:标签}}、fact{name,grain,code}、fields{col:{data_type,role}}、metrics{code:{unit,data_type}}；批量时 answers.by_scenario{scenario_id:{...}} 覆盖全局",
     "type": "object"
+   },
+   "dimension_tables": {
+    "description": "维度表角色覆盖：schema.table 或 [{schema,table,role}]；不传则按 SQL JOIN 与已登记表推断",
+    "type": [
+     "string",
+     "array",
+     "object"
+    ]
    },
    "fact_id": {
     "description": "可选：目标事实 ID；不传则按来源事实/事实表自动判定",
     "type": "string"
    },
+   "fact_table": {
+    "description": "事实表角色覆盖：schema.table 或 [{schema,table,role,grain_keys}]；不传则按 SQL FROM/JOIN 与已登记表推断",
+    "type": [
+     "string",
+     "array",
+     "object"
+    ]
+   },
    "mapping_service_id": {
     "description": "可选：必须与场景绑定服务一致",
     "type": "string"
    },
    "scenario_id": {
-    "description": "标准取数场景 ID",
+    "description": "标准取数场景 ID（单场景）",
     "type": "string"
+   },
+   "scenario_ids": {
+    "description": "批量场景 ID；与 scenario_id 二选一，批量时一次 plan/apply",
+    "items": {
+     "type": "string"
+    },
+    "type": "array"
    }
   },
-  "required": [
-   "scenario_id"
-  ],
   "type": "object"
  },
  "scenario_semantic_validate": {
   "additionalProperties": false,
+  "anyOf": [
+   {
+    "required": [
+     "scenario_id"
+    ]
+   },
+   {
+    "required": [
+     "scenario_ids"
+    ]
+   }
+  ],
   "properties": {
+   "dimension_tables": {
+    "description": "维度表角色覆盖：schema.table 或 [{schema,table,role}]；不传则按 SQL JOIN 与已登记表推断",
+    "type": [
+     "string",
+     "array",
+     "object"
+    ]
+   },
+   "fact_table": {
+    "description": "事实表角色覆盖：schema.table 或 [{schema,table,role,grain_keys}]；不传则按 SQL FROM/JOIN 与已登记表推断",
+    "type": [
+     "string",
+     "array",
+     "object"
+    ]
+   },
    "mapping_service_id": {
     "description": "可选：必须与场景绑定服务一致",
     "type": "string"
    },
    "scenario_id": {
-    "description": "标准取数场景 ID",
+    "description": "标准取数场景 ID（单场景）",
     "type": "string"
+   },
+   "scenario_ids": {
+    "description": "批量场景 ID；与 scenario_id 二选一，批量时一次 plan/apply",
+    "items": {
+     "type": "string"
+    },
+    "type": "array"
    }
   },
-  "required": [
-   "scenario_id"
-  ],
   "type": "object"
  },
  "skills": {

@@ -395,9 +395,11 @@ def check_mcp_runtime(stage: pathlib.Path) -> dict:
     if missing:
         raise SystemExit("!! 02 包缺少运行时文件：%s" % "、".join(missing))
     schemas = d / "tools/bodhi-mcp/srv/schemas.py"
-    count = schemas.read_text(encoding="utf-8").count('"name"')
-    if count != 51:
-        raise SystemExit("!! 02 包工具定义应为 51，实际 %d；请检查是否打进了旧代码" % count)
+    text = schemas.read_text(encoding="utf-8")
+    # 只数顶层工具定义的 `"name": "<tool>"`（12 空格缩进）；属性名/required 里的 "name" 不算。
+    count = len(re.findall(r'^ {12}"name": "', text, re.M))
+    if count != 55:
+        raise SystemExit("!! 02 包工具定义应为 55，实际 %d；请检查是否打进了旧代码" % count)
     for unit in ("bodhi2-mcp.service", "bodhi2-agent-diag.service", "bodhi2-analytics-admin.service"):
         body = (d / unit).read_text(encoding="utf-8")
         if "WorkingDirectory=/opt/bodhi2" not in body:

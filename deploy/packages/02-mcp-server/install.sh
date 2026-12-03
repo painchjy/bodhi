@@ -93,12 +93,14 @@ for f in tools/bodhi-mcp/server.py tools/ke-core/ke_db.py tools/analytics-admin/
 done
 TOOL_COUNT="$("$PYTHON_BIN" - "$PREFIX/tools/bodhi-mcp/srv/schemas.py" <<'PY'
 import pathlib
+import re
 import sys
-print(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").count("\"name\""))
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+print(len(re.findall(r'^ {12}"name": "', text, re.M)))
 PY
 )"
-[ "$TOOL_COUNT" = 51 ] || fail "bodhi-mcp 工具定义应为 51，实际 $TOOL_COUNT；请用当前 r6 02 包重装，不要复用旧源码"
-echo "   共享 core、admin/diag server、51 个工具定义 OK"
+[ "$TOOL_COUNT" = 55 ] || fail "bodhi-mcp 工具定义应为 55，实际 $TOOL_COUNT；请用当前 r6 02 包重装，不要复用旧源码"
+echo "   共享 core、admin/diag server、55 个工具定义 OK"
 
 echo "== 4/6 安装 systemd unit"
 install -d -m 0755 /etc/systemd/system
@@ -143,7 +145,7 @@ if [ "$NO_START" = 0 ]; then
   done
   sleep 3
   if [[ ",$COMPONENTS," == *",mcp,"* ]]; then
-    "$PYTHON_BIN" "$PREFIX/selfcheck.py" --url http://127.0.0.1:8765/mcp --expect-tools 51 || { tail -n 40 "$PREFIX/logs/bodhi2-mcp.err.log" 2>/dev/null || true; exit 1; }
+    "$PYTHON_BIN" "$PREFIX/selfcheck.py" --url http://127.0.0.1:8765/mcp --expect-tools 55 || { tail -n 40 "$PREFIX/logs/bodhi2-mcp.err.log" 2>/dev/null || true; exit 1; }
   fi
   if [[ ",$COMPONENTS," == *",diag,"* ]]; then
     curl -fsS http://127.0.0.1:8771/ >/dev/null || { tail -n 40 "$PREFIX/logs/bodhi2-agent-diag.err.log" 2>/dev/null || true; exit 1; }

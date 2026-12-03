@@ -21,6 +21,7 @@ DIAG_SQL=(
 )
 ANALYTICS_SQL=(
   sql/analytics/001_schema.sql
+  sql/analytics/017_scenario_sql_semantics.sql
   sql/analytics/002_seed.sql
   sql/analytics/005_scenario_diag_seed.sql
   sql/analytics/006_diag_fact_mapping.sql
@@ -33,6 +34,9 @@ ANALYTICS_SQL=(
   sql/analytics/013_dimension_table.sql
   sql/analytics/014_semantic_test_scenarios.sql
   sql/analytics/015_golden_semantic_definitions.sql
+  sql/analytics/016_analytics_v15.sql
+  sql/analytics/018_metric_semantics.sql
+  sql/analytics/019_attribution.sql
 )
 
 run_sql() {
@@ -43,9 +47,31 @@ run_sql() {
     -v ON_ERROR_STOP=1 -f "$path"
 }
 
+db_query() {
+  PGPASSWORD="$BODHI_DB_PASSWORD" psql \
+    -h "$BODHI_DB_HOST" -p "$BODHI_DB_PORT" -U "$BODHI_DB_USER" -d "$BODHI_DB_NAME" \
+    -At -v ON_ERROR_STOP=1 -c "$1"
+}
+
+# 已有库升级：旧 v1.4 的 fact_table.is_primary 必须先由 016 迁成 role，
+# 否则新版 002 seed / 001 索引会先于 016 引用不存在的 role 列而失败。
+NEED_V15=0
+if [ "$COMPONENT" = "analytics" ] || [ "$COMPONENT" = "all" ]; then
+  NEED_V15="$(db_query "SELECT CASE WHEN EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='analytics' AND table_name='fact_table' AND column_name='is_primary') THEN 1 ELSE 0 END")"
+  if [ "$NEED_V15" = "1" ]; then
+    echo "== existing analytics v1.4 detected (fact_table.is_primary): apply 016 first"
+    run_sql sql/analytics/016_analytics_v15.sql
+  fi
+fi
+
 if [ "$COMPONENT" = "diag" ] || [ "$COMPONENT" = "all" ]; then
   for f in "${DIAG_SQL[@]}"; do run_sql "$f"; done
 fi
 if [ "$COMPONENT" = "analytics" ] || [ "$COMPONENT" = "all" ]; then
-  for f in "${ANALYTICS_SQL[@]}"; do run_sql "$f"; done
+  for f in "${ANALYTICS_SQL[@]}"; do
+    if [ "$NEED_V15" = "1" ] && [ "$f" = "sql/analytics/016_analytics_v15.sql" ]; then
+      continue
+    fi
+    run_sql "$f"
+  done
 fi

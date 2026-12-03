@@ -5,7 +5,7 @@
 1. 三个常驻服务由 systemd 启动，共享 /opt/bodhi2/tools/ke-core；
 2. 日志写入 /opt/bodhi2/logs/*.log；
 3. 02 安装不再依赖 Docker，init-db 不再借容器；
-4. 工具定义必须为 51 个；
+4. 工具定义必须为 55 个；
 5. 打包器不再把 Dockerfile/compose 放进 02 包。
 """
 import os
@@ -47,7 +47,7 @@ def test_installer_is_systemd_only():
     assert "systemctl" in body
     assert "docker build" not in body
     assert "docker compose" not in body
-    assert "--expect-tools 51" in body
+    assert "--expect-tools 55" in body
     assert "/opt/bodhi2/logs" in body
 
 
@@ -57,9 +57,9 @@ def test_init_db_does_not_fallback_to_docker():
     assert "command -v psql" in body
 
 
-def test_selfcheck_expects_51_tools():
+def test_selfcheck_expects_55_tools():
     body = _read("selfcheck.py")
-    assert "--expect-tools" in body and "default=51" in body
+    assert "--expect-tools" in body and "default=55" in body
 
 
 def test_packager_excludes_docker_files_and_checks_runtime():
@@ -74,6 +74,6 @@ def test_packager_excludes_docker_files_and_checks_runtime():
 if __name__ == "__main__":
     for fn in (test_runtime_files_are_shared, test_units_point_to_opt_and_log_dir,
                test_installer_is_systemd_only, test_init_db_does_not_fallback_to_docker,
-               test_selfcheck_expects_51_tools, test_packager_excludes_docker_files_and_checks_runtime):
+               test_selfcheck_expects_55_tools, test_packager_excludes_docker_files_and_checks_runtime):
         fn()
     print("delivery systemd checks OK")
