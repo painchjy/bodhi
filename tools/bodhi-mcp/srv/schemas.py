@@ -154,8 +154,9 @@ TOOL_SCHEMAS = [
         {
             "name": "scenario_semantic_validate",
             "description": ("标准取数场景 → 语义层的**只读前置校验**：场景 active、绑定的 MCP 服务 active、"
-                            "SQL 可解析。**不执行 SQL**；"
-                            "SQL 执行必须由绑定的只读 MCP 服务完成（service_id 用场景绑定值）。"
+                            "SQL 可解析。**不执行 SQL**（返回 sql_executed=false/requires_run_select=true）；"
+                            "必须再用绑定的只读 MCP 服务 run_select 实际执行（service_id 用场景绑定值），"
+                            "失败即停。"
                             "缺失 binding 不再阻断：返回 `binding_actions[].action=create`，"
                             "由 plan/apply 补齐。`scenario_id` 单场景与 `scenario_ids` 批量二选一；"
                             "`fact_table` / `dimension_tables` 可覆盖表角色。"),
@@ -182,9 +183,11 @@ TOOL_SCHEMAS = [
             "name": "scenario_semantic_plan",
             "description": ("标准取数场景 → 语义层的**只读差异计划**：扫描场景 SQL 的表/列/聚合/过滤/分组，"
                             "和现有 Fact 的基础指标、派生指标、非指标字段、维度链接、物理映射比对，"
-                            "列出 missing 与需要用户确认的**中文含义/枚举值/事实选择**问题。"
-                            "支持 `scenario_ids` 批量：合并分析、只出一个 plan_id、一次 apply。"
-                            "`ready_to_apply=false` 时必须先向用户确认，不得猜字段名或枚举标签。"
+                            "列出 missing 与 questions。questions.blocking=true 才阻断"
+                            "（事实选择/建事实/指标口径冲突等）；缺中文名/枚举只是可选补充，"
+                            "用 SQL alias/列名/物理值兜底，不阻断。支持 `scenario_ids` 批量："
+                            "合并分析、只出一个 plan_id、一次 apply。返回 plan_answers/plan_inputs/"
+                            "answers_digest 等审计信息；plan_id 是有效写计划指纹，不是 answers 哈希。"
                             "本工具不写库、不执行 SQL。"),
             "inputSchema": {"type": "object", "properties": {
                 "scenario_id": {"type": "string", "description": "标准取数场景 ID（单场景）"},
@@ -194,11 +197,13 @@ TOOL_SCHEMAS = [
                 "fact_id": {"type": "string",
                             "description": "可选：目标事实 ID；不传则按来源事实/事实表自动判定"},
                 "answers": {"type": "object",
-                            "description": ("用户确认后的回答：labels{code:中文名}、"
+                            "description": ("可选补充，不是完整配置：SQL 提不出的语义才填。"
+                                            "labels{code:中文名}（仅 SQL alias/field_comments 缺失时）、"
                                             "enums{code:{true/false:标签}}、"
-                                            "fact{name,grain,code}、fields{col:{data_type,role}}、"
-                                            "metrics{code:{unit,data_type}}；"
-                                            "批量时 answers.by_scenario{scenario_id:{...}} 覆盖全局")},
+                                            "fact{name,grain,code}、fields{col:{description,semantic_role,unit,value_domain,is_enum}}、"
+                                            "metrics{code:{unit,description,additivity,...}}；"
+                                            "不传 tables；批量时 answers.by_scenario{scenario_id:{...}} 覆盖全局。"
+                                            "缺失中文名/枚举不阻断。")},
                 "mapping_service_id": {"type": "string",
                                        "description": "可选：必须与场景绑定服务一致"},
                 "fact_table": {
@@ -217,8 +222,11 @@ TOOL_SCHEMAS = [
             "name": "scenario_semantic_apply",
             "description": ("标准取数场景 → 语义层的**唯一写入口**：把 plan 的差异写入 analytics 配置表，"
                             "再同步事实/维度/场景页与语义关系。必须同时满足 `confirm=true`、"
-                            "`plan_id` 与当前 plan 一致、`dry_run=false`；缺少中文含义/枚举回答时拒绝写入。"
+                            "`plan_id` 与当前有效计划一致、`dry_run=false`；只阻断事实选择/建事实/"
+                            "指标口径冲突等 blocking 问题，缺中文名/枚举可用 SQL alias/物理值兜底，不拒绝写入。"
+                            "`dry_run=true` 只预览、不需要 confirm；真正写库才要求 confirm=true,dry_run=false。"
                             "`scenario_ids` 批量时一次事务写全部动作、用同一个 plan_id。"
+                            "answers 应与 plan 相同（可直接回传 plan_answers）。"
                             "事实字段只映射 fact_table 登记的事实表；维表交给 Dimension；"
                             "写入后返回 mapping_lookup 与 scenario_lookup 的复核结果。"),
             "inputSchema": {"type": "object", "properties": {
@@ -229,9 +237,9 @@ TOOL_SCHEMAS = [
                 "kb_id": {"type": "string", "description": "同步知识页的目标库 UUID"},
                 "fact_id": {"type": "string", "description": "可选：目标事实 ID"},
                 "answers": {"type": "object",
-                            "description": "与 plan 相同的用户回答（中文名/枚举/事实名与粒度）"},
+                            "description": "与 plan 相同的可选补充（可直接回传 plan_answers）；不要传 tables"},
                 "plan_id": {"type": "string",
-                            "description": "scenario_semantic_plan 返回的 plan_id（配置或答案变化会失效）"},
+                            "description": "同一次 scenario_semantic_plan 返回的有效写计划指纹；SQL/事实/动作变化会失效"},
                 "confirm": {"type": "boolean",
                             "description": "必须为 true：用户已确认 diff"},
                 "dry_run": {"type": "boolean",
@@ -249,7 +257,7 @@ TOOL_SCHEMAS = [
                     "type": ["string", "array", "object"],
                     "description": ("维度表角色覆盖：schema.table 或 [{schema,table,role}]；"
                                     "不传则按 SQL JOIN 与已登记表推断")},
-            }, "required": ["kb_id", "plan_id", "confirm"],
+            }, "required": ["plan_id"],
                "anyOf": [{"required": ["scenario_id"]}, {"required": ["scenario_ids"]}],
                "additionalProperties": False},
         },

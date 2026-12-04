@@ -1433,7 +1433,7 @@
   ],
   "properties": {
    "answers": {
-    "description": "与 plan 相同的用户回答（中文名/枚举/事实名与粒度）",
+    "description": "与 plan 相同的可选补充（可直接回传 plan_answers）；不要传 tables",
     "type": "object"
    },
    "confirm": {
@@ -1473,7 +1473,7 @@
     "type": "string"
    },
    "plan_id": {
-    "description": "scenario_semantic_plan 返回的 plan_id（配置或答案变化会失效）",
+    "description": "同一次 scenario_semantic_plan 返回的有效写计划指纹；SQL/事实/动作变化会失效",
     "type": "string"
    },
    "scenario_id": {
@@ -1493,9 +1493,7 @@
    }
   },
   "required": [
-   "kb_id",
-   "plan_id",
-   "confirm"
+   "plan_id"
   ],
   "type": "object"
  },
@@ -1515,7 +1513,7 @@
   ],
   "properties": {
    "answers": {
-    "description": "用户确认后的回答：labels{code:中文名}、enums{code:{true/false:标签}}、fact{name,grain,code}、fields{col:{data_type,role}}、metrics{code:{unit,data_type}}；批量时 answers.by_scenario{scenario_id:{...}} 覆盖全局",
+    "description": "可选补充，不是完整配置：SQL 提不出的语义才填。labels{code:中文名}（仅 SQL alias/field_comments 缺失时）、enums{code:{true/false:标签}}、fact{name,grain,code}、fields{col:{description,semantic_role,unit,value_domain,is_enum}}、metrics{code:{unit,description,additivity,...}}；不传 tables；批量时 answers.by_scenario{scenario_id:{...}} 覆盖全局。缺失中文名/枚举不阻断。",
     "type": "object"
    },
    "dimension_tables": {

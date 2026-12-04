@@ -62,11 +62,25 @@
 - 语义提取优先一次给全，不要多轮追问：
   - 场景 SQL 用中文列别名直接给语义（PostgreSQL 用 `AS "调用次数"` 或 `AS 调用次数`；MySQL/Trino 可用 `AS '调用次数'`），工具把别名当名称，不再追问 label；
   - 布尔枚举写进列别名，如 `AS "执行结果（true=成功，false=失败）"`；
-  - 用户首条消息已给出名称/粒度/枚举/单位时，第一次 `scenario_semantic_plan` 就带 `answers` 一次算完；
+  - 用户首条消息只提供 SQL/field_comments 提不出的名称/粒度/枚举/单位时，
+    第一次 `scenario_semantic_plan` 才带**最小** `answers`；不要构造完整 labels/metrics/fields JSON；
   - 场景粒度看 SQL 首行 `-- grain: ...`；没有注释时看 GROUP BY。只有 exact / fact_contains
     才复用已有事实；scenario_contains / partial 必须停下来询问是否新建事实，不能把维度字段硬塞进事实粒度；
   - 只有 SQL 与用户输入都没有、且现有语义层未覆盖时，才一次性列出全部问题，不得猜。
-- 严格按任务页执行 `scenario_semantic_validate` → `scenario_semantic_plan` → `scenario_semantic_apply`；`apply` 必须带 `confirm=true` 和同一次 `plan` 的 `plan_id`，写前先用 `dry_run=true` 展示 diff。
+- 严格按任务页执行：`scenario_semantic_validate`（**静态校验，不执行 SQL**）→
+  用场景绑定服务 `run_select(service_id=场景 service_id, sql=source_sql, max_rows=1)`
+  **实际执行**（失败即停）→ `scenario_semantic_plan`（`answers` 可选）→
+  `scenario_semantic_apply(dry_run=true)` 展示 diff（预览不需要 confirm）→
+  用户确认后 `confirm=true,dry_run=false`。
+- `ready_to_apply=true` 即可 apply：缺中文名/枚举只是**非阻断**补充项
+  （`question_counts.optional`），不要为它们反复追问，缺省用 SQL alias/列名/物理值兜底，
+  可写后再补；阻断项（`question_counts.blocking` > 0：事实选择/建事实/口径冲突/
+  粒度不兼容）必须先向用户确认。
+- `plan` 与 `apply` 的 `answers` 必须完全一致（可直接回传 `plan_answers`）；
+  `plan_id` 只用**同一次 plan** 的，不要复用旧 `plan_id`，SQL/事实变化后重新 plan。
+- SQL 优先：中文列别名/聚合/FILTER/派生表达式以 SQL 为准，`answers` 只补 SQL 提不出的
+  语义（业务目的、单位、枚举标签、事实名称/粒度等）；`field_comments` 写在场景
+  `sql_semantics` 里持久保存，不写回 `answers`。
 
 ## 归因/溯源
 

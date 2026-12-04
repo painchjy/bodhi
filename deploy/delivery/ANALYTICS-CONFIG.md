@@ -78,6 +78,9 @@ systemctl start bodhi2-analytics-admin # 8781
 - 事实/维度/指标准则仍以 `analytics` 配置表为真源；
 - 业务对象映射与枚举在 `analytics-admin`（8781）维护；
 - `bodhi-mcp`（8765）的 `scenario_semantic_validate/plan/apply` 负责从标准取数场景提取语义层；
+  `validate` 只做静态检查（不执行 SQL），必须再用场景绑定服务的 `run_select` 实际执行；
+  `answers` 只是可选补充（不传 tables），缺中文名/枚举不阻断；`plan_id` 是有效写计划指纹，
+  预览 `dry_run=true` 不需要 confirm，真正写库才要求 `confirm=true,dry_run=false`；
 - 管理台“同步 wiki 页面”调用 `ke_analytics.sync_pages`，投影 Fact / Dimension / Scenario / active MCP 服务页；
   场景页用 entity：`analytics:sqlStatement` + `analytics:sqlSemantics` 为数据属性，固定筛选/关联路径进 `skos:note`；
 - 管理台同步与语义 apply 都走 `sync_pages_affected` → `ke_pages.write_knowledge_batch`（与 `knowledge_save` 同一写入内核）；

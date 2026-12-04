@@ -4,13 +4,18 @@
 ----
 * `scenario_semantic_plan`：**只读**。验证场景 SQL 执行前置条件（service/binding），
   扫描 SQL 表与列，和现有 Fact 语义层比对，列出缺失指标/字段/派生指标/维度/映射，
-  并生成需要用户确认的中文含义与枚举问题。
-* `scenario_semantic_apply`：**唯一写入口**。必须带 `plan_id` + `confirm=true`；
-  只写 `analytics` 配置表，写完调用 `ke_analytics.sync_pages` 同步页面与图关系。
+  并生成 questions（blocking=事实/口径歧义；optional=中文名/枚举补充）。
+* `scenario_semantic_apply`：**唯一写入口**。必须带 `plan_id`；真正写库还要
+  `confirm=true,dry_run=false`，`dry_run=true` 可无 confirm 预览。只写 `analytics`
+  配置表，写完调用 `ke_analytics.sync_pages` 同步页面与图关系。
 
 设计边界
 --------
-* 语义字段名、中文含义、枚举标签一律来自配置或用户回答，**不猜**；
+* SQL 是第一语义来源：中文列别名给名称/枚举，聚合与 FILTER 给口径；`answers` 只补
+  SQL 提不出的语义（单位、说明、可加性、值域等），不重复 SQL 已有内容；
+* 缺中文名/枚举只产生**非阻断** questions，用 SQL alias/列名/物理值兜底；只有事实选择、
+  建事实、指标口径冲突等真实歧义才阻断；
+* 语义字段名、中文含义、枚举标签一律来自 SQL/配置/用户回答，**不猜**；
 * 事实字段只能映射 `analytics.fact_table` 登记的事实表；维表交给 Dimension；
 * `scenario_join` 只写事实表↔事实表，维度 JOIN 不写入；
 * 写操作默认开启，可用环境变量 `BODHI_ANALYTICS_WRITE=0` 关闭（kill switch）。
@@ -50,6 +55,19 @@ _CJK = re.compile(r"[\u4e00-\u9fff]")
 
 def _has_cjk(text: Any) -> bool:
     return bool(_CJK.search(_s(text)))
+
+
+def _canonical_json(value: Any) -> str:
+    """稳定 JSON：审计 digest 与 plan 指纹共用（UTF-8 原文、键排序、紧凑分隔）。"""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"))
+
+
+def _digest(value: Any) -> str:
+    """审计 fingerprint：空值返回空字符串；**不进 plan_id**（plan_id 只覆盖有效写计划）。"""
+    if not value:
+        return ""
+    return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()[:32]
 
 
 FACT_TABLE_ROLES = ("primary", "secondary", "detail")
@@ -1467,6 +1485,25 @@ def _label(answers: dict, *keys) -> str:
     return ""
 
 
+def _first_label(sql_label: Any, answer_label: Any, *fallbacks: Any) -> str:
+    """SQL 中文别名优先；SQL 为空或非中文时才用 answers/alias/列名兜底。
+
+    覆盖 `sql_label` 为空、英文（非中文）和中文三种情况；`answers` 只补名称缺口，
+    不覆盖 SQL 已给出的中文语义。
+    """
+    sql_text = _s(sql_label).strip()
+    answer_text = _s(answer_label).strip()
+    if _has_cjk(sql_text):
+        return sql_text
+    if answer_text:
+        return answer_text
+    for value in (sql_text,) + fallbacks:
+        text = _s(value).strip()
+        if text:
+            return text
+    return ""
+
+
 def _enum_answer(answers: dict, *keys) -> dict:
     enums = (answers or {}).get("enums") or {}
     for key in keys:
@@ -1547,10 +1584,12 @@ def _strip_enum_hint(text: str) -> str:
 
 
 def _label_question(kind: str, code: str, alias: str) -> dict:
+    """缺中文名：只做可选补充，不阻断；SQL alias/列名/物理值已经是兜底名称。"""
     return {"kind": "label", "semantic_kind": kind, "code": code,
             "target": "%s:%s" % (kind, code),
-            "prompt": "请补充「%s」的中文含义" % (alias or code),
-            "blocking": True}
+            "prompt": "可选补充：「%s」的中文含义；缺省用 SQL alias/列名兜底，不阻断"
+                      % (alias or code),
+            "blocking": False}
 
 
 def _fact_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
@@ -1607,7 +1646,9 @@ def _fact_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
                           "proposed_grain": scenario_grain, "blocking": True,
                           "prompt": "场景粒度与事实粒度不兼容；是否新建事实对象？"})
     if not target:
-        bootstrap_ready = bool(_has_cjk(identity["name"])) and bool(identity["grain"])
+        # 事实名/粒度有稳定兜底（场景名/表名 + -- grain/GROUP BY/row）即可 bootstrap。
+        # 中文名缺失只是非阻断补充，不能因为英文场景名/表名把新建事实卡住。
+        bootstrap_ready = bool(identity["name"])
         if target_source in ("", "create"):
             if not bootstrap_ready:
                 questions.append({"kind": "fact_creation", "target": "fact:create",
@@ -1660,7 +1701,8 @@ def _fact_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
         if not _has_cjk(identity["name"]):
             questions.append({
                 "kind": "fact_label", "target": "fact:name", "code": fact_code,
-                "prompt": "请为新事实对象提供中文名称", "blocking": True})
+                "prompt": "可选补充：新事实对象的中文名称；缺省用场景名/表名兜底，不阻断",
+                "blocking": False})
         if _one("SELECT fact_id AS id FROM analytics.fact WHERE fact_id=%s"
                 % _q(fact_id)):
             blocking.append({"kind": "fact_id_exists", "fact_id": fact_id})
@@ -1880,26 +1922,32 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
 
     seen_metric_ids: set[str] = set()
     for index, cand in enumerate(matched["missing"]["base_metrics"]):
-        code = _s(cand.get("code"))
+        sql_code = _s(cand.get("code"))
         alias = _s(cand.get("alias"))
         label = _s(cand.get("label"))
-        raw_code = _ident(code or alias or label)
+        lookup = _ident(sql_code or alias or label)
         scoped = scoped_answers(cand)
-        answer = (_metric_answer(scoped, raw_code) or _metric_answer(scoped, label)
+        answer = (_metric_answer(scoped, lookup) or _metric_answer(scoped, label)
                   or _metric_answer(scoped, alias))
-        code = _ident(_s(answer.get("code")) or raw_code)
-        name = _label(scoped, code, alias, label) or label or alias or code
+        # code 保持既有契约：SQL alias/稳定 hash 为默认，answers.metrics.code 可显式覆盖
+        # （golden 015 用 answers.code 归一 SQL alias，例如 total_tokens_sum → total_tokens）。
+        code = _ident(_s(answer.get("code")) or lookup)
+        # 名称 SQL 中文别名优先；SQL 为空/非中文才用 answers.labels/alias/列名兜底。
+        name = _first_label(label, _label(scoped, code, sql_code, alias, label),
+                            alias, code)
         if not _has_cjk(name) and not cand.get("auto_count"):
             questions.append(_label_question("base_metric", code,
                                              label or alias or code))
-        aggregation = (_s(answer.get("aggregation"))
-                       or _s(cand.get("aggregation")) or "count")
+        # 聚合与 FILTER 以 SQL 解析值为先；answers 只补 SQL 提不出的部分。
+        aggregation = (_s(cand.get("aggregation"))
+                       or _s(answer.get("aggregation")) or "count")
         source = _fixed_source(cand, all_tables, primary_key, catalog, analysis)
-        measure = (_s(answer.get("measure_expression"))
-                   or _measure_expression(dict(cand, aggregation=aggregation), source))
+        measure = _measure_expression(dict(cand, aggregation=aggregation), source)
+        if not _s(cand.get("arg")).strip():
+            # 没有聚合参数（极少数 SQL 形态）时才用 answers 的度量表达式兜底。
+            measure = _s(answer.get("measure_expression")) or measure
         metric_grain = _s(answer.get("metric_grain")) or _metric_grain(analysis)
-        filter_expr = (_s(answer.get("filter_expression"))
-                       or _s(cand.get("filter")))
+        filter_expr = _s(cand.get("filter")) or _s(answer.get("filter_expression"))
         conflict = _existing_code_conflict(
             "base_metric", code, dict(cand, aggregation=aggregation),
             fact_catalog, source)
@@ -1930,7 +1978,7 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
             or ("integer" if aggregation in ("count", "count_distinct")
                 else "numeric"),
             "unit": unit,
-            "aggregation": _s(answer.get("aggregation")) or aggregation,
+            "aggregation": aggregation,
             "additivity": additivity,
             "additivity_scope": additivity_scope,
             "measure_field_id": _s(answer.get("measure_field_id")),
@@ -1949,18 +1997,22 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
                      aggregation, item["filter_expression"], item["sort_order"])
 
     for index, cand in enumerate(matched["missing"]["derived_metrics"]):
-        code = _ident(_s(cand.get("code")) or _s(cand.get("alias")))
+        sql_code = _ident(_s(cand.get("code")) or _s(cand.get("alias")))
         alias = _s(cand.get("alias"))
         label = _s(cand.get("label"))
         scoped = scoped_answers(cand)
-        answer = (_metric_answer(scoped, code) or _metric_answer(scoped, label)
+        answer = (_metric_answer(scoped, sql_code)
+                  or _metric_answer(scoped, label)
                   or _metric_answer(scoped, alias))
-        code = _ident(_s(answer.get("code")) or code)
-        name = _label(scoped, code, alias, label) or label or alias or code
+        code = _ident(_s(answer.get("code")) or sql_code)
+        # 名称 SQL 中文别名优先；SQL 为空/非中文才用 answers/alias 兜底。
+        name = _first_label(label, _label(scoped, code, sql_code, alias, label),
+                            alias, code)
         if not _has_cjk(name):
             questions.append(_label_question("derived_metric", code,
                                              label or alias or code))
-        expression = _s(answer.get("expression")) or _s(cand.get("expression"))
+        # 表达式是 SQL 口径的第一来源；answers 仅在 SQL 没给出表达式时兜底。
+        expression = _s(cand.get("expression")) or _s(answer.get("expression"))
         conflict = _existing_code_conflict(
             "derived_metric", code, cand, fact_catalog, {}, expression)
         if conflict:
@@ -2001,14 +2053,17 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
         label = _s(cand.get("label"))
         scoped = scoped_answers(cand)
         answer = _field_answer(scoped, column) or _field_answer(scoped, code)
-        name = _label(scoped, code, column) or _strip_enum_hint(label) \
-            or alias or code
+        sql_name = _strip_enum_hint(label)
+        # 字段名同样 SQL 中文别名优先；answers.labels 只在 SQL 名称缺失/非中文时兜底。
+        name = _first_label(sql_name, _label(scoped, code, column),
+                            alias, code)
         if not _has_cjk(name):
             questions.append(_label_question("fact_field", code,
-                                             _strip_enum_hint(label) or alias))
+                                             sql_name or alias))
         is_bool = bool(cand.get("boolean"))
-        enums = (_enum_answer(scoped, code, column)
-                 or _enum_hint(label) or _enum_hint(alias))
+        # 枚举提示也是 SQL 别名优先；answers.enums 只在别名没有 true=/false= 时兜底。
+        enums = (_enum_hint(label) or _enum_hint(alias)
+                 or _enum_answer(scoped, code, column))
         is_enum = bool(answer.get("is_enum", is_bool or bool(enums)))
         field_type = (_s(answer.get("data_type"))
                       or _s(cand.get("data_type"))
@@ -2052,12 +2107,13 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
         labels = {"true": _s(enums.get("true")),
                   "false": _s(enums.get("false"))}
         if is_bool and not all(labels.values()):
+            # 布尔枚举没有中文时保留物理值 true/false，只做非阻断补充；不伪造业务值域。
             questions.append({
                 "kind": "enum", "semantic_kind": "fact_field", "code": code,
                 "target": "fact_field:%s" % code, "values": ["true", "false"],
-                "prompt": "请补充「%s」枚举值 true/false 的中文含义"
-                          % (_strip_enum_hint(label) or alias or code),
-                "blocking": True})
+                "prompt": "可选补充：「%s」枚举值 true/false 的中文含义；"
+                          "缺省保留物理值，不阻断" % (sql_name or alias or code),
+                "blocking": False})
         add_enums(field_id, code, source, labels, item["sort_order"])
 
     # 度量字段先登记后，回填 base_metric.measure_field_id；只链接 measure 角色，
@@ -2294,15 +2350,43 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
         [_s(s.get("service_id")) for s in scenarios_list if _s(s.get("service_id"))]
         + [_s(b.get("service_id")) for b in plan_fact.get("bindings") or []
            if _s(b.get("service_id"))]))
+    sql_hashes = {sid: (parsed_by_sid.get(sid) or {}).get("sql_hash")
+                  for sid in ids}
+    # plan_id 是“防陈旧写计划”指纹：只覆盖 apply 实际会写的有效计划
+    # （场景 SQL hash、事实、字段/指标结构、动作），不是语义模型。
+    # answers/digests 明确不参与哈希：补一条不影响动作的说明不应让已确认计划失效。
     payload = {
+        "version": 1,
         "scenario_ids": ids,
-        "sql_hashes": {sid: (parsed_by_sid.get(sid) or {}).get("sql_hash")
-                       for sid in ids},
-        "fact_id": plan_fact.get("fact_id"), "answers": answers,
-        "actions": actions, "questions": questions,
+        "sql_hashes": sql_hashes,
+        "fact_id": plan_fact.get("fact_id"),
+        "plan_fact": plan_fact,
+        "actions": actions,
     }
-    plan_id = hashlib.sha256(json.dumps(
-        payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:32]
+    plan_id = hashlib.sha256(
+        _canonical_json(payload).encode("utf-8")).hexdigest()[:32]
+    blocking_questions = [q for q in questions if q.get("blocking")]
+    optional_questions = [q for q in questions if not q.get("blocking")]
+    # 场景侧语义原文（含 field_comments/definitions）单独留审计指纹，与 answers_digest 区分。
+    scenario_semantics = {}
+    for sid in ids:
+        value = scenarios[sid].get("sql_semantics")
+        if value:
+            scenario_semantics[sid] = value
+    # 审计 fingerprint：answers_digest=本次有效答案，user_answers_digest=调用方入参，
+    # scenario_semantics_digest=场景内嵌 sql_semantics 原文；空值返回空字符串。
+    answers_digest = _digest(answers)
+    user_answers_digest = _digest(user_answers)
+    scenario_semantics_digest = _digest(scenario_semantics)
+    plan_inputs = {
+        "scenario_ids": ids,
+        "fact_id": _s(fact_id),
+        "mapping_service_id": _s(mapping_service_id),
+        "fact_table": analysis.get("fact_table_overrides") or [],
+        "dimension_tables": _table_overrides(dimension_tables, "dimension"),
+        "sql_hash": sql_hashes,
+        "target_fact_id": _s(plan_fact.get("fact_id")),
+    }
     table_roles = {}
     for table in analysis.get("tables") or []:
         key = "%s.%s" % (_s(table.get("schema")), _s(table.get("table")))
@@ -2312,6 +2396,17 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
     joins = []
     for parsed in parsed_by_sid.values():
         joins.extend(parsed.get("joins") or [])
+    if blocking_questions:
+        hint = ("有阻断问题（事实选择/建事实/指标口径冲突等）；先向用户确认，不要猜。"
+                "缺中文名/枚举的可选补充项不阻断。")
+    elif not ready:
+        hint = "前置条件未通过；先修复 blocking 项，不要继续写库。"
+    elif optional_questions:
+        hint = ("计划可 apply；非阻断补充项：%s（已用 SQL alias/列名/物理值兜底，"
+                "可稍后补）" % "、".join(sorted({_s(q.get("kind"))
+                                                 for q in optional_questions})))
+    else:
+        hint = "语义层已完整；可先 dry_run 预览 diff，再 confirm=true apply。"
     return {
         "ok": ok, "scenario_id": ids[0], "scenario_ids": ids,
         "scenario": {"name": primary_scenario.get("name"),
@@ -2343,14 +2438,17 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
         "target_source": target_source, "grain": facts_part.get("grain"),
         "coverage": matched["covered"], "missing": matched["missing"],
         "questions": questions, "ready_to_apply": ready,
+        "question_counts": {"blocking": len(blocking_questions),
+                            "optional": len(optional_questions)},
         "plan": plan_fact, "actions": actions,
         "warnings": analysis.get("warnings") or [],
         "ignored_answers": ignored_answers, "services": services,
         "plan_id": plan_id,
-        "hint": ("有中文含义/枚举值/指标口径/事实选择问题；先向用户确认，不要猜。"
-                 if questions else
-                 ("语义层已完整；可先 dry_run 预览 diff，再 confirm=true apply。"
-                  if ready else "前置条件未通过；先修复 blocking 项，不要继续写库。")),
+        "plan_inputs": plan_inputs, "plan_answers": user_answers,
+        "answers_digest": answers_digest,
+        "user_answers_digest": user_answers_digest,
+        "scenario_semantics_digest": scenario_semantics_digest,
+        "hint": hint,
     }
 
 
@@ -2363,6 +2461,10 @@ def scenario_semantic_plan(scenario_id: str = "", fact_id: str = "",
     """只读计划：SQL 表/列 → 现有语义层差异 + 确认问题 + 待执行动作。
 
     `scenario_ids` 批量时一次合并分析、一个 plan_id；`scenario_id` 保持向后兼容。
+    `plan_id` 是**有效写计划**的防陈旧指纹（SQL hash / 事实 / 字段指标 / actions），
+    不是语义模型；`answers_digest` / `user_answers_digest` /
+    `scenario_semantics_digest` 是审计指纹，不参与 plan_id。
+    `plan_answers` 是本次 clean 后的调用方 answers，apply 应原样复用。
     """
     if not _scenario_id_list(scenario_id, scenario_ids):
         return {"ok": False, "error": "invalid_argument",
@@ -2379,6 +2481,8 @@ def scenario_semantic_validate(scenario_id: str = "",
     """只读前置校验：场景 active、service active、SQL 可解析。
 
     缺失 binding 不再阻断：返回 `binding_actions[].action=create`，由 plan/apply 补齐。
+    **不执行 SQL**：返回 `sql_executed=false` / `requires_run_select=true`，调用方
+    必须用场景绑定服务的 `run_select` 实际执行 source_sql，失败即停。
     """
     ids = _scenario_id_list(scenario_id, scenario_ids)
     if not ids:
@@ -2392,7 +2496,8 @@ def scenario_semantic_validate(scenario_id: str = "",
             item = {"ok": False, "scenario_id": sid,
                     "error": "scenario_not_found",
                     "preflight": {}, "blocking": [{"kind": "scenario_not_found"}],
-                    "sql_ok": False, "unsupported": [], "tables": [],
+                    "sql_ok": False, "sql_executed": False,
+                    "requires_run_select": True, "unsupported": [], "tables": [],
                     "facts": [], "binding_actions": []}
             results.append(item)
             blocking.append({"kind": "scenario_not_found", "scenario_id": sid})
@@ -2407,6 +2512,7 @@ def scenario_semantic_validate(scenario_id: str = "",
             "ok": not part_blocking and bool(parsed.get("ok")),
             "scenario_id": sid, "preflight": checks,
             "blocking": part_blocking, "sql_ok": bool(parsed.get("ok")),
+            "sql_executed": False, "requires_run_select": True,
             "unsupported": parsed.get("unsupported") or [],
             "tables": analysis.get("tables") or [],
             "binding_actions": checks.get("binding_actions") or [],
@@ -2424,9 +2530,10 @@ def scenario_semantic_validate(scenario_id: str = "",
             blocking.append(entry)
     if len(ids) == 1:
         out = dict(results[0], scenario_ids=ids)
-        out["hint"] = ("前置校验通过；下一步用绑定 MCP 服务执行场景 SQL，"
-                       "再调用 scenario_semantic_plan") if out["ok"] \
-            else "前置校验未通过；先修复 blocking 项，不要继续提取语义层"
+        out["hint"] = ("静态前置校验通过；**未执行 SQL**。下一步必须用绑定 MCP 服务 "
+                       "run_select(service_id=场景 service_id, sql=source_sql) 实际执行，"
+                       "失败即停；成功后调用 scenario_semantic_plan") if out["ok"] \
+            else "静态前置校验未通过；先修复 blocking 项，不要继续提取语义层"
         return out
     tables, seen = [], set()
     for item in results:
@@ -2439,14 +2546,16 @@ def scenario_semantic_validate(scenario_id: str = "",
         "ok": all(item["ok"] for item in results),
         "scenario_id": ids[0], "scenario_ids": ids,
         "blocking": blocking, "sql_ok": all(item["sql_ok"] for item in results),
+        "sql_executed": False, "requires_run_select": True,
         "unsupported": [x for item in results for x in item.get("unsupported") or []],
         "tables": tables,
         "binding_actions": [x for item in results
                             for x in item.get("binding_actions") or []],
         "scenarios": results,
-        "hint": ("前置校验通过；下一步执行各场景 SQL 后调用一次批量 "
+        "hint": ("静态前置校验通过；**未执行 SQL**。下一步用各场景绑定服务 "
+                 "run_select 实际执行，失败即停；成功后调用一次批量 "
                  "scenario_semantic_plan(scenario_ids=[...])") if not blocking
-        else "前置校验未通过；先修复 blocking 项，不要继续提取语义层",
+        else "静态前置校验未通过；先修复 blocking 项，不要继续提取语义层",
     }
 
 
@@ -2684,8 +2793,9 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
                             dimension_tables: Any = None) -> dict:
     """确认后写入语义层（唯一写入口）。
 
-    必须满足：`confirm=true` + 传入 plan 的 `plan_id` + `dry_run=false`。
+    预览 `dry_run=true` 只需要有效 plan；真正写库才必须 `confirm=true` + `dry_run=false`。
     `scenario_ids` 批量时一次事务写全部动作、一个 plan_id；只同步相关服务页。
+    `plan_id` 只校验有效写计划；缺中文名/枚举属于非阻断补充，不阻止 apply。
     """
     if not _write_enabled():
         return {"ok": False, "error": "analytics_write_disabled",
@@ -2705,17 +2815,16 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
     if not plan.get("ready_to_apply"):
         return {"ok": False, "error": "needs_confirmation",
                 "questions": plan.get("questions"),
+                "question_counts": plan.get("question_counts"),
                 "plan_id": plan.get("plan_id"),
-                "hint": "先用 answers 补齐中文含义/枚举值，再重新 plan"}
+                "hint": "先补齐阻断项（事实选择/建事实/指标口径冲突）；"
+                        "缺中文名/枚举只是非阻断补充，可 apply 后补"}
     if _s(plan_id) != _s(plan.get("plan_id")):
         return {"ok": False, "error": "plan_stale",
                 "expected_plan_id": plan.get("plan_id"),
                 "received_plan_id": plan_id,
-                "hint": "配置或 answers 已变化；重新 plan 并用新 plan_id apply"}
-    if not confirm:
-        return {"ok": False, "error": "confirmation_required",
-                "plan_id": plan.get("plan_id"),
-                "hint": "让用户确认 diff 后传 confirm=true"}
+                "hint": "有效写计划已变化（场景 SQL/事实/字段指标/动作或 apply 参数不同）；"
+                        "重新 plan 并用新 plan_id apply"}
     actions = plan.get("actions") or []
     summary = {}
     for action in actions:
@@ -2723,12 +2832,24 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
     if not actions:
         return {"ok": True, "applied": False, "dry_run": bool(dry_run),
                 "plan_id": plan.get("plan_id"), "summary": {},
+                "answers_digest": plan.get("answers_digest"),
+                "user_answers_digest": plan.get("user_answers_digest"),
+                "scenario_semantics_digest": plan.get("scenario_semantics_digest"),
                 "hint": "语义层已完整，没有需要写入的动作"}
+    # dry_run 只是预览，不需要用户确认；真正写库才要求 confirm=true。
     if dry_run:
         return {"ok": True, "applied": False, "dry_run": True,
                 "plan_id": plan.get("plan_id"), "summary": summary,
                 "actions": actions,
-                "hint": "dry_run 不写库；确认后传 dry_run=false"}
+                "answers_digest": plan.get("answers_digest"),
+                "user_answers_digest": plan.get("user_answers_digest"),
+                "scenario_semantics_digest": plan.get("scenario_semantics_digest"),
+                "hint": "dry_run 不写库；确认后传 confirm=true、dry_run=false"}
+    if not confirm:
+        return {"ok": False, "error": "confirmation_required",
+                "plan_id": plan.get("plan_id"),
+                "answers_digest": plan.get("answers_digest"),
+                "hint": "让用户确认 diff 后传 confirm=true"}
     if not _s(kb_id).strip():
         return {"ok": False, "error": "kb_id_required",
                 "hint": "写入后要同步知识页；kb_id 必填"}
@@ -2791,6 +2912,9 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
     return {
         "ok": True, "applied": True, "dry_run": False,
         "plan_id": plan.get("plan_id"), "summary": summary,
+        "answers_digest": plan.get("answers_digest"),
+        "user_answers_digest": plan.get("user_answers_digest"),
+        "scenario_semantics_digest": plan.get("scenario_semantics_digest"),
         "fact_id": target_fact, "scenario_ids": scenario_list,
         "pages": pages,
         "validation": {

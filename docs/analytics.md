@@ -56,7 +56,9 @@ analytics:StandardQueryScenario  标准取数场景页（溯源/建模起点）
 
 **指标/字段**：`base_metric`（聚合、可加性、**度量表达式**、过滤说明、指标粒度、同义词） /
 `derived_metric`（`expression_language` = pseudo/sql + `expression` + 粒度/同义词） /
-`fact_field`（语义角色：粒度键/维度键/度量/描述/筛选/时间；单位、同义词、值域）
+`fact_field`（语义角色：粒度键/维度键/度量/描述/筛选/时间；单位、同义词、值域）：
+`value_domain` 只是给人和 LLM 的值域说明（枚举/范围/格式），不是第二个映射；
+枚举物理值→标签仍由 `enum_mapping` 负责，二者不合并。
 
 **MCP 服务**：`mcp_service`（`database_type` 五类控制取值；`service_name` 唯一，平台 id 仍按 name 子查询推导）
 
@@ -219,7 +221,9 @@ ke_analytics.sync_pages("<kb_id>", kind="all", dry_run=False)
 **不生成** binding / field_mapping / enum_mapping / scenario_join /
 scenario_filter 页。事实页：粒度键 / 基础指标 / 派生指标 / 度量字段 / 描述字段 /
 维度键（语义）/ 公共提示；基础指标展示同义词/别名、业务定义、公式、单位、聚合、可加性、过滤口径与编码；
-派生指标、度量字段、描述字段同样带同义词/别名列。
+派生指标、度量字段、描述字段同样带同义词/别名列。度量字段/描述字段另带「值域」列
+（`fact_field.value_domain`，空值显示 `—`），只写值域说明供人和 LLM 阅读；
+枚举列的物理值映射仍由 `enum_mapping` 负责，事实页不渲染 `enum_mapping`。
 维度页：成员键 / 层级公式 / 属性 / 使用它的事实 / 公共提示。
 场景页用 **entity** 模式：`analytics:sqlStatement` + `analytics:sqlSemantics`
 是数据属性，固定筛选/关联路径/来源说明等展示内容进 `skos:note`，不再渲染整篇
@@ -499,11 +503,16 @@ WeKnora `mcp_services.name=agent_diag`；`analytics.mcp_service` 里的 `svc_pos
 
 - `scenario_semantic_validate`：只读前置校验（场景/服务/SQL 可解析），**不执行 SQL**；
   缺失 `binding` 返回 `binding_actions[].action=create`，**不阻断**（apply 自动补齐）；
+  SQL 可执行性必须由场景绑定服务的 `run_select` 实际执行验证，失败即停；
 - `scenario_semantic_plan`：只读差异计划，扫描场景 SQL 的表/列/聚合/FILTER/GROUP BY，
   和现有 Fact 的 `base_metric` / `derived_metric` / `fact_field` / `fact_dimension` /
   `field_mapping` 比对，输出 `missing` 与 `questions`（中文含义/枚举值/指标口径冲突/事实选择）；
+  `questions` 带 `blocking` 标记：缺中文名/枚举只是可选补充，不阻断 `ready_to_apply`；
+  返回 `plan_id`（有效写计划指纹）、`plan_inputs`、`plan_answers`、
+  `answers_digest` / `user_answers_digest` / `scenario_semantics_digest`、`question_counts`；
   支持 `scenario_ids=[...]` 批量合并、`fact_table` / `dimension_tables` 角色覆盖；
-- `scenario_semantic_apply`：唯一写入口，必须 `confirm=true` + 匹配的 `plan_id` + `dry_run=false`；
+- `scenario_semantic_apply`：唯一写入口。`dry_run=true` 只预览、不需要 confirm；
+  真正写库必须 `confirm=true` + 匹配的 `plan_id` + `dry_run=false`。
   批量场景一次事务写入，只同步相关事实/维度/场景页与**具体服务页**，写后复核
   `mapping_lookup` / `scenario_lookup`。
 
@@ -515,7 +524,7 @@ WeKnora `mcp_services.name=agent_diag`；`analytics.mcp_service` 里的 `svc_pos
   - `labels`：指标/字段中文名（SQL 别名缺失时）；
   - `enums`：枚举 true/false 中文；
   - `metrics`：单位、类型、可加性、口径说明等；
-  - `fields`：字段类型/角色/枚举/说明；
+  - `fields`：字段类型/角色/枚举/说明/值域（value_domain，仅说明，不替代 enum_mapping）；
   - `fact`：事实名称、粒度、code、description（新建事实时可选）；
   - `by_scenario`：多场景时按 `scenario_id` 覆盖局部答案。
 - `analytics:sqlSemantics` / `scenario.sql_semantics` 是**补充语义**：指标目的/用途、表角色说明、SQL 无法表达的业务的语义；不是第二份完整定义，也不强制填写。
@@ -527,8 +536,10 @@ WeKnora `mcp_services.name=agent_diag`；`analytics.mcp_service` 里的 `svc_pos
    MySQL/Trino 可用 `AS '调用次数'`。扫描器三种都识别，别名作为名称，不再追问 label。
 2. 布尔枚举写进列别名：`tool_success AS "执行结果（true=成功，false=失败）"`，
    或在**同一次** plan 的 `answers.enums` 给全 `{"true":"成功","false":"失败"}`。
-3. 用户首条消息已给出事实名称/粒度/枚举/单位时，第一次 `scenario_semantic_plan` 就带 `answers`
-   一次算完；只有 SQL 与用户输入都没有、且现有语义层未覆盖时，才一次性列出全部问题。
+3. 用户首条消息只提供 SQL/field_comments 提不出的事实名称/粒度/枚举/单位时，
+   第一次 `scenario_semantic_plan` 才带**最小** `answers`；不要构造完整
+   labels/metrics/fields JSON。只有 SQL 与用户输入都没有、且现有语义层未覆盖时，
+   才一次性列出全部问题。
 4. 已有事实默认不修改名称/描述/粒度（防止把智能体臆造的名称写回）；确需修改时传
    `answers.fact.update=true`，并在提问中明确说明。新建事实传 `answers.fact.create=true`，
    可同时给 `fact_id/code/name/grain`；缺 `fact_id` 时按 code 生成。
@@ -562,7 +573,9 @@ E2E：`tests/agent_e2e/test_analytics_semantic_extract.py`（`BODHI_RUN_ANALYTIC
 任务页/提示词注册、SQL 中文别名一次性语义、案例 1 删除部分指标/字段后按场景补全、
 案例 2 清空一个可由场景重建的事实再重建、3 个语义样例场景
 （全量轮次 / 工具上下文 / 缺粒度键新建事实）、6 个标准场景只读计划回归；
-golden 无 answers 重建见 `test_analytics_semantic_roundtrip.py`；
+golden 无 answers 重建见 `test_analytics_semantic_roundtrip.py`
+（golden JSON 是**修复后 bodhi KB 的配置回放夹具**，只验证「删语义后按场景配置重建」，
+不是 SQL 提取能力的证据；`filter_expression` 按 SQL 优先归一后比较）；
 真实智能体 apply 见 `test_analytics_semantic_agent_apply.py`（validate→plan→apply
 `confirm=true,dry_run=false`，并校验场景页 entity 属性）。测试结束恢复快照并重新同步页面。
 
@@ -600,3 +613,31 @@ golden 无 answers 重建见 `test_analytics_semantic_roundtrip.py`；
   **不新增清理工具**；硬删交接：
   `audit_purge(kb_id=<kb>, slugs=<cleanup.legacy_slugs>, dry_run=true)` 念清单，
   确认后同参数 `dry_run=false` 执行。
+
+### 11.3 语义层 plan / apply 契约（task_0010）
+
+- **SQL 优先**：指标/字段名先取 SQL 中文别名；聚合、`FILTER` 口径、派生表达式、
+  `measure_expression` 都先取 SQL 解析值；`answers` 只补 SQL 没有的语义
+  （SQL alias 为空/非中文时才用 `answers.labels`）。`FILTER` 写入前归一，
+  例如 `FILTER (WHERE NOT f.tool_success)` → `tool_success=false`。
+- **非阻断补充**：`label` / `enum` / `fact_label` 问题 `blocking=false`，SQL alias/列名/
+  物理原值（PostgreSQL 为 `t/f`）兜底；`ready_to_apply` 只看 blocking（事实选择/建事实/
+  口径冲突/粒度不兼容/preflight）。缺中文名/枚举可先 apply，之后再补。
+- **plan_id 不复用**：`plan_id` = 有效写计划
+  `{version,scenario_ids,sql_hashes,fact_id,plan_fact,actions}` 的 sha256[:32]，
+  answers/digest 不参与；plan 后 SQL/事实/动作变化会换 `plan_id`，apply 必须带
+  **同一次 plan** 的 `plan_id` 与完全一致的 `answers`（或 `plan_answers`）。
+  `dry_run=true` 预览不要求 `confirm=true`；真正写库才要求 `confirm=true,dry_run=false`。
+- **审计指纹**：`answers_digest`（有效 answers，含场景 `sql_semantics.answers` 与
+  `field_comments`）、`user_answers_digest`（调用方输入）、`scenario_semantics_digest`
+  （场景 `sql_semantics` 原文），canonical JSON sha256[:32]；`_digest` 对空值返回 `""`，
+  但有效 answers 归一后带空 `labels`/`fields` 键，判断「调用方是否给了 answers」
+  请看 `user_answers_digest`。
+- **field_comments 持久**：场景 `sql_semantics.field_comments`（字段名→中文注释）会被
+  plan 合并成 labels + fields.description；`answers` 本身不写回场景。
+- **value_domain / enum_mapping 分工**：`fact_field.value_domain` 是值域说明（人/LLM 阅读，
+  只来自 `answers.fields.value_domain`，空值不伪造）；枚举物理值→标签仍由 `enum_mapping`
+  负责，只写已给标签的行。
+- **静态测试**：`python tests/test_analytics_semantic.py` 覆盖空 answers、最小 answers、
+  `plan_id` 稳定/变化、digest、非阻断问题、SQL 优先、`plan_stale` /
+  `needs_confirmation` 边界。

@@ -236,6 +236,13 @@ pytest -q tests/agent_e2e/test_analytics_empty_kb_e2e.py
 模块 fixture 在 `finally` 里执行 `analytics_e2e.py purge` 等价清理
 （只删 `e2e_` 前缀行 + E2E KB 内 `analytics/%` 页），断言失败也会清理。
 
+> **task_0010 契约**：fixture 的所有输出列都有中文别名、且没有布尔字段被 `SELECT`，
+> 所以 `answers={}` 的 plan 不产生 label/enum 追问（`questions=[]`、
+> `question_counts.optional=0`）；`_save_plan_apply` 的 `not plan["questions"]`
+> 就是这条守卫。plan 与 apply 的 `answers` 必须完全一致（本套用 `row["answers"] or {}`），
+> `plan_id` 只取**当次 plan** 的。`scenario_semantic_validate` 是静态校验；
+> `scenario_save` 的 `verification` 已用场景绑定服务真实执行过 SQL。
+
 ### 5.3 克隆智能体只读会话（可选）
 
 ```bash
@@ -319,3 +326,7 @@ docker exec WeKnora-postgres psql -U postgres -d postgres \
 7. 生产侧 `fact_agent_tool_call` 与 `fact_agent_tool_context` 共用
    `diag.agent_tool_call_fact`；空库 E2E 只用 `e2e_fact_agent_tool_call`（显式
    `fact_id`，避免 `fact_ambiguous`）。
+8. task_0010：`ready_to_apply` 只被 blocking 问题阻断；`label`/`enum`/`fact_label`
+   是非阻断可选补充（`question_counts.optional`）。golden roundtrip 的
+   `filter_expression` 按 `_norm_filter` 归一后比较（`tool_success=false`），
+   golden JSON 只作「删除语义后按场景配置重建」的配置回放夹具。

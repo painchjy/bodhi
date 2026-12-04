@@ -254,6 +254,25 @@ def main() -> int:
                and page["attributes"].get("analytics:mappingObjectId") == "fact_x"
                and "diag." not in content)
 
+    # value_domain 只做值域说明：度量/描述字段表格展示，空值显示“—”；
+    # 枚举物理值映射仍走 enum_mapping，不合并进事实字段表。
+    fact_vd = dict(fact)
+    fact_vd["fact_fields"] = [
+        {"name": "度量D", "code": "d", "data_type": "numeric",
+         "semantic_role": "measure", "unit": "次", "value_domain": "非负整数",
+         "description": "度量说明"},
+        {"name": "字段E", "code": "e", "data_type": "text",
+         "semantic_role": "descriptive", "unit": "", "value_domain": "",
+         "is_enum": True, "description": "描述说明"},
+    ]
+    vd_content = ke_analytics._page_of("fact", fact_vd)["wiki_content"]
+    vd_ok = (
+        "| 字段 | 同义词/别名 | 编码 | 类型 | 单位 | 值域 | 说明 |" in vd_content
+        and "| 字段 | 同义词/别名 | 编码 | 类型 | 语义角色 | 单位 | 值域 | 枚举 | 说明 |"
+            in vd_content
+        and "| 度量D | — | d | numeric | 次 | 非负整数 | 度量说明 |" in vd_content
+        and "| 字段E | — | e | text | descriptive | — | — | 是 | 描述说明 |" in vd_content)
+
     dim = {
         "dimension_id": "dim_x", "code": "x", "name": "X维度", "member_key": "tool_code",
         "description": "示例维度",
@@ -337,6 +356,7 @@ def main() -> int:
             and "scenario_fact" in schema
             and "scenario_fact" in seed,
         "事实页语义化": page_ok,
+        "事实页字段值域（空值 —，枚举映射独立）": vd_ok,
         "维度页语义化": dim_ok,
         "MCP 服务页只写 active 服务": service_ok,
         "场景页含数据库类型/筛选/关联": ("河图" in scenario and "## 固定筛选" in scenario

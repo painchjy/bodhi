@@ -7,8 +7,14 @@ REPO = HERE.parents[1]
 for p in (str(HERE), str(REPO / "tests"), str(REPO / "tools" / "ke-core")): sys.path.insert(0, p)
 import ke_analytics
 import ke_db
+import ke_semantic
 from mcp_client import MCP
 from test_analytics_semantic_extract import snapshot_fact, restore_fact, _kb_id
+# 注意（task_0010/0012）：`golden/*.json` 是**修复后 bodhi KB 的基线回放夹具**
+# （scenario.sql_semantics 自带历史 answers），只用于「删除语义后能否按场景配置重建」
+# 的回归；它不是 SQL 提取能力的证据（空 answers 的契约见 test_analytics_semantic.py）。
+# SQL 优先后 filter_expression 由 `_norm_filter` 归一（`tool_success=false`），
+# 因此比对必须归一化，不能逐字比历史 answers 里的 `tool_success = false`。
 E2E = os.environ.get("BODHI_RUN_ANALYTICS_E2E") == "1"
 PLAN = "scenario_semantic_plan"
 APPLY = "scenario_semantic_apply"
@@ -46,9 +52,12 @@ def _sem(snap, scenario: str = ""):
     fact = d.get("fact") or [{}]
     code_by_id = {r["metric_id"]: r["code"] for r in d["base_metric"]}
     code_by_id.update({r["field_id"]: r["code"] for r in d["fact_field"]})
+    # filter_expression 归一后比较：SQL 优先写 `tool_success=false`，
+    # 历史 golden/旧库可能是 answers 里的 `tool_success = false`（同一口径）。
     base = sorted((r["code"], r.get("name"), r.get("description") or "",
                    r.get("data_type"), r.get("unit"), r.get("aggregation"),
-                   r.get("additivity"), r.get("filter_expression") or "",
+                   r.get("additivity"),
+                   ke_semantic._norm_filter(r.get("filter_expression")),
                    r.get("sort_order"))
                   for r in d["base_metric"])
     derived = sorted((r["code"], r.get("name"), r.get("description") or "",

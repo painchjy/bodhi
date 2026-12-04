@@ -189,7 +189,12 @@ COMMIT;
 """, stdin=True)
         plan = client.call(PLAN, {"scenario_id": scenario, "fact_id": fact})
         assert plan.get("ok") is True, plan
-        assert plan.get("ready_to_apply") is False
+        # task_0010：缺中文名/枚举只是可选补充（questions.blocking=False），
+        # SQL alias/列名/物理值已经兜底，第一次 plan 就可以 apply。
+        counts = plan.get("question_counts") or {}
+        assert counts.get("blocking") == 0, plan.get("questions")
+        assert plan.get("ready_to_apply") is True, plan.get("questions")
+        assert counts.get("optional", 0) >= 1, plan.get("questions")
         assert plan.get("target_fact", {}).get("fact_id") == fact
         missing = {c["code"] for c in plan["missing"]["base_metrics"]}
         assert {"result_chars", "success_calls", "failed_calls"} <= missing, missing
@@ -356,7 +361,11 @@ COMMIT;
 """, stdin=True)
         plan = client.call(PLAN, {"scenario_id": scenario})
         assert plan.get("ok") is True, plan
-        assert plan.get("ready_to_apply") is False
+        # task_0010：事实名称/粒度可按场景名 + 声明粒度兜底，fact_bootstrap 非阻断；
+        # 缺中文名同样是非阻断可选补充，ready_to_apply 不再是 False。
+        counts = plan.get("question_counts") or {}
+        assert counts.get("blocking") == 0, plan.get("questions")
+        assert plan.get("ready_to_apply") is True, plan.get("questions")
         assert plan.get("target_fact") is None
         assert plan.get("target_source") == "create"
         # 新事实名称/粒度按场景名与 SQL 声明兜底：不再追问 fact_label，只回非阻断 bootstrap

@@ -8,6 +8,7 @@
 4. 指标匹配对 DISTINCT、FILTER 差异有惩罚，不会把不同口径当同一指标；
 5. UNION / CTE 等不支持的 SQL 明确返回 unsupported，不猜。
 """
+import hashlib
 import json
 import os
 import re
@@ -246,6 +247,8 @@ def main() -> int:
         and ke_semantic._grain_relation(["session_id", "message_id", "agent_id"], ["session_id", "message_id"]) == "scenario_contains")
 
     # 015 两个 golden 场景：sql_semantics.answers 自包含，plan 不依赖调用方补答案。
+    # 注意：这是**历史配置回放夹具（legacy config replay）**，只保证旧配置仍能解析；
+    # 它不是 SQL 提取能力的证据（空 answers 契约见 _task0010_checks()）。
     golden_text = H.read(os.path.join(H.REPO, "sql", "analytics",
                                       "015_golden_semantic_definitions.sql"))
     payloads = [json.loads(raw) for raw in
@@ -262,6 +265,7 @@ def main() -> int:
         and all("data_type" in f for f in (p["answers"].get("fields") or {}).values())
         for p in payloads)
     checks.update(_stage2_checks())
+    checks.update(_task0010_checks())
     return H.report(checks, "语义层提取（扫描/匹配）")
 
 
@@ -598,6 +602,383 @@ def _stage2_checks() -> dict:
         field_comments.get("labels", {}).get("agent_name") == "Agent 名称"
         and field_comments.get("fields", {}).get(
             "agent_name", {}).get("description") == "Agent 名称")
+
+    return checks
+
+
+# ---------------------------------------------------------------------------
+# task_0010 契约：空 answers / 最小补充 / plan_id 与审计 digest / SQL 优先 / 非阻断
+# ---------------------------------------------------------------------------
+_PROBE_FACT = {
+    "fact_id": "fact_e2e_probe", "code": "e2e_probe", "name": "探针事实",
+    "grain": "agent_name", "description": "",
+    "tables": [{"source_schema": "diag", "source_table": "probe_fact",
+                "role": "primary", "grain_keys": ["agent_name"]}],
+}
+
+
+def _probe_catalog(with_fact=True) -> dict:
+    catalog = {
+        "facts": [], "facts_by_id": {}, "fact_tables": [],
+        "fact_table_keys": {("diag", "probe_fact")},
+        "dimensions": [], "dimensions_by_id": {}, "dimension_tables": [],
+        "dimension_table_keys": set(), "dimension_table_map": {},
+        "dimension_binding_ids": set(), "dimension_columns": [],
+    }
+    if with_fact:
+        catalog["facts"] = [dict(_PROBE_FACT)]
+        catalog["facts_by_id"] = {_PROBE_FACT["fact_id"]: dict(_PROBE_FACT)}
+        catalog["fact_tables"] = [{"fact_id": _PROBE_FACT["fact_id"],
+                                   "source_schema": "diag",
+                                   "source_table": "probe_fact",
+                                   "role": "primary",
+                                   "grain_keys": ["agent_name"]}]
+    return catalog
+
+
+def _empty_fact_catalog() -> dict:
+    return {"base_metrics": [], "derived_metrics": [], "fact_fields": [],
+            "mappings": [], "fact_dimensions": [], "by_semantic": {}}
+
+
+_STUB_NAMES = ("_load_scenario", "_scenario_facts", "_load_catalog",
+               "_load_fact_catalog", "_one", "_rows", "_active_binding",
+               "_binding_id_exists", "_write_enabled")
+
+
+def _stub_semantic_db(scenario, scenario_facts, catalog, fact_catalog,
+                      write_enabled=False):
+    """把 ke_semantic 的 DB/写开关替换成内存 stub；返回 restore 函数。"""
+    originals = {name: getattr(ke_semantic, name) for name in _STUB_NAMES}
+    ke_semantic._load_scenario = lambda _sid: scenario
+    ke_semantic._scenario_facts = lambda _sid: list(scenario_facts)
+    ke_semantic._load_catalog = lambda: catalog
+    ke_semantic._load_fact_catalog = lambda _fid: fact_catalog
+    ke_semantic._one = lambda *a, **k: {}
+    ke_semantic._rows = lambda *a, **k: []
+    ke_semantic._active_binding = lambda *a, **k: {
+        "binding_id": "bind_e2e_probe", "service_id": "svc_e2e_probe"}
+    ke_semantic._binding_id_exists = lambda *a, **k: False
+    ke_semantic._write_enabled = lambda: write_enabled
+
+    def restore():
+        for name, value in originals.items():
+            setattr(ke_semantic, name, value)
+    return restore
+
+
+def _probe_scenario(sql, name="探针场景", semantics=None,
+                    sid="e2e_sc_probe") -> dict:
+    return {"scenario_id": sid, "name": name, "status": "active",
+            "service_id": "svc_e2e_probe", "service_status": "active",
+            "database_type": "postgresql", "source_sql": sql,
+            "sql_semantics": semantics or {}}
+
+
+def _probe_plan(sql, answers=None, name="探针场景", semantics=None,
+                with_fact=True, fact_catalog=None,
+                fact_table=None, dimension_tables=None) -> dict:
+    """不连库跑 _plan_core；场景语义/事实目录全部来自入参。"""
+    scenario = _probe_scenario(sql, name, semantics)
+    restore = _stub_semantic_db(
+        scenario, [dict(_PROBE_FACT)] if with_fact else [],
+        _probe_catalog(with_fact), fact_catalog or _empty_fact_catalog())
+    try:
+        return ke_semantic._plan_core(
+            scenario_id=scenario["scenario_id"], answers=answers,
+            fact_table=fact_table, dimension_tables=dimension_tables)
+    finally:
+        restore()
+
+
+def _probe_apply(sql, answers=None, name="探针场景", semantics=None,
+                 with_fact=True, fact_catalog=None, plan_id="",
+                 confirm=True, dry_run=True) -> dict:
+    scenario = _probe_scenario(sql, name, semantics)
+    restore = _stub_semantic_db(
+        scenario, [dict(_PROBE_FACT)] if with_fact else [],
+        _probe_catalog(with_fact), fact_catalog or _empty_fact_catalog(),
+        write_enabled=True)
+    try:
+        return ke_semantic.scenario_semantic_apply(
+            scenario_id=scenario["scenario_id"], kb_id="kb_e2e_probe",
+            answers=answers, plan_id=plan_id, confirm=confirm,
+            dry_run=dry_run)
+    finally:
+        restore()
+
+
+def _plan_hash(plan: dict) -> str:
+    """独立实现有效计划指纹：version/scenario_ids/sql_hashes/fact/plan/actions。"""
+    payload = {"version": 1, "scenario_ids": plan["scenario_ids"],
+               "sql_hashes": plan["sql"]["hashes"],
+               "fact_id": plan["plan"]["fact_id"],
+               "plan_fact": plan["plan"], "actions": plan["actions"]}
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                   separators=(",", ":")).encode("utf-8")).hexdigest()[:32]
+
+
+def _actions(plan: dict, kind: str) -> list:
+    return [a["data"] for a in plan.get("actions") or []
+            if a.get("kind") == kind]
+
+
+def _task0010_checks() -> dict:
+    checks = {}
+    sql_alias = ('-- grain: agent_name\n'
+                 'SELECT f.agent_name AS "Agent 名称", '
+                 'count(*) AS "调用次数", '
+                 'sum(f.result_chars) AS "返回字符数" '
+                 'FROM diag.probe_fact f GROUP BY f.agent_name')
+
+    # 0) validate 只做静态检查，必须显式标记未执行 SQL，供任务页强制 run_select
+    scenario_v = _probe_scenario(sql_alias)
+    restore_v = _stub_semantic_db(
+        scenario_v, [dict(_PROBE_FACT)], _probe_catalog(),
+        _empty_fact_catalog())
+    try:
+        validate_v = ke_semantic.scenario_semantic_validate(
+            scenario_id=scenario_v["scenario_id"])
+    finally:
+        restore_v()
+    checks["validate 不执行 SQL：标记 requires_run_select"] = (
+        validate_v.get("sql_ok") is True
+        and validate_v.get("sql_executed") is False
+        and validate_v.get("requires_run_select") is True
+        and "run_select" in str(validate_v.get("hint") or ""))
+
+    # 1) 空 answers：SQL 中文别名自带语义，第一次 plan 即可 apply
+    plan_a = _probe_plan(sql_alias)
+    checks["空 answers：中文别名不追问"] = (
+        plan_a.get("ready_to_apply") is True
+        and plan_a.get("questions") == []
+        and plan_a.get("question_counts") == {"blocking": 0, "optional": 0})
+    checks["空 answers：动作使用 SQL 别名"] = (
+        {m.get("name") for m in _actions(plan_a, "base_metric")}
+        == {"调用次数", "返回字符数"}
+        and {f.get("name") for f in _actions(plan_a, "fact_field")}
+        == {"Agent 名称", "返回字符数"})
+    # 有效 answers 会归一成 {labels:{}, fields:{}}，digest 非空；空值本身必须回 ""
+    checks["审计 digest：空值返回空、非空稳定"] = (
+        ke_semantic._digest({}) == "" and ke_semantic._digest(None) == ""
+        and plan_a.get("user_answers_digest") == ""
+        and plan_a.get("scenario_semantics_digest") == ""
+        and len(plan_a.get("answers_digest") or "") == 32)
+
+    # 2) 缺中文名/枚举：只回非阻断可选问题；bool 不伪造值域
+    #    布尔语义来自 FILTER（裸列/WHERE 不会把列标成 boolean）
+    sql_bool = ('SELECT f.tool_success, count(*) AS calls, '
+                'count(*) FILTER (WHERE f.tool_success) AS success_calls, '
+                'sum(f.args_chars) AS args_chars '
+                'FROM diag.probe_fact f GROUP BY f.tool_success')
+    plan_b0 = _probe_plan(sql_bool)
+    optional_b0 = [q for q in plan_b0.get("questions") or []
+                   if not q.get("blocking")]
+    blocking_b0 = [q for q in plan_b0.get("questions") or [] if q.get("blocking")]
+    counts_b0 = plan_b0.get("question_counts") or {}
+    checks["缺中文名/枚举只产生可选问题"] = (
+        plan_b0.get("ready_to_apply") is True
+        and counts_b0.get("blocking") == 0
+        and counts_b0.get("optional") == len(optional_b0)
+        and {"label", "enum"} <= {q.get("kind") for q in optional_b0}
+        and not blocking_b0 and len(optional_b0) >= 2)
+    checks["非阻断 hint 区分 blocking/optional"] = (
+        "非阻断" in str(plan_b0.get("hint") or "")
+        and "apply" in str(plan_b0.get("hint") or ""))
+    bool_field_b0 = next(f for f in _actions(plan_b0, "fact_field")
+                         if f.get("code") == "tool_success")
+    checks["bool 无 answers 不伪造值域/枚举"] = (
+        bool_field_b0.get("name") == "tool_success"
+        and bool_field_b0.get("value_domain") == ""
+        and bool_field_b0.get("is_enum") is True
+        and not _actions(plan_b0, "enum_mapping"))
+
+    answers_b1 = {"enums": {"tool_success": {"true": "成功", "false": "失败"}},
+                  "labels": {"args_chars": "参数体量"}}
+    plan_b1 = _probe_plan(sql_bool, answers=answers_b1)
+    enums_b1 = _actions(plan_b1, "enum_mapping")
+    checks["最小 answers 补齐枚举/名称"] = (
+        not any(q.get("kind") == "enum" for q in plan_b1.get("questions") or [])
+        and {e.get("semantic_label") for e in enums_b1} == {"成功", "失败"}
+        and {e.get("physical_value") for e in enums_b1} == {"t", "f"}
+        and {m.get("name") for m in _actions(plan_b1, "base_metric")}
+        >= {"参数体量", "calls"}
+        and plan_b1.get("ready_to_apply") is True)
+    checks["可选补充减少但仍可 apply"] = (
+        (plan_b1.get("question_counts") or {}).get("optional", 0)
+        < (plan_b0.get("question_counts") or {}).get("optional", 0)
+        and (plan_b1.get("question_counts") or {}).get("blocking") == 0)
+    out_replay = _probe_apply(
+        sql_bool, answers=plan_b1.get("plan_answers"),
+        plan_id=plan_b1.get("plan_id") or "")
+    checks["plan_answers 可直接复用于 apply"] = (
+        out_replay.get("ok") is True and out_replay.get("applied") is False
+        and out_replay.get("plan_id") == plan_b1.get("plan_id"))
+
+    # 3) SQL 优先：中文别名/枚举提示/FILTER 归一/派生表达式/聚合
+    sql_conflict = ('SELECT count(*) AS "调用次数", '
+                    'count(*) FILTER (WHERE NOT f.tool_success) AS "失败次数", '
+                    'avg(f.result_chars)::numeric(18,1) AS "平均返回字符数", '
+                    'f.tool_success AS "执行结果（true=成功，false=失败）" '
+                    'FROM diag.probe_fact f GROUP BY f.tool_success')
+    plan_c = _probe_plan(sql_conflict, answers={
+        "labels": {"调用次数": "覆盖名称", "tool_success": "覆盖字段"},
+        "enums": {"tool_success": {"true": "OK", "false": "NG"}}})
+    metrics_c = {m.get("name"): m for m in _actions(plan_c, "base_metric")}
+    field_c = next(f for f in _actions(plan_c, "fact_field")
+                   if f.get("code") == "tool_success")
+    checks["SQL 中文别名优先于 answers.labels"] = (
+        {"调用次数", "失败次数"} <= set(metrics_c)
+        and "覆盖名称" not in metrics_c
+        and field_c.get("name") == "执行结果")
+    checks["SQL 枚举提示优先于 answers.enums"] = (
+        {e.get("semantic_label") for e in _actions(plan_c, "enum_mapping")}
+        == {"成功", "失败"})
+    checks["FILTER 口径 SQL 归一"] = (
+        metrics_c["失败次数"].get("filter_expression") == "tool_success=false")
+    derived_c = next(m.get("expression")
+                     for m in _actions(plan_c, "derived_metric")
+                     if m.get("name") == "平均返回字符数")
+    checks["派生表达式 SQL 归一"] = derived_c == "avg(result_chars)"
+
+    sql_agg = ('SELECT count(*) FILTER (WHERE NOT f.tool_success) AS failed_calls '
+               'FROM diag.probe_fact f')
+    plan_c2 = _probe_plan(sql_agg, answers={"metrics": {"failed_calls": {
+        "aggregation": "sum", "measure_expression": "args_chars", "unit": "行"}}})
+    metric_c2 = _actions(plan_c2, "base_metric")[0]
+    checks["聚合/度量表达式 SQL 优先"] = (
+        metric_c2.get("aggregation") == "count"
+        and metric_c2.get("measure_expression") == "*"
+        and metric_c2.get("unit") == "行")
+
+    sql_derived = ('SELECT avg(f.result_chars)::numeric(18,1) AS avg_result_chars '
+                   'FROM diag.probe_fact f')
+    plan_c3 = _probe_plan(sql_derived, answers={"metrics": {
+        "avg_result_chars": {"expression": "sum(result_bytes)"}}})
+    checks["派生表达式 SQL 优先于 answers"] = (
+        _actions(plan_c3, "derived_metric")[0].get("expression")
+        == "avg(result_chars)")
+
+    # 4) plan_id = 有效写计划哈希；answers/digest 只做审计指纹
+    checks["plan_id 独立复算一致"] = plan_a.get("plan_id") == _plan_hash(plan_a)
+    irrelevant = {"labels": {"not_a_column": "无关名称"},
+                  "metrics": {"not_a_metric": {"unit": "x"}}}
+    plan_d = _probe_plan(sql_alias, answers=irrelevant)
+    checks["不影响动作的 answers 不改变 plan_id"] = (
+        plan_d.get("plan_id") == plan_a.get("plan_id")
+        and plan_d.get("plan_answers") == irrelevant)
+    checks["answers_digest 是独立审计指纹"] = (
+        plan_d.get("user_answers_digest")
+        and plan_d.get("answers_digest")
+        and plan_d.get("user_answers_digest") != plan_a.get("user_answers_digest")
+        and plan_d.get("answers_digest") != plan_d.get("plan_id"))
+    plan_d2 = _probe_plan(sql_alias, answers=irrelevant)
+    checks["answers_digest 可复算稳定"] = (
+        plan_d2.get("answers_digest") == plan_d.get("answers_digest")
+        and plan_d2.get("user_answers_digest")
+        == plan_d.get("user_answers_digest"))
+    checks["影响动作的 answers 改变 plan_id"] = (
+        plan_b1.get("plan_id") != plan_b0.get("plan_id"))
+
+    semantics = {"answers": {"labels": {"args_chars": "参数体量"}},
+                 "field_comments": {"tool_success": "执行结果"}}
+    plan_e = _probe_plan(sql_bool, semantics=semantics)
+    field_e = next(f for f in _actions(plan_e, "fact_field")
+                   if f.get("code") == "tool_success")
+    checks["场景 sql_semantics 并入有效 answers"] = (
+        plan_e.get("answers_digest")
+        and plan_e.get("user_answers_digest") == ""
+        and plan_e.get("scenario_semantics_digest")
+        and plan_e.get("answers_digest") != plan_e.get("scenario_semantics_digest"))
+    checks["plan_answers 只含调用方输入"] = plan_e.get("plan_answers") == {}
+    checks["field_comments 持久补字段中文名"] = (
+        field_e.get("name") == "执行结果"
+        and field_e.get("description") == "执行结果")
+
+    plan_f = _probe_plan(sql_alias, answers={"tables": ["diag.probe_fact"]})
+    checks["answers.tables 忽略但仍可 plan"] = (
+        "tables" not in (plan_f.get("plan_answers") or {})
+        and "tables" in (plan_f.get("ignored_answers") or [])
+        and plan_f.get("plan_id") == plan_a.get("plan_id"))
+    clean, ignored = ke_semantic._clean_answers(
+        {"field_comments": {"agent_name": "Agent 名称"}})
+    checks["field_comments 是契约 key"] = (
+        "field_comments" in clean and not ignored)
+
+    # 5) apply 边界：缺关键 answers → needs_confirmation；旧 plan_id → plan_stale
+    # 真正的“无事实表”才是 blocking；有 FROM 表但事实未登记按场景名/表名 bootstrap。
+    sql_no_from = 'SELECT count(*) AS calls'
+    plan_g0 = _probe_plan(sql_no_from, name="probe scenario", with_fact=False)
+    checks["无事实表 -> 阻断"] = (
+        plan_g0.get("ok") is False
+        and any(b.get("kind") == "no_fact_table" for b in plan_g0.get("blocking") or []))
+    # 单场景同名不同口径 -> blocking question（ok 仍为 true，apply 必须 needs_confirmation）
+    sql_metric_conflict = ('SELECT sum(f.result_chars) AS "总量", '
+                           'max(f.result_chars) AS "总量" '
+                           'FROM diag.probe_fact f')
+    plan_g = _probe_plan(sql_metric_conflict)
+    checks["指标口径冲突 -> blocking question"] = (
+        plan_g.get("ok") is True
+        and plan_g.get("ready_to_apply") is False
+        and any(q.get("kind") == "metric_conflict" and q.get("blocking")
+                for q in plan_g.get("questions") or [])
+        and (plan_g.get("question_counts") or {}).get("blocking", 0) >= 1)
+    out_g = _probe_apply(sql_metric_conflict,
+                         plan_id=plan_g.get("plan_id") or "")
+    checks["apply 缺关键 answers -> needs_confirmation"] = (
+        out_g.get("error") == "needs_confirmation"
+        and (out_g.get("question_counts") or {}).get("blocking", 0) >= 1)
+    out_h = _probe_apply(sql_alias, plan_id="stale_plan_id_0000000000000000")
+    checks["apply 旧 plan_id -> plan_stale"] = (
+        out_h.get("error") == "plan_stale"
+        and out_h.get("expected_plan_id") == plan_a.get("plan_id"))
+    out_i = _probe_apply(sql_bool, answers=answers_b1,
+                         plan_id=plan_b1.get("plan_id") or "")
+    checks["可选问题不阻断 dry_run apply"] = (
+        out_i.get("ok") is True and out_i.get("applied") is False
+        and out_i.get("dry_run") is True
+        and (out_i.get("summary") or {}).get("base_metric", 0) >= 1)
+    out_preview = _probe_apply(sql_bool, answers=answers_b1,
+                               plan_id=plan_b1.get("plan_id") or "",
+                               confirm=False, dry_run=True)
+    checks["dry_run 预览不需要 confirm"] = (
+        out_preview.get("ok") is True and out_preview.get("dry_run") is True
+        and bool(out_preview.get("actions")))
+    out_write = _probe_apply(sql_bool, answers=answers_b1,
+                             plan_id=plan_b1.get("plan_id") or "",
+                             confirm=False, dry_run=False)
+    checks["真正写库仍要求 confirm"] = (
+        out_write.get("error") == "confirmation_required")
+
+    # 6) 新事实 bootstrap 非阻断；英文场景名/表名也能兜底；value_domain 只来自 answers
+    plan_j = _probe_plan(sql_alias, name="刷新探针场景", with_fact=False)
+    plan_j_en = _probe_plan(sql_alias, name="probe scenario", with_fact=False)
+    checks["新事实 bootstrap 非阻断可 apply"] = (
+        plan_j.get("ready_to_apply") is True
+        and (plan_j.get("question_counts") or {}).get("blocking") == 0
+        and any(q.get("kind") == "fact_bootstrap" and not q.get("blocking")
+                for q in plan_j.get("questions") or [])
+        and bool(_actions(plan_j, "fact_create")))
+    checks["英文场景名新事实 bootstrap 不阻断"] = (
+        plan_j_en.get("ready_to_apply") is True
+        and (plan_j_en.get("question_counts") or {}).get("blocking") == 0
+        and any(q.get("kind") == "fact_label" and not q.get("blocking")
+                for q in plan_j_en.get("questions") or [])
+        and bool(_actions(plan_j_en, "fact_create")))
+    plan_k = _probe_plan(sql_bool, answers={"fields": {"tool_success": {
+        "value_domain": "成功 / 失败", "is_enum": True}}})
+    field_k = next(f for f in _actions(plan_k, "fact_field")
+                   if f.get("code") == "tool_success")
+    checks["value_domain 只来自 answers"] = (
+        field_k.get("value_domain") == "成功 / 失败")
+    plan_l = _probe_plan(sql_bool, answers={
+        "enums": {"tool_success": {"true": "成功"}}})
+    checks["enum_mapping 只写已给标签"] = (
+        [e.get("semantic_label") for e in _actions(plan_l, "enum_mapping")]
+        == ["成功"]
+        and any(q.get("kind") == "enum" and not q.get("blocking")
+                for q in plan_l.get("questions") or []))
 
     return checks
 

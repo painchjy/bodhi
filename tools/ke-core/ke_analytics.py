@@ -631,6 +631,15 @@ def _synonyms_text(value: Any) -> str:
     return "、".join(out) or "—"
 
 
+def _value_domain_text(value: Any) -> str:
+    """值域说明（给人/LLM 阅读）；空值统一显示为“—”。
+
+    枚举物理值到业务标签的映射仍由 `analytics.enum_mapping` 负责，
+    页面只展示值域描述，不把枚举映射混进事实字段表。
+    """
+    return _s(value).strip() or "—"
+
+
 def _join_keys_text(value: Any) -> str:
     items = _json(value, [])
     if not isinstance(items, (list, tuple)):
@@ -660,7 +669,11 @@ def _metric_formula(metric: dict) -> str:
 
 
 def render_fact_page(spec: dict) -> str:
-    """事实页：粒度键/维度/指标/描述字段；指标带业务定义与计算口径。"""
+    """事实页：粒度键/维度/指标/度量与描述字段；字段带值域说明。
+
+    `fact_field.value_domain` 只描述值域（枚举/范围/格式），供人和 LLM 阅读；
+    枚举物理值映射仍由 `enum_mapping` 负责，不在本页渲染。
+    """
     lines = ["# 事实：%s" % _s(spec.get("name") or spec.get("fact_id")),
              "",
              "- 粒度：%s" % _s(spec.get("grain") or "（未填写）"),
@@ -765,10 +778,11 @@ def render_fact_page(spec: dict) -> str:
                    if _s(f.get("semantic_role")) != "measure"]
     lines += ["## 度量字段", ""]
     if measure_fields:
-        lines += _table(["字段", "同义词/别名", "编码", "类型", "单位", "说明"], [
+        lines += _table(["字段", "同义词/别名", "编码", "类型", "单位", "值域", "说明"], [
             [f.get("name"), _synonyms_text(f.get("synonyms")),
              f.get("code"), f.get("data_type"),
-             f.get("unit") or "—", f.get("description")]
+             f.get("unit") or "—", _value_domain_text(f.get("value_domain")),
+             f.get("description")]
             for f in measure_fields])
     else:
         lines.append("（无）")
@@ -777,10 +791,11 @@ def render_fact_page(spec: dict) -> str:
     lines += ["## 描述字段", ""]
     if desc_fields:
         lines += _table(["字段", "同义词/别名", "编码", "类型", "语义角色",
-                         "单位", "枚举", "说明"], [
+                         "单位", "值域", "枚举", "说明"], [
             [f.get("name"), _synonyms_text(f.get("synonyms")),
              f.get("code"), f.get("data_type"),
              f.get("semantic_role") or f.get("role"), f.get("unit") or "—",
+             _value_domain_text(f.get("value_domain")),
              "是" if f.get("is_enum") else "否", f.get("description")]
             for f in desc_fields])
     else:

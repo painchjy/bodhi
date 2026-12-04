@@ -321,6 +321,39 @@ def test_fixture_analysis_dry_run_matches_expectations():
                for w in analysis["warnings"]), analysis["warnings"]
 
 
+def test_fixture_empty_answers_needs_no_optional_questions():
+    """task_0010：中文别名 + 无布尔字段 => `answers={}` 不产生 label/enum 追问。
+
+    这是 live `_save_plan_apply`（assert not plan["questions"]）的静态前置守卫：
+    给夹具新增列时，若它没有中文别名或是布尔字段，必须同时给 label/enum 语义
+    （列别名提示或 `row.answers`），否则 live 会因非阻断问题断言失败。
+    """
+    core = str(REPO / "tools" / "ke-core")
+    if core not in sys.path:
+        sys.path.insert(0, core)
+    import ke_semantic  # noqa: PLC0415
+    import ke_semantic_sql  # noqa: PLC0415
+
+    fact = K.manifest()["fact"]
+    for row in K.scenarios():
+        analysis = ke_semantic._analyze(
+            ke_semantic_sql.parse_sql(row["source_sql"]),
+            _static_catalog(), fact["fact_id"])
+        for metric in analysis["metrics"]:
+            name = ke_semantic._first_label(
+                metric["label"], "", metric["alias"], metric["code"])
+            assert ke_semantic._has_cjk(name), (
+                row["scenario_id"], "metric 缺中文别名", metric)
+        for field in analysis["fields"]:
+            name = ke_semantic._first_label(
+                ke_semantic._strip_enum_hint(field["label"]), "",
+                field["alias"], field["code"])
+            assert ke_semantic._has_cjk(name), (
+                row["scenario_id"], "field 缺中文别名", field)
+            assert not field.get("boolean"), (
+                row["scenario_id"], "布尔字段需在别名或 answers 里给枚举", field)
+
+
 def test_diff_classification_expected_vs_regression():
     base = _base_snapshot()
     current = json.loads(json.dumps(base))
