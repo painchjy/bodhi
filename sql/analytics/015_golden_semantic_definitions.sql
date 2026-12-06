@@ -1,3 +1,5 @@
+-- Historical golden fixture only: the embedded answers are kept for test replay;
+-- 020_drop_legacy_answers.sql strips them from the actual database after init.
 BEGIN;
 ALTER TABLE analytics.scenario ADD COLUMN IF NOT EXISTS sql_semantics jsonb NOT NULL DEFAULT '{}'::jsonb;
 UPDATE analytics.scenario SET sql_semantics = $json${

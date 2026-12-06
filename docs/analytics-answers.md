@@ -1,9 +1,15 @@
-# 语义层 `answers` 契约（2026-12-02 修订）
+# 语义层输入契约（questions / decisions / supplements）
 
-`answers` 只回答 **SQL 里提不出来、但生成/解释 SQL 必需的语义**。  
-SQL 中文别名、表名、已登记配置能给出的内容，不再要求 `answers` 重复。
+> 2026-12-04 修订：`answers` 仅保留为兼容别名，等价于 `supplements`；
+> 新调用使用 `decisions` + `supplements`。旧场景 `sql_semantics.answers`
+> **不再读取**，迁移时必须清理。
 
-## 1. 不放进 answers 的内容
+- `decisions`：按 blocking question 的 option 做确定性选择（select/create/reject/keep_existing）。
+- `supplements`：SQL 提不出的非决策语义（labels/enums/metrics/fields），优先进
+  `field_comments` 或未来业务元数据工具。
+- 缺中文名/枚举属 `suggestions`，不阻断 apply；不应为了它们伪造 `answers`。
+
+## 1. 不放进 supplements 的内容
 
 | 内容 | 真源 |
 |---|---|
@@ -13,138 +19,153 @@ SQL 中文别名、表名、已登记配置能给出的内容，不再要求 `an
 | 指标聚合、过滤条件 | SQL 解析 |
 | 物理表名 / 列名 | SQL 解析 + `fact_table` / `field_mapping` |
 
-**不再有 `answers.tables`。**
+**不再有 `answers.tables`。旧场景 `sql_semantics.answers` 也不再读取。**
 
-## 2. 最终 shape
+## 2. Question / decision / supplement shape
 
-> 新增快捷入口：`field_comments: {字段名: "中文注释"}`。设计人员可从 Excel 两列
-> （字段名 / 中文注释）直接粘贴；plan 会自动映射为字段 label + description。
-> 也可放在场景 `sql_semantics.field_comments`（顶层），不要求写完整 answers。
+**blocking question** 带稳定 `id` 和只能选 `options`：
 
 ```json
 {
-  "labels": {
-    "metric_code_or_alias_or_label": "中文名",
-    "field_code": "中文名"
-  },
-  "enums": {
-    "field_code": {"true": "成功", "false": "失败"}
-  },
-  "metrics": {
-    "code_or_alias": {
-      "code": "可选：显式英文 code",
-      "unit": "次",
-      "data_type": "integer",
-      "aggregation": "sum",
-      "additivity": "additive",
-      "measure_expression": "result_chars",
-      "filter_description": "仅统计 tool_success=true 的记录",
-      "additivity_scope": {"reason": "distinct/avg 跨分组不可直接相加"},
-      "metric_grain": "session_id + message_id + tool_call_id",
-      "synonyms": ["调用次数", "工具使用次数"],
-      "description": "指标目的/用途/口径说明"
+  "questions": [
+    {
+      "id": "q_metric_conflict_ab12cd34",
+      "kind": "metric_conflict",
+      "blocking": true,
+      "status": "open",
+      "options": [
+        {"id": "keep_existing", "action": "keep_existing"},
+        {"id": "reject", "action": "reject"}
+      ],
+      "answer_schema": {"option": "string", "reason": "string?"}
     }
-  },
-  "fields": {
-    "column_or_code": {
-      "data_type": "text",
-      "role": "display",
-      "semantic_role": "descriptive",
-      "unit": "",
-      "synonyms": ["字段别名"],
-      "is_enum": false,
-      "value_domain": "可选：0~100 / YYYY-MM-DD / true=成功",
-      "description": "字段用途"
-    }
-  },
-  "fact": {
-    "create": true,
-    "fact_id": "可选",
-    "code": "可选",
-    "name": "中文事实名",
-    "grain": "session_id + message_id",
-    "description": "事实用途/口径"
-  },
-  "by_scenario": {
-    "sc_1": {
-      "labels": {"...": "..."},
-      "metrics": {"...": {}}
-    }
+  ],
+  "suggestions": [
+    {"id": "q_label_...", "kind": "label", "blocking": false,
+     "prompt": "可选补充：字段中文名..."}
+  ]
+}
+```
+
+**decisions** 只按 question id 选 option，不接受 actions：
+
+```json
+{
+  "decisions": {
+    "q_metric_conflict_ab12cd34": {"option": "keep_existing", "reason": "保留旧指标"}
   }
 }
 ```
+
+**supplements** 只放非决策语义（兼容旧 answers 顶层 key）：
+
+```json
+{
+  "supplements": {
+    "labels": {"field_code": "中文名"},
+    "enums": {"field_code": {"true": "成功", "false": "失败"}},
+    "metrics": {
+      "code_or_alias": {
+        "unit": "次",
+        "description": "指标目的/用途",
+        "additivity": "additive"
+      }
+    },
+    "fields": {
+      "column_or_code": {
+        "description": "字段用途",
+        "semantic_role": "descriptive",
+        "unit": "",
+        "value_domain": "0~100 / YYYY-MM-DD"
+      }
+    },
+    "by_scenario": {"sc_1": {"labels": {"...": "..."}}}
+  }
+}
+```
+
+`field_comments: {字段名: "中文注释"}` 仍可写在场景 `sql_semantics` 中持久保存；
+plan 自动映射为字段 label + description。
 
 ## 3. 取值优先级
 
 | 语义 | 第一来源 | 第二来源 | 第三来源 | 缺失时 |
 |---|---|---|---|---|
-| 指标中文名 | SQL `AS "中文"` | `answers.by_scenario[scenario_id].labels` | `answers.labels` | 可选补充 |
-| 指标 code | 英文 alias | `answers.metrics.code` | label hash 自动生成 | 不阻断 |
-| 指标聚合 | SQL（`sum/count/avg/...`） | `answers.metrics.aggregation`（仅 SQL 无聚合时） | — | 自动 |
-| 过滤口径 | SQL `FILTER (WHERE ...)`，写入前归一（`tool_success=false`） | `answers.metrics.filter_expression`（仅 SQL 无过滤时） | — | 自动 |
-| 单位/类型/可加性 | `answers.metrics` | 按聚合/列名推断 | — | 可空；不阻断 |
-| 度量表达式 | SQL 聚合参数 `arg`（`count(*)` → `*`） | `answers.metrics.measure_expression`（仅 SQL 无参数时） | source column | 自动 |
-| 派生表达式 | SQL 表达式（去别名/CAST/空白归一） | `answers.metrics.expression`（仅 SQL 无表达式时） | — | 自动 |
-| 指标粒度/过滤说明 | `answers.metrics` | 事实粒度/过滤表达式 | — | 自动兜底 |
-| 字段语义角色/单位 | `answers.fields` | `role`/列名推断 | — | 可空 |
-| 字段中文名 | SQL alias | `answers.by_scenario` / `answers.labels` | 列名 | 可选补充 |
-| 字段值域说明 | `answers.fields.value_domain` | — | — | 留空（不伪造） |
-| 枚举 | SQL alias 里的 `true=成功` | `answers.enums` | — | 可选补充（物理值兜底） |
-| 事实名称 | `answers.fact.name` | 场景名称 | 表名 | 不阻断 |
-| 事实粒度 | `answers.fact.grain` | `-- grain:` | GROUP BY 事实列 | `row` + warning |
+| 指标中文名 | SQL `AS "中文"` | `supplements.by_scenario[scenario_id].labels` | `supplements.labels` | 可选补充 |
+| 指标 code | 英文 alias | `supplements.metrics.code` | label hash 自动生成 | 不阻断 |
+| 指标聚合 | SQL（`sum/count/avg/...`） | `supplements.metrics.aggregation`（仅 SQL 无聚合时） | — | 自动 |
+| 过滤口径 | SQL `FILTER (WHERE ...)`，写入前归一（`tool_success=false`） | `supplements.metrics.filter_expression`（仅 SQL 无过滤时） | — | 自动 |
+| 单位/类型/可加性 | `supplements.metrics` | 按聚合/列名推断 | — | 可空；不阻断 |
+| 度量表达式 | SQL 聚合参数 `arg`（`count(*)` → `*`） | `supplements.metrics.measure_expression`（仅 SQL 无参数时） | source column | 自动 |
+| 派生表达式 | SQL 表达式（去别名/CAST/空白归一） | `supplements.metrics.expression`（仅 SQL 无表达式时） | — | 自动 |
+| 指标粒度/过滤说明 | `supplements.metrics` | 事实粒度/过滤表达式 | — | 自动兜底 |
+| 字段语义角色/单位 | `supplements.fields` | `role`/列名推断 | — | 可空 |
+| 字段中文名 | SQL alias | `supplements.by_scenario` / `supplements.labels` | 列名 | 可选补充 |
+| 字段值域说明 | `supplements.fields.value_domain` | — | — | 留空（不伪造） |
+| 枚举 | SQL alias 里的 `true=成功` | `supplements.enums` | — | 可选补充（物理值兜底） |
+| 事实名称 | `supplements.fact.name` | 场景名称 | 表名 | 不阻断 |
+| 事实粒度 | `supplements.fact.grain` | `-- grain:` | GROUP BY 事实列 | `row` + warning |
 
 **SQL 优先（task_0010）**：名称、聚合、`FILTER` 口径、派生表达式、`measure_expression`
-一律先取 SQL 解析值；`answers` 只在 SQL 没有该信息时补位，不覆盖 SQL 已表达的语义。
-`value_domain` 例外：它只来自 `answers.fields.value_domain`，是给人/LLM 的值域说明；
-布尔字段没有 `answers.enums` 时保留物理原值（PostgreSQL 为 `t/f`），不编造值域；
+一律先取 SQL 解析值；`supplements` 只在 SQL 没有该信息时补位，不覆盖 SQL 已表达的语义。
+`value_domain` 例外：它只来自 `supplements.fields.value_domain`，是给人/LLM 的值域说明；
+布尔字段没有 `supplements.enums` 时保留物理原值（PostgreSQL 为 `t/f`），不编造值域；
 `enum_mapping` 只写已给出标签的枚举行（`add_enums` 跳过空标签）。
 
 ## 4. 批量合并
 
 - `scenario_semantic_plan` / `scenario_semantic_apply` 支持 `scenario_ids=[...]`：只加载一次配置、
   合并分析（指标/字段/维度/事实表），**一个 `plan_id`、一次 apply 事务**；`scenario_id` 单场景用法保持兼容。
-- 全局 `answers` 先合并，`answers.by_scenario[scenario_id]` 覆盖局部。
-- 场景 `sql_semantics.field_comments` 作为字段中文语义输入；`answers` 只作为本次 plan/apply 的工具入参，**不再写回场景**。
-- 同一指标 code 在不同场景出现不同 label / 不同公式 → 返回 `questions` 冲突项，不静默选择。
-- 不把 `answers` 写回 `scenario.sql_semantics`；场景页只保留 `field_comments`（字段名→中文注释）。指标名称/单位/口径由 SQL 别名、聚合表达式和配置表生成。
+- 全局 `supplements` 先合并，`supplements.by_scenario[scenario_id]` 覆盖局部。
+- 场景 `sql_semantics.field_comments` 作为字段中文语义输入；`supplements` 只作为本次 plan/apply 的工具入参，**不写回场景**。
+- 同一指标 code 在不同场景出现不同 label / 不同公式 → 返回 blocking `questions`；用 `decisions` 选择 `keep_existing` 或 `reject`，不静默选择。
+- 不把 `supplements` 写回 `scenario.sql_semantics`；场景页只保留 `field_comments`（字段名→中文注释）。指标名称/单位/口径由 SQL 别名、聚合表达式和配置表生成。
+- `answers` 仅作为兼容入口，等价于 `supplements`；新代码不要依赖它。
 - 批量 apply 只同步这些场景绑定的具体服务页，不触碰其它 active 服务。
 
 ## 4.1 计划指纹与审计指纹（task_0010）
 
 - `plan_id` = **有效写计划**的 sha256[:32]，只覆盖
   `{version, scenario_ids, sql_hashes, fact_id, plan_fact, actions}`。
-  `answers`/digest 不参与哈希：补一条不影响动作的说明不会让已确认计划失效；
+  `decisions`/`supplements`/digest 不参与哈希：补一条不影响动作的说明不会让已确认计划失效；
   SQL/事实/字段指标/动作变化则必然换 `plan_id`。
-- `plan_answers` = 本次 `_clean_answers` 后的**调用方** answers（不含场景
-  `sql_semantics.answers`）；apply 原样回传即可精确复用。场景自带语义由 apply 重新合并。
-- `answers_digest` = 本次**有效 answers**（场景 `sql_semantics.answers` + `field_comments`
-  + 调用方 answers）的 canonical JSON sha256[:32]；
-  `user_answers_digest` = 仅调用方输入的 digest；`scenario_semantics_digest` =
-  场景 `sql_semantics` 原文（含 `definitions`）的 digest。三者都是审计指纹，
-  `_digest` 对空值返回 `""`；注意有效 answers 会归一成带空 `labels`/`fields` 键的结构，
-  所以「调用方有没有给 answers」要看 `user_answers_digest`，plan 里的 `answers_digest` 通常非空。
+- `plan_decisions` / `plan_supplements` = 本次 clean 后的调用方输入；apply 原样回传即可精确复用。
+  `plan_answers` 仅保留为 `plan_supplements` 的兼容别名。
+- `decisions_digest` = 调用方 decisions 的 canonical JSON sha256[:32]；
+  `supplements_digest` = 有效 supplements（场景 `field_comments` + 调用方 supplements）的 digest；
+  `user_answers_digest` = 调用方 supplements 的兼容 digest；`scenario_semantics_digest` =
+  场景 `sql_semantics` 原文的 digest。四者都是审计指纹，`_digest` 对空值返回 `""`。
+- 旧场景 `sql_semantics.answers` 不再合并；检测到会在 `legacy_answers_ignored` 中列出。
+  需要迁移时先清理，保留 `field_comments` 即可。
 - `plan_inputs` 回显本次解析输入（scenario_ids/fact_id/mapping_service_id/fact_table/
   dimension_tables/sql_hash/target_fact_id），用于复现计划。`scenario_ids`、`fact_table`、
   `dimension_tables` 的**顺序**会影响动作顺序和 `plan_id`；apply 应复用同一顺序（或直接
   使用 plan_inputs）。`kb_id` 只决定页面同步目标，不参与 `plan_id`，plan/apply 应显式保持一致。
-- `question_counts = {blocking, optional}` 只统计 **questions**；`ready_to_apply` 还受
-  `plan.blocking`（如 `no_fact_table` / preflight）影响。调用方不要只看
-  `question_counts.blocking=0`，要看 `ok` 与 `ready_to_apply`。
+- `question_counts = {blocking, optional}`：`blocking` = open questions，
+  `optional` = suggestions；`ready_to_apply` 还受 `plan.blocking`（如 `no_fact_table` /
+  preflight）影响。调用方不要只看 `question_counts.blocking=0`，要看 `ok` 与
+  `ready_to_apply`。
 
 ## 4.2 非阻断补充与 apply 边界（task_0010）
 
-- `label` / `enum` / `fact_label` 问题 `blocking=false`：SQL alias、列名、物理值已兜底，
-  缺失时只提示「可稍后补」，**不阻断** `ready_to_apply` / apply。
-- 真实阻断项保持 `blocking=true`：`metric_conflict`（同 code 不同口径）、
-  `fact_selection`（多个事实）、`fact_creation`（无法兜底建事实）、
-  `fact_creation_required`（粒度不兼容）、`scenario_grain_mismatch`、preflight 失败。
-- `ready_to_apply` 只由 `blocking` 列表与 `blocking=true` 的问题决定；
+- `label` / `enum` / `fact_label` / `fact_bootstrap` 属于 **suggestions**：
+  SQL alias、列名、物理值已兜底，缺失时只提示「可稍后补」，**不阻断** `ready_to_apply` / apply。
+- `questions` **只保留 blocking 确定性决策**，并提供稳定 `id`、`options`、
+  `answer_schema`；目前支持：
+  - `fact_selection`：`select:<fact_id>` / `create` / `reject`；
+  - `fact_creation`、`fact_creation_required`：`create` / `reject`；
+  - `metric_conflict`：`keep_existing` / `reject`。
+- `decisions` 只能选 option；`reject` 会进入 `rejected_questions` 并阻断 apply；
+  `ignore` 仅用于非阻断 suggestion。
+- `ready_to_apply` 只由 `blocking` 列表与 open `questions` 决定；
   `scenario_semantic_apply` 的错误边界：
-  - `ready_to_apply=false` → `needs_confirmation`（附 `question_counts`）；
+  - `ready_to_apply=false` → `needs_confirmation`（附 `questions` / `suggestions` /
+    `rejected_questions` / `decision_errors`）；
   - 传入的 `plan_id` 与当前重算不一致 → `plan_stale`（SQL/事实/动作或 apply 参数变了）；
   - `dry_run=true` 只预览，不需要 `confirm=true`；
   - 真正写库（`dry_run=false`）未传 `confirm=true` → `confirmation_required`。
-- **不要复用旧 `plan_id`**：每次 plan 后用它自己的 `plan_id`；apply 的 answers 必须与 plan 完全一致。
+- **不要复用旧 `plan_id`**：每次 plan 后用它自己的 `plan_id`；apply 的 decisions/supplements
+  必须与 plan 完全一致。
 
 ## 4.3 `run_select` 必须实际执行（validate 只静态）
 
@@ -165,7 +186,7 @@ SQL 中文别名、表名、已登记配置能给出的内容，不再要求 `an
 - 不是第二份完整语义；不要求每个场景都填写。
 - SQL 别名能提取的内容优先，`sqlSemantics` 不重复。
 
-## 6. 示例：空库 3 场景（无需 answers）
+## 6. 示例：空库 3 场景（无需 supplements）
 
 ```sql
 -- A1
@@ -181,7 +202,8 @@ GROUP BY f.agent_name, f.model_id;
 {
   "scenario_ids": ["e2e_sc_a1", "e2e_sc_a2", "e2e_sc_a3"],
   "fact_table": "diag.agent_tool_call_fact",
-  "answers": {}
+  "decisions": {},
+  "supplements": {}
 }
 ```
 
@@ -198,11 +220,11 @@ GROUP BY f.agent_name, f.model_id;
 }
 ```
 
-`fact_table` / `dimension_tables` 仍走工具参数，不进 answers。
+`fact_table` / `dimension_tables` 仍走工具参数，不进 supplements。
 
 ## 8. 工具参数与稳定 code
 
-表角色/批量场景都走工具参数，不放进 `answers`：
+表角色/批量场景都走工具参数，不放进 `supplements`：
 
 | 参数 | 工具 | 含义 |
 |---|---|---|
@@ -216,8 +238,8 @@ GROUP BY f.agent_name, f.model_id;
   基础指标 `bm_<hash(名称)>`、派生指标 `dm_<hash(名称+表达式)>`；
   不同名称得到不同 code，同一名称同一口径跨场景自动合并。
 - 同名不同口径 → `questions.metric_conflict`（blocking），不覆盖已有定义。
-- 事实未匹配时按 `answers.fact.name → 场景名称 → 表名` 取名，
-  `answers.fact.grain → -- grain: → GROUP BY 事实列 → row` 取粒度；只回非阻断 `fact_bootstrap`。
+- 事实未匹配时按 `supplements.fact.name → 场景名称 → 表名` 取名，
+  `supplements.fact.grain → -- grain: → GROUP BY 事实列 → row` 取粒度；只回非阻断 `fact_bootstrap`。
 - 缺失 `binding` 不再阻断：preflight/plan 返回 `binding_actions[].action=create`，apply 自动补齐。
 
 ## 9. 校验

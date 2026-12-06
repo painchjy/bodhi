@@ -10,9 +10,9 @@ import ke_db
 import ke_semantic
 from mcp_client import MCP
 from test_analytics_semantic_extract import snapshot_fact, restore_fact, _kb_id
-# 注意（task_0010/0012）：`golden/*.json` 是**修复后 bodhi KB 的基线回放夹具**
-# （scenario.sql_semantics 自带历史 answers），只用于「删除语义后能否按场景配置重建」
-# 的回归；它不是 SQL 提取能力的证据（空 answers 的契约见 test_analytics_semantic.py）。
+# 注意（task_0010/0012）：`golden/*.json` 是**修复后 bodhi KB 的基线回放夹具**；
+# 旧场景 sql_semantics.answers 已废弃/不再读取。这里把 015 夹具的 answers 作为
+# **supplements** 传入，仅用于「删除语义后按配置重建」回归，不是 SQL 提取能力证据。
 # SQL 优先后 filter_expression 由 `_norm_filter` 归一（`tool_success=false`），
 # 因此比对必须归一化，不能逐字比历史 answers 里的 `tool_success = false`。
 E2E = os.environ.get("BODHI_RUN_ANALYTICS_E2E") == "1"
@@ -43,6 +43,18 @@ COMMIT;""" % (obj, q, obj, q, q, q, q, q, q)
 def _golden_snapshot(name: str) -> dict:
     data = json.loads((GOLDEN / name).read_text(encoding="utf-8"))
     return {k: json.dumps(v, ensure_ascii=False) for k, v in data.items()}
+
+
+def _fixture_supplements(scenario: str) -> dict:
+    """015 fixture answers are caller supplements now, not scenario state."""
+    text = (REPO / "sql" / "analytics" /
+            "015_golden_semantic_definitions.sql").read_text(encoding="utf-8")
+    pattern = (r"\$json\$(\{.*?\})\$json\$::jsonb\s+WHERE\s+scenario_id\s*=\s*'"
+               + re.escape(scenario) + r"'")
+    match = re.search(pattern, text, re.S)
+    if not match:
+        return {}
+    return (json.loads(match.group(1)).get("answers") or {})
 
 
 def _sem(snap, scenario: str = ""):
@@ -95,15 +107,18 @@ def test_golden_roundtrip_without_caller_answers():
             golden = _golden_snapshot(golden_name)
             assert _sem(golden, scenario) == _sem(snap, scenario), ("golden drift", fact)
             _delete_semantics(fact)
-            plan = c.call(PLAN, {"scenario_id": scenario})
+            supplements = _fixture_supplements(scenario)
+            plan = c.call(PLAN, {"scenario_id": scenario,
+                                 "supplements": supplements})
             assert plan.get("ok") and plan.get("ready_to_apply"), (
                 fact, plan.get("grain"), plan.get("questions"), plan.get("blocking"))
             assert not plan.get("questions"), plan.get("questions")
             assert plan["grain"]["compatible"] and plan["grain"]["relation"] in (
                 "exact", "fact_contains"), plan["grain"]
             out = c.call(APPLY, {"scenario_id": scenario, "kb_id": kb,
-                                 "plan_id": plan["plan_id"], "confirm": True,
-                                 "dry_run": False})
+                                 "plan_id": plan["plan_id"],
+                                 "supplements": supplements,
+                                 "confirm": True, "dry_run": False})
             assert out.get("ok") and out.get("applied"), out
             assert out["validation"]["converged"] is True, out.get("validation")
             after = _sem(snapshot_fact(fact), scenario)

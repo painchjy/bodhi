@@ -403,7 +403,7 @@ def _stage2_checks() -> dict:
         if a["kind"] == "fact_table"] == ["primary"]
     checks["fact_bootstrap 不阻断"] = any(
         q.get("kind") == "fact_bootstrap" and not q.get("blocking")
-        for q in facts["questions"])
+        for q in facts["suggestions"])
     # FROM 启发式（不传 fact_table）也必须给新事实主表 primary
     heuristic_boot = ke_semantic._analyze(
         ke_semantic_sql.parse_sql(
@@ -677,7 +677,8 @@ def _probe_scenario(sql, name="探针场景", semantics=None,
 
 def _probe_plan(sql, answers=None, name="探针场景", semantics=None,
                 with_fact=True, fact_catalog=None,
-                fact_table=None, dimension_tables=None) -> dict:
+                fact_table=None, dimension_tables=None,
+                decisions=None, supplements=None) -> dict:
     """不连库跑 _plan_core；场景语义/事实目录全部来自入参。"""
     scenario = _probe_scenario(sql, name, semantics)
     restore = _stub_semantic_db(
@@ -686,14 +687,16 @@ def _probe_plan(sql, answers=None, name="探针场景", semantics=None,
     try:
         return ke_semantic._plan_core(
             scenario_id=scenario["scenario_id"], answers=answers,
-            fact_table=fact_table, dimension_tables=dimension_tables)
+            fact_table=fact_table, dimension_tables=dimension_tables,
+            decisions=decisions, supplements=supplements)
     finally:
         restore()
 
 
 def _probe_apply(sql, answers=None, name="探针场景", semantics=None,
                  with_fact=True, fact_catalog=None, plan_id="",
-                 confirm=True, dry_run=True) -> dict:
+                 confirm=True, dry_run=True, decisions=None,
+                 supplements=None) -> dict:
     scenario = _probe_scenario(sql, name, semantics)
     restore = _stub_semantic_db(
         scenario, [dict(_PROBE_FACT)] if with_fact else [],
@@ -703,7 +706,7 @@ def _probe_apply(sql, answers=None, name="探针场景", semantics=None,
         return ke_semantic.scenario_semantic_apply(
             scenario_id=scenario["scenario_id"], kb_id="kb_e2e_probe",
             answers=answers, plan_id=plan_id, confirm=confirm,
-            dry_run=dry_run)
+            dry_run=dry_run, decisions=decisions, supplements=supplements)
     finally:
         restore()
 
@@ -773,11 +776,10 @@ def _task0010_checks() -> dict:
                 'sum(f.args_chars) AS args_chars '
                 'FROM diag.probe_fact f GROUP BY f.tool_success')
     plan_b0 = _probe_plan(sql_bool)
-    optional_b0 = [q for q in plan_b0.get("questions") or []
-                   if not q.get("blocking")]
-    blocking_b0 = [q for q in plan_b0.get("questions") or [] if q.get("blocking")]
+    optional_b0 = plan_b0.get("suggestions") or []
+    blocking_b0 = plan_b0.get("questions") or []
     counts_b0 = plan_b0.get("question_counts") or {}
-    checks["缺中文名/枚举只产生可选问题"] = (
+    checks["缺中文名/枚举只产生可选 suggestions"] = (
         plan_b0.get("ready_to_apply") is True
         and counts_b0.get("blocking") == 0
         and counts_b0.get("optional") == len(optional_b0)
@@ -796,10 +798,10 @@ def _task0010_checks() -> dict:
 
     answers_b1 = {"enums": {"tool_success": {"true": "成功", "false": "失败"}},
                   "labels": {"args_chars": "参数体量"}}
-    plan_b1 = _probe_plan(sql_bool, answers=answers_b1)
+    plan_b1 = _probe_plan(sql_bool, supplements=answers_b1)
     enums_b1 = _actions(plan_b1, "enum_mapping")
     checks["最小 answers 补齐枚举/名称"] = (
-        not any(q.get("kind") == "enum" for q in plan_b1.get("questions") or [])
+        not any(q.get("kind") == "enum" for q in plan_b1.get("suggestions") or [])
         and {e.get("semantic_label") for e in enums_b1} == {"成功", "失败"}
         and {e.get("physical_value") for e in enums_b1} == {"t", "f"}
         and {m.get("name") for m in _actions(plan_b1, "base_metric")}
@@ -810,7 +812,7 @@ def _task0010_checks() -> dict:
         < (plan_b0.get("question_counts") or {}).get("optional", 0)
         and (plan_b1.get("question_counts") or {}).get("blocking") == 0)
     out_replay = _probe_apply(
-        sql_bool, answers=plan_b1.get("plan_answers"),
+        sql_bool, supplements=plan_b1.get("plan_supplements"),
         plan_id=plan_b1.get("plan_id") or "")
     checks["plan_answers 可直接复用于 apply"] = (
         out_replay.get("ok") is True and out_replay.get("applied") is False
@@ -822,7 +824,7 @@ def _task0010_checks() -> dict:
                     'avg(f.result_chars)::numeric(18,1) AS "平均返回字符数", '
                     'f.tool_success AS "执行结果（true=成功，false=失败）" '
                     'FROM diag.probe_fact f GROUP BY f.tool_success')
-    plan_c = _probe_plan(sql_conflict, answers={
+    plan_c = _probe_plan(sql_conflict, supplements={
         "labels": {"调用次数": "覆盖名称", "tool_success": "覆盖字段"},
         "enums": {"tool_success": {"true": "OK", "false": "NG"}}})
     metrics_c = {m.get("name"): m for m in _actions(plan_c, "base_metric")}
@@ -886,12 +888,16 @@ def _task0010_checks() -> dict:
     plan_e = _probe_plan(sql_bool, semantics=semantics)
     field_e = next(f for f in _actions(plan_e, "fact_field")
                    if f.get("code") == "tool_success")
-    checks["场景 sql_semantics 并入有效 answers"] = (
+    checks["旧场景 sql_semantics.answers 被忽略"] = (
+        plan_e.get("legacy_answers_ignored") == ["e2e_sc_probe"]
+        and all(m.get("name") != "参数体量"
+                for m in _actions(plan_e, "base_metric")))
+    checks["场景 field_comments 并入有效 supplements"] = (
         plan_e.get("answers_digest")
         and plan_e.get("user_answers_digest") == ""
-        and plan_e.get("scenario_semantics_digest")
-        and plan_e.get("answers_digest") != plan_e.get("scenario_semantics_digest"))
-    checks["plan_answers 只含调用方输入"] = plan_e.get("plan_answers") == {}
+        and plan_e.get("scenario_semantics_digest"))
+    checks["plan_supplements 只含调用方输入"] = (
+        plan_e.get("plan_supplements") == {} and plan_e.get("plan_answers") == {})
     checks["field_comments 持久补字段中文名"] = (
         field_e.get("name") == "执行结果"
         and field_e.get("description") == "执行结果")
@@ -926,9 +932,38 @@ def _task0010_checks() -> dict:
         and (plan_g.get("question_counts") or {}).get("blocking", 0) >= 1)
     out_g = _probe_apply(sql_metric_conflict,
                          plan_id=plan_g.get("plan_id") or "")
-    checks["apply 缺关键 answers -> needs_confirmation"] = (
+    checks["apply 缺 decisions -> needs_confirmation"] = (
         out_g.get("error") == "needs_confirmation"
         and (out_g.get("question_counts") or {}).get("blocking", 0) >= 1)
+    conflict_q = next(q for q in plan_g.get("questions") or []
+                      if q.get("kind") == "metric_conflict")
+    checks["blocking question 提供稳定 id/options"] = (
+        bool(conflict_q.get("id"))
+        and [o.get("id") for o in conflict_q.get("options") or []]
+        == ["keep_existing", "reject"]
+        and conflict_q.get("answer_schema", {}).get("option") == "string")
+    plan_keep = _probe_plan(
+        sql_metric_conflict,
+        decisions={conflict_q["id"]: {"option": "keep_existing"}})
+    checks["decision keep_existing 解决 metric conflict"] = (
+        plan_keep.get("questions") == []
+        and plan_keep.get("ready_to_apply") is True
+        and plan_keep.get("decisions_applied")[0].get("question_id")
+        == conflict_q["id"])
+    plan_reject = _probe_plan(
+        sql_metric_conflict,
+        decisions={conflict_q["id"]: {"option": "reject"}})
+    checks["decision reject 阻断 apply"] = (
+        plan_reject.get("ready_to_apply") is False
+        and plan_reject.get("rejected_questions")
+        and any(b.get("kind") == "question_rejected"
+                for b in plan_reject.get("blocking") or []))
+    plan_bad = _probe_plan(
+        sql_metric_conflict,
+        decisions={conflict_q["id"]: {"option": "not_an_option"}})
+    checks["非法 decision option 阻断"] = (
+        plan_bad.get("ready_to_apply") is False
+        and plan_bad.get("decision_errors"))
     out_h = _probe_apply(sql_alias, plan_id="stale_plan_id_0000000000000000")
     checks["apply 旧 plan_id -> plan_stale"] = (
         out_h.get("error") == "plan_stale"
@@ -958,27 +993,65 @@ def _task0010_checks() -> dict:
         plan_j.get("ready_to_apply") is True
         and (plan_j.get("question_counts") or {}).get("blocking") == 0
         and any(q.get("kind") == "fact_bootstrap" and not q.get("blocking")
-                for q in plan_j.get("questions") or [])
+                for q in plan_j.get("suggestions") or [])
         and bool(_actions(plan_j, "fact_create")))
     checks["英文场景名新事实 bootstrap 不阻断"] = (
         plan_j_en.get("ready_to_apply") is True
         and (plan_j_en.get("question_counts") or {}).get("blocking") == 0
         and any(q.get("kind") == "fact_label" and not q.get("blocking")
-                for q in plan_j_en.get("questions") or [])
+                for q in plan_j_en.get("suggestions") or [])
         and bool(_actions(plan_j_en, "fact_create")))
-    plan_k = _probe_plan(sql_bool, answers={"fields": {"tool_success": {
+    plan_k = _probe_plan(sql_bool, supplements={"fields": {"tool_success": {
         "value_domain": "成功 / 失败", "is_enum": True}}})
     field_k = next(f for f in _actions(plan_k, "fact_field")
                    if f.get("code") == "tool_success")
     checks["value_domain 只来自 answers"] = (
         field_k.get("value_domain") == "成功 / 失败")
-    plan_l = _probe_plan(sql_bool, answers={
+    plan_l = _probe_plan(sql_bool, supplements={
         "enums": {"tool_success": {"true": "成功"}}})
     checks["enum_mapping 只写已给标签"] = (
         [e.get("semantic_label") for e in _actions(plan_l, "enum_mapping")]
         == ["成功"]
         and any(q.get("kind") == "enum" and not q.get("blocking")
-                for q in plan_l.get("questions") or []))
+                for q in plan_l.get("suggestions") or []))
+
+    # 7) fact_selection：question option -> decision select/create/reject
+    fact_a = dict(_PROBE_FACT, fact_id="fact_e2e_a", code="e2e_a", name="事实A")
+    fact_b = dict(_PROBE_FACT, fact_id="fact_e2e_b", code="e2e_b", name="事实B")
+    ambiguous_catalog = _probe_catalog()
+    ambiguous_catalog["facts"] = [fact_a, fact_b]
+    ambiguous_catalog["facts_by_id"] = {f["fact_id"]: f for f in (fact_a, fact_b)}
+    ambiguous_catalog["fact_tables"] = [
+        {"fact_id": f["fact_id"], "source_schema": "diag",
+         "source_table": "probe_fact", "role": "primary",
+         "grain_keys": ["agent_name"]} for f in (fact_a, fact_b)]
+    scenario_amb = _probe_scenario(sql_alias)
+    restore_amb = _stub_semantic_db(
+        scenario_amb, [], ambiguous_catalog, _empty_fact_catalog())
+    try:
+        plan_amb = ke_semantic._plan_core(
+            scenario_id=scenario_amb["scenario_id"])
+    finally:
+        restore_amb()
+    amb_q = next(q for q in plan_amb.get("questions") or []
+                 if q.get("kind") == "fact_selection")
+    option_ids = [o.get("id") for o in amb_q.get("options") or []]
+    checks["fact_selection question 提供候选选项"] = (
+        "select:fact_e2e_a" in option_ids
+        and "select:fact_e2e_b" in option_ids
+        and "create" in option_ids and "reject" in option_ids)
+    restore_amb = _stub_semantic_db(
+        scenario_amb, [], ambiguous_catalog, _empty_fact_catalog())
+    try:
+        plan_amb_select = ke_semantic._plan_core(
+            scenario_id=scenario_amb["scenario_id"],
+            decisions={amb_q["id"]: {"option": "select:fact_e2e_a"}})
+    finally:
+        restore_amb()
+    checks["fact_selection decision select 生效"] = (
+        plan_amb_select.get("target_fact", {}).get("fact_id") == "fact_e2e_a"
+        and plan_amb_select.get("target_source") == "decision"
+        and plan_amb_select.get("decisions_applied"))
 
     return checks
 

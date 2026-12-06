@@ -49,6 +49,7 @@ sql/analytics/015_golden_semantic_definitions.sql
 sql/analytics/016_analytics_v15.sql
 sql/analytics/018_metric_semantics.sql
 sql/analytics/019_attribution.sql
+sql/analytics/020_drop_legacy_answers.sql
 ```
 
 **012/013/016/018 不要漏**：`fact_table` 和 `dimension_table` 是语义层扫描场景 SQL 的物理依据；
@@ -57,7 +58,8 @@ sql/analytics/019_attribution.sql
 必须在新代码启动前执行。
 **已有库升级**：先单独 `psql -f sql/analytics/016_analytics_v15.sql`，再执行
 `sql/analytics/017_scenario_sql_semantics.sql`（`scenario.semantic_json` → `sql_semantics`，幂等），
-重放 `002..013` 后执行 `018_metric_semantics.sql`（`016` 会重建旧版指标目录，`018` 必须在其后）；
+重放 `002..013` 后执行 `018_metric_semantics.sql`（`016` 会重建旧版指标目录，`018` 必须在其后），
+再执行 `020_drop_legacy_answers.sql` 清理旧场景 `sql_semantics.answers`；
 否则在未迁移的旧库上，新版 `002` seed 会先于 `016` 引用不存在的 `role` 列而失败，
 `015` 也会先于 `017` 引用不存在的 `sql_semantics` 列。
 初始化后应有：21 张配置表 + 10 个视图；`dimension_table` 至少 4 行（两个工具分类维度 × 2 个来源表）。
@@ -79,7 +81,8 @@ systemctl start bodhi2-analytics-admin # 8781
 - 业务对象映射与枚举在 `analytics-admin`（8781）维护；
 - `bodhi-mcp`（8765）的 `scenario_semantic_validate/plan/apply` 负责从标准取数场景提取语义层；
   `validate` 只做静态检查（不执行 SQL），必须再用场景绑定服务的 `run_select` 实际执行；
-  `answers` 只是可选补充（不传 tables），缺中文名/枚举不阻断；`plan_id` 是有效写计划指纹，
+  `decisions` 只按 blocking question 的 option 选择，`supplements` 只补非决策语义；
+  旧场景 `answers` 不再读取；缺中文名/枚举属 suggestions，不阻断；`plan_id` 是有效写计划指纹，
   预览 `dry_run=true` 不需要 confirm，真正写库才要求 `confirm=true,dry_run=false`；
 - 管理台“同步 wiki 页面”调用 `ke_analytics.sync_pages`，投影 Fact / Dimension / Scenario / active MCP 服务页；
   场景页用 entity：`analytics:sqlStatement` + `analytics:sqlSemantics` 为数据属性，固定筛选/关联路径进 `skos:note`；

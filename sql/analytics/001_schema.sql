@@ -336,7 +336,7 @@ ALTER TABLE analytics.scenario
     ADD COLUMN IF NOT EXISTS sql_semantics jsonb NOT NULL DEFAULT '{}'::jsonb;
 
 COMMENT ON TABLE analytics.scenario IS '标准取数场景/建模起点：来源定位、原始 SQL、sql_semantics 语义 JSON、说明；明细 join/filter 见子表。';
-COMMENT ON COLUMN analytics.scenario.sql_semantics IS '完整 SQL 语义定义：{version, answers, definitions}；answers 供 scenario_semantic_plan/apply 直接复用；页面属性为 analytics:sqlSemantics。';
+COMMENT ON COLUMN analytics.scenario.sql_semantics IS 'SQL 场景补充语义：{version, field_comments, definitions?}；旧 answers 已废弃，由 020 清理；页面属性为 analytics:sqlSemantics。';
 
 CREATE TABLE IF NOT EXISTS analytics.scenario_join (
     scenario_id    text NOT NULL REFERENCES analytics.scenario(scenario_id) ON DELETE CASCADE,

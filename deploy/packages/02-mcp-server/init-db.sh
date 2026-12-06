@@ -37,6 +37,7 @@ ANALYTICS_SQL=(
   sql/analytics/016_analytics_v15.sql
   sql/analytics/018_metric_semantics.sql
   sql/analytics/019_attribution.sql
+  sql/analytics/020_drop_legacy_answers.sql
 )
 
 run_sql() {

@@ -84,7 +84,8 @@ def scenario_semantic_plan_tool(args: dict) -> dict:
         str(args.get("scenario_id", "")), str(args.get("fact_id", "")),
         args.get("answers") or {}, str(args.get("mapping_service_id", "")),
         args.get("scenario_ids"), args.get("fact_table"),
-        args.get("dimension_tables"))
+        args.get("dimension_tables"), decisions=args.get("decisions"),
+        supplements=args.get("supplements"))
 
 
 @handle("scenario_semantic_apply")
@@ -95,7 +96,8 @@ def scenario_semantic_apply_tool(args: dict) -> dict:
         str(args.get("plan_id", "")), bool(args.get("confirm", False)),
         bool(args.get("dry_run", True)), str(args.get("mapping_service_id", "")),
         str(args.get("session_no", "")), args.get("scenario_ids"),
-        args.get("fact_table"), args.get("dimension_tables"))
+        args.get("fact_table"), args.get("dimension_tables"),
+        decisions=args.get("decisions"), supplements=args.get("supplements"))
 
 
 @handle("scenario_save")

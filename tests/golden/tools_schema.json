@@ -1433,12 +1433,16 @@
   ],
   "properties": {
    "answers": {
-    "description": "与 plan 相同的可选补充（可直接回传 plan_answers）；不要传 tables",
+    "description": "兼容入口（deprecated，等价 supplements）；不要传 tables",
     "type": "object"
    },
    "confirm": {
     "description": "必须为 true：用户已确认 diff",
     "type": "boolean"
+   },
+   "decisions": {
+    "description": "与 plan 相同的 decisions（可直接回传 plan_decisions）；只选 option，不接受 actions",
+    "type": "object"
    },
    "dimension_tables": {
     "description": "维度表角色覆盖：schema.table 或 [{schema,table,role}]；不传则按 SQL JOIN 与已登记表推断",
@@ -1490,6 +1494,10 @@
    "session_no": {
     "description": "可选：会话编号（库范围校验用）",
     "type": "string"
+   },
+   "supplements": {
+    "description": "与 plan 相同的可选语义补充（可直接回传 plan_supplements）",
+    "type": "object"
    }
   },
   "required": [
@@ -1513,7 +1521,11 @@
   ],
   "properties": {
    "answers": {
-    "description": "可选补充，不是完整配置：SQL 提不出的语义才填。labels{code:中文名}（仅 SQL alias/field_comments 缺失时）、enums{code:{true/false:标签}}、fact{name,grain,code}、fields{col:{description,semantic_role,unit,value_domain,is_enum}}、metrics{code:{unit,description,additivity,...}}；不传 tables；批量时 answers.by_scenario{scenario_id:{...}} 覆盖全局。缺失中文名/枚举不阻断。",
+    "description": "兼容入口（deprecated）：等价于 supplements；新调用请用 decisions/supplements。只补 SQL 提不出的语义，不传 tables；缺失中文名/枚举不阻断。",
+    "type": "object"
+   },
+   "decisions": {
+    "description": "按 question.id 回答确定性分支：{qid:{option:'select:<fact_id>'|'create'|'reject'|'keep_existing'|'ignore', reason?}}；只能选 questions[].options；不接受 actions。",
     "type": "object"
    },
    "dimension_tables": {
@@ -1550,6 +1562,10 @@
      "type": "string"
     },
     "type": "array"
+   },
+   "supplements": {
+    "description": "可选语义补充（不是 question 回答）：labels/enums/metrics/fields/by_scenario；优先 field_comments/metadata，缺中文名/枚举不阻断。",
+    "type": "object"
    }
   },
   "type": "object"

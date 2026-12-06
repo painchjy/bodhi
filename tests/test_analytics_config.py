@@ -31,6 +31,7 @@ MIGRATION_V15 = os.path.join(SQL_DIR, "016_analytics_v15.sql")
 MIGRATION_017 = os.path.join(SQL_DIR, "017_scenario_sql_semantics.sql")
 MIGRATION_018 = os.path.join(SQL_DIR, "018_metric_semantics.sql")
 MIGRATION_019 = os.path.join(SQL_DIR, "019_attribution.sql")
+MIGRATION_020 = os.path.join(SQL_DIR, "020_drop_legacy_answers.sql")
 INIT_DB = os.path.join(H.REPO, "deploy", "packages", "02-mcp-server", "init-db.sh")
 ADMIN = os.path.join(H.REPO, "tools", "analytics-admin", "server.py")
 DIAG_SCHEMA = os.path.join(H.REPO, "sql", "diag", "001_schema.sql")
@@ -52,6 +53,7 @@ def main() -> int:
     v17_sql = H.read(MIGRATION_017)
     v18_sql = H.read(MIGRATION_018)
     v19_sql = H.read(MIGRATION_019)
+    v20_sql = H.read(MIGRATION_020)
     init_db = H.read(INIT_DB)
     semantic_code = H.read(os.path.join(KE_CORE, "ke_semantic.py"))
     semantic_sql_code = H.read(os.path.join(KE_CORE, "ke_semantic_sql.py"))
@@ -445,6 +447,12 @@ def main() -> int:
             and "019_attribution.sql" in init_db
             and init_db.index("018_metric_semantics.sql")
             < init_db.index("019_attribution.sql"),
+        "020 清理旧场景 answers（init-db 顺序）":
+            os.path.exists(MIGRATION_020)
+            and "sql_semantics - 'answers'" in v20_sql
+            and "020_drop_legacy_answers.sql" in init_db
+            and init_db.index("019_attribution.sql")
+            < init_db.index("020_drop_legacy_answers.sql"),
         "v1.5 写库 SQL 不含死字段": write_v15_ok,
         "v1.5 role 归一助手": role_helper_ok,
         "v1.5 代码只读 role（不含 is_primary）": code_v15_ok,

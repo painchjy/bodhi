@@ -96,6 +96,51 @@ def _clean_answers(answers: Any) -> tuple[dict, list[str]]:
     return clean, ignored
 
 
+def _clean_decisions(decisions: Any) -> tuple[dict, list[str]]:
+    """Decisions are keyed by stable question id; values are option/action maps."""
+    raw = decisions if isinstance(decisions, dict) else {}
+    clean: dict = {}
+    for key, value in raw.items():
+        qid = _s(key).strip()
+        if not qid:
+            continue
+        if isinstance(value, str):
+            clean[qid] = {"option": value.strip()}
+        elif isinstance(value, dict):
+            item = {k: v for k, v in value.items() if k in ("option", "action", "reason", "value")}
+            if item:
+                clean[qid] = item
+    return clean, sorted(_s(key) for key in raw if _s(key).strip() and _s(key) not in clean)
+
+
+def _split_inputs(answers: Any, decisions: Any = None,
+                  supplements: Any = None) -> tuple[dict, dict, list[str]]:
+    """Normalize legacy answers / new supplements / decisions.
+
+    ``answers`` remains a compatibility envelope: top-level legacy keys are treated
+    as supplements.  New callers should use ``supplements`` and ``decisions``.
+    Scenario ``sql_semantics.answers`` is intentionally never read here.
+    """
+    raw = answers if isinstance(answers, dict) else {}
+    nested_supp = raw.get("supplements") if isinstance(
+        raw.get("supplements"), dict) else {}
+    nested_dec = raw.get("decisions") if isinstance(
+        raw.get("decisions"), dict) else {}
+    legacy_supp = {k: v for k, v in raw.items()
+                   if k not in ("decisions", "supplements")}
+    merged_supp = _merge_answers(nested_supp, legacy_supp)
+    merged_supp = _merge_answers(merged_supp, supplements if isinstance(
+        supplements, dict) else {})
+    clean_supp, ignored = _clean_answers(merged_supp)
+    merged_dec = {}
+    if nested_dec:
+        merged_dec.update(nested_dec)
+    if isinstance(decisions, dict):
+        merged_dec.update(decisions)
+    clean_dec, ignored_dec = _clean_decisions(merged_dec)
+    return clean_supp, clean_dec, sorted(set(ignored + ignored_dec))
+
+
 def _scoped_answers(answers: dict, scenario_id: str) -> dict:
     """全局 answers + `by_scenario[scenario_id]` 局部覆盖；移除 by_scenario 避免递归。"""
     out = json.loads(json.dumps(answers or {}, ensure_ascii=False))
@@ -1592,15 +1637,96 @@ def _label_question(kind: str, code: str, alias: str) -> dict:
             "blocking": False}
 
 
+def _qid(kind: str, target: str = "", extra: str = "") -> str:
+    """Stable question id; independent of dict order and plan retries."""
+    raw = "|".join((_s(kind), _s(target), _s(extra)))
+    return "q_%s_%s" % (_ident(kind), hashlib.sha1(
+        raw.encode("utf-8")).hexdigest()[:8])
+
+
+def _question_options(question: dict) -> list[dict]:
+    """Machine-readable options for deterministic blocking questions."""
+    kind = _s(question.get("kind"))
+    if kind == "fact_selection":
+        options = []
+        for candidate in question.get("candidates") or []:
+            fact_id = _s(candidate.get("fact_id"))
+            if fact_id:
+                options.append({
+                    "id": "select:%s" % fact_id, "action": "select",
+                    "label": _s(candidate.get("name")) or fact_id,
+                    "value": {"fact_id": fact_id},
+                })
+        options += [
+            {"id": "create", "action": "create",
+             "value": {"proposed_grain": question.get("proposed_grain") or []}},
+            {"id": "reject", "action": "reject"},
+        ]
+        return options
+    if kind in ("fact_creation", "fact_creation_required"):
+        return [
+            {"id": "create", "action": "create",
+             "value": {"proposed_grain": question.get("proposed_grain") or []}},
+            {"id": "reject", "action": "reject"},
+        ]
+    if kind == "metric_conflict":
+        return [
+            {"id": "keep_existing", "action": "keep_existing"},
+            {"id": "reject", "action": "reject"},
+        ]
+    return [{"id": "reject", "action": "reject"}]
+
+
+def _decorate_questions(items: list[dict]) -> list[dict]:
+    """Add stable id/options/status; id is stable across repeated plans."""
+    out = []
+    for item in items or []:
+        q = dict(item)
+        qid = _s(q.get("id")) or _qid(
+            _s(q.get("kind")), _s(q.get("target") or q.get("code")),
+            _s(q.get("semantic_kind")))
+        q["id"] = qid
+        q.setdefault("status", "open")
+        q.setdefault("options", _question_options(q))
+        if not q.get("blocking") and not any(
+                _s(o.get("id")) == "ignore" for o in q["options"]):
+            q["options"].append({"id": "ignore", "action": "ignore"})
+        q.setdefault("answer_schema", {"option": "string", "reason": "string?"})
+        out.append(q)
+    return out
+
+
+def _decision_choice(decisions: dict, qid: str) -> tuple[str, dict]:
+    decision = (decisions or {}).get(qid) or {}
+    if isinstance(decision, str):
+        return decision.strip(), {}
+    if not isinstance(decision, dict):
+        return "", {}
+    option = _s(decision.get("option") or decision.get("action")).strip()
+    value = decision.get("value") if isinstance(decision.get("value"), dict) else {}
+    if option == "select" and not _s(value.get("fact_id")):
+        fact_id = _s(decision.get("fact_id"))
+        if fact_id:
+            value = dict(value, fact_id=fact_id)
+    return option, value
+
+
 def _fact_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
                   target_source: str, fact_catalog: dict, answers: dict,
                   scenarios: list | None = None, explicit_fact_id: str = "",
-                  grain_payload: dict | None = None) -> dict:
+                  grain_payload: dict | None = None,
+                  decisions: dict | None = None) -> dict:
     """事实 / 事实表 / binding 的动作与问题（指标/字段在 `_metric_actions`）。"""
     actions: list[dict] = []
     questions: list[dict] = []
+    suggestions: list[dict] = []
     blocking: list[dict] = []
     scenario_list = [s for s in (scenarios or [scenario]) if s]
+    # 先消费“粒度不兼容 -> 新建事实”的确定性决定；reject 留给 plan_core 阻断。
+    grain_decision, _grain_value = _decision_choice(
+        decisions or {}, _qid("fact_creation_required", "fact:create"))
+    if target and grain_decision == "create":
+        target, target_source = None, "create"
     identity = _fact_identity(scenario, analysis, answers, explicit_fact_id)
     if target:
         identity.update({
@@ -1655,10 +1781,10 @@ def _fact_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
                                   "proposed_grain": scenario_grain, "blocking": True,
                                   "prompt": "没有匹配的事实对象；是否按场景粒度新建？"})
             else:
-                questions.append({"kind": "fact_bootstrap", "target": "fact:create",
-                                  "proposed_name": identity["name"],
-                                  "proposed_grain": identity["grain"], "blocking": False,
-                                  "prompt": "未匹配事实对象；按场景名与声明粒度新建，确认后 apply"})
+                suggestions.append({"kind": "fact_bootstrap", "target": "fact:create",
+                                    "proposed_name": identity["name"],
+                                    "proposed_grain": identity["grain"], "blocking": False,
+                                    "prompt": "未匹配事实对象；按场景名与声明粒度新建，confirm apply 即执行"})
     if target_source == "explicit_missing":
         blocking.append({"kind": "fact_not_found", "fact_id": identity["fact_id"]})
     if target_source == "ambiguous":
@@ -1699,7 +1825,7 @@ def _fact_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
 
     if not target and target_source != "ambiguous":
         if not _has_cjk(identity["name"]):
-            questions.append({
+            suggestions.append({
                 "kind": "fact_label", "target": "fact:name", "code": fact_code,
                 "prompt": "可选补充：新事实对象的中文名称；缺省用场景名/表名兜底，不阻断",
                 "blocking": False})
@@ -1795,7 +1921,8 @@ def _fact_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
         blocking.append({"kind": "binding_missing",
                          "service_id": _s(scenario.get("service_id")),
                          "hint": "场景未绑定 MCP 服务；先补齐 scenario.service_id"})
-    return {"actions": actions, "questions": questions, "blocking": blocking,
+    return {"actions": actions, "questions": questions, "suggestions": suggestions,
+            "blocking": blocking,
             "plan": dict(plan_fact, grain_ok=grain_ok), "grain": grain_payload}
 
 
@@ -1821,6 +1948,7 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
     """缺失指标 / 字段 / 映射 / 枚举 / 维度 / 场景关联 的动作与问题。"""
     actions: list[dict] = []
     questions: list[dict] = []
+    suggestions: list[dict] = []
     blocking: list[dict] = []
     fact_id, fact_code = plan_fact["fact_id"], plan_fact["code"]
     fact_tables = [tuple(k) for k in analysis.get("fact_tables") or []]
@@ -1936,8 +2064,8 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
         name = _first_label(label, _label(scoped, code, sql_code, alias, label),
                             alias, code)
         if not _has_cjk(name) and not cand.get("auto_count"):
-            questions.append(_label_question("base_metric", code,
-                                             label or alias or code))
+            suggestions.append(_label_question("base_metric", code,
+                                               label or alias or code))
         # 聚合与 FILTER 以 SQL 解析值为先；answers 只补 SQL 提不出的部分。
         aggregation = (_s(cand.get("aggregation"))
                        or _s(answer.get("aggregation")) or "count")
@@ -2009,8 +2137,8 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
         name = _first_label(label, _label(scoped, code, sql_code, alias, label),
                             alias, code)
         if not _has_cjk(name):
-            questions.append(_label_question("derived_metric", code,
-                                             label or alias or code))
+            suggestions.append(_label_question("derived_metric", code,
+                                               label or alias or code))
         # 表达式是 SQL 口径的第一来源；answers 仅在 SQL 没给出表达式时兜底。
         expression = _s(cand.get("expression")) or _s(answer.get("expression"))
         conflict = _existing_code_conflict(
@@ -2058,8 +2186,8 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
         name = _first_label(sql_name, _label(scoped, code, column),
                             alias, code)
         if not _has_cjk(name):
-            questions.append(_label_question("fact_field", code,
-                                             sql_name or alias))
+            suggestions.append(_label_question("fact_field", code,
+                                               sql_name or alias))
         is_bool = bool(cand.get("boolean"))
         # 枚举提示也是 SQL 别名优先；answers.enums 只在别名没有 true=/false= 时兜底。
         enums = (_enum_hint(label) or _enum_hint(alias)
@@ -2108,7 +2236,7 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
                   "false": _s(enums.get("false"))}
         if is_bool and not all(labels.values()):
             # 布尔枚举没有中文时保留物理值 true/false，只做非阻断补充；不伪造业务值域。
-            questions.append({
+            suggestions.append({
                 "kind": "enum", "semantic_kind": "fact_field", "code": code,
                 "target": "fact_field:%s" % code, "values": ["true", "false"],
                 "prompt": "可选补充：「%s」枚举值 true/false 的中文含义；"
@@ -2168,7 +2296,8 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
         actions.append({"kind": "scenario_fact",
                         "id": "%s::%s" % (sid, fact_id), "data": item})
 
-    return {"actions": actions, "questions": questions, "blocking": blocking}
+    return {"actions": actions, "questions": questions,
+            "suggestions": suggestions, "blocking": blocking}
 
 
 # ---------------------------------------------------------------------------
@@ -2219,7 +2348,8 @@ def _preflight(scenario: dict, scenario_facts: list,
 
 def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = None,
                mapping_service_id: str = "", scenario_ids: list | None = None,
-               fact_table: Any = None, dimension_tables: Any = None) -> dict:
+               fact_table: Any = None, dimension_tables: Any = None,
+               decisions: dict | None = None, supplements: dict | None = None) -> dict:
     ids = _scenario_id_list(scenario_id, scenario_ids)
     if not ids:
         return {"ok": False, "error": "invalid_argument", "scenario_id": "",
@@ -2238,18 +2368,22 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
                 "missing_scenario_ids": missing,
                 "hint": "先调用 scenario_lookup(scenario_id=...) 确认场景存在"}
     scenarios_list = [scenarios[sid] for sid in ids]
-    user_answers, ignored_user = _clean_answers(
-        answers if isinstance(answers, dict) else {})
+    user_answers, user_decisions, ignored_user = _split_inputs(
+        answers, decisions, supplements)
     base_by_sid: dict[str, dict] = {}
     base_answers: dict = {}
     ignored_base: set[str] = set()
+    legacy_answers_ignored: list[str] = []
     for sid in ids:
         semantics = scenarios[sid].get("sql_semantics") or {}
-        raw = semantics.get("answers") if isinstance(semantics, dict) else {}
+        # Legacy sql_semantics.answers is deliberately ignored after migration.
+        # Only field_comments is a supported persisted semantic supplement.
+        if isinstance(semantics, dict) and semantics.get("answers"):
+            legacy_answers_ignored.append(sid)
+        raw = {}
         if isinstance(semantics, dict) and isinstance(
                 semantics.get("field_comments"), dict):
-            raw = _merge_answers(raw, {
-                "field_comments": semantics.get("field_comments")})
+            raw = {"field_comments": semantics.get("field_comments")}
         clean_base, ignored = _clean_answers(raw)
         base_by_sid[sid] = clean_base
         base_answers = _merge_answers(base_answers, clean_base)
@@ -2257,6 +2391,11 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
     answers = _apply_field_comments(
         _merge_answers(base_answers, user_answers))
     ignored_answers = sorted(ignored_base | set(ignored_user))
+    decisions = user_decisions
+    used_decisions: set[str] = set()
+    resolved_question_ids: set[str] = set()
+    rejected_decisions: list[dict] = []
+    decision_errors: list[dict] = []
     checks_list, blocking, facts_by_sid = [], [], {}
     for sid in ids:
         scenario_facts = _scenario_facts(sid)
@@ -2325,26 +2464,135 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
                      (_part_for(sid, _s(target.get("fact_id"))) for sid in ids) if part]
             analysis = _merge_analyses(parts)
             analysis["answers_context"] = answers_context
+    if target_source == "ambiguous":
+        qid = _qid("fact_selection", "fact:selection")
+        option, value = _decision_choice(decisions, qid)
+        if option:
+            used_decisions.add(qid)
+            if option.startswith("select:"):
+                chosen = catalog["facts_by_id"].get(option.split(":", 1)[1]) or {}
+                if chosen:
+                    target, target_source = chosen, "decision"
+                else:
+                    decision_errors.append({"question_id": qid, "option": option,
+                                            "error": "fact_not_found"})
+            elif option == "create":
+                target, target_source = None, "create"
+            elif option == "reject":
+                rejected_decisions.append({"question_id": qid, "option": option,
+                                           "kind": "fact_selection"})
+            else:
+                decision_errors.append({"question_id": qid, "option": option,
+                                        "error": "invalid_option"})
+    grain_qid = _qid("fact_creation_required", "fact:create")
+    grain_option, _grain_value = _decision_choice(decisions, grain_qid)
+    if target and grain_option:
+        used_decisions.add(grain_qid)
+        if grain_option == "reject":
+            rejected_decisions.append({"question_id": grain_qid,
+                                       "option": grain_option,
+                                       "kind": "fact_creation_required"})
+        elif grain_option == "create":
+            target, target_source = None, "create"
+        else:
+            decision_errors.append({"question_id": grain_qid,
+                                    "option": grain_option,
+                                    "error": "invalid_option"})
     fact_catalog = _load_fact_catalog(_s(target.get("fact_id"))) if target else {
         "base_metrics": [], "derived_metrics": [], "fact_fields": [],
         "mappings": [], "fact_dimensions": [], "by_semantic": {}}
     if len(ids) > 1:
         analysis["grain_payload"] = _batch_grain(parts, catalog, target, fact_catalog)
     matched = _match_existing(analysis, catalog, fact_catalog)
+    # Metric-conflict decisions are applied before action generation: keep existing
+    # means skip the conflicting new candidates; reject remains an open blocker.
+    for conflict in _metric_conflicts(analysis.get("metrics")):
+        qid = _qid("metric_conflict", _s(conflict.get("target")))
+        option, _value = _decision_choice(decisions, qid)
+        if not option:
+            continue
+        used_decisions.add(qid)
+        if option == "keep_existing":
+            resolved_question_ids.add(qid)
+            codes = {_s(c) for c in conflict.get("codes") or [] if _s(c)}
+            label = _norm(conflict.get("label"))
+            for key in ("base_metrics", "derived_metrics"):
+                matched["missing"][key] = [
+                    c for c in matched["missing"].get(key) or []
+                    if _s(c.get("code")) not in codes
+                    and _norm(c.get("label") or c.get("alias") or c.get("code")) != label
+                ]
+        elif option == "reject":
+            rejected_decisions.append({"question_id": qid, "option": option,
+                                       "kind": "metric_conflict"})
+        else:
+            decision_errors.append({"question_id": qid, "option": option,
+                                    "error": "invalid_option"})
     primary_scenario = scenarios[ids[0]]
     facts_part = _fact_actions(primary_scenario, catalog, analysis, target,
                                target_source, fact_catalog, answers,
                                scenarios=scenarios_list, explicit_fact_id=fact_id,
-                               grain_payload=analysis.get("grain_payload"))
+                               grain_payload=analysis.get("grain_payload"),
+                               decisions=decisions)
     metrics_part = _metric_actions(primary_scenario, catalog, analysis, target,
                                    facts_part["plan"], fact_catalog, answers,
                                    matched, scenarios=scenarios_list)
     actions = facts_part["actions"] + metrics_part["actions"]
-    questions = (_metric_conflicts(analysis.get("metrics"))
-                 + facts_part["questions"] + metrics_part["questions"])
+    questions = _decorate_questions(
+        _metric_conflicts(analysis.get("metrics"))
+        + facts_part["questions"] + metrics_part["questions"])
+    # Some metric conflicts are produced by _metric_actions (existing code conflicts),
+    # not only by _metric_conflicts(analysis); resolve those decisions here too.
+    for q in list(questions):
+        if _s(q.get("kind")) != "metric_conflict":
+            continue
+        qid = _s(q.get("id"))
+        if qid in used_decisions:
+            continue
+        option, _value = _decision_choice(decisions, qid)
+        if not option:
+            continue
+        used_decisions.add(qid)
+        if option in ("keep_existing", "ignore"):
+            resolved_question_ids.add(qid)
+        elif option == "reject":
+            rejected_decisions.append({"question_id": qid, "option": option,
+                                       "kind": "metric_conflict"})
+        else:
+            decision_errors.append({"question_id": qid, "option": option,
+                                    "error": "invalid_option"})
+    resolved_questions = [q for q in questions if q["id"] in resolved_question_ids]
+    questions = [q for q in questions if q["id"] not in resolved_question_ids]
+    suggestions = _decorate_questions(
+        (facts_part.get("suggestions") or [])
+        + (metrics_part.get("suggestions") or []))
+    # A decision for a non-blocking suggestion may explicitly ignore it.
+    suggestion_ids = {q["id"] for q in suggestions}
+    for qid, decision in decisions.items():
+        option, _value = _decision_choice({qid: decision}, qid)
+        if qid in suggestion_ids and option == "ignore":
+            used_decisions.add(qid)
+            suggestions = [q for q in suggestions if q["id"] != qid]
+    rejected_ids = {_s(x.get("question_id")) for x in rejected_decisions}
+    rejected_questions = []
+    for item in rejected_decisions:
+        qid = _s(item.get("question_id"))
+        question = next((q for q in questions if q["id"] == qid), {})
+        rejected_questions.append(dict(
+            question or {"id": qid, "kind": item.get("kind")},
+            status="rejected", decision=item.get("option")))
+    questions = [q for q in questions if q["id"] not in rejected_ids]
+    unused_decisions = sorted(set(decisions) - used_decisions)
+    for item in unused_decisions:
+        decision_errors.append({"question_id": item, "error": "unknown_question"})
     blocking = blocking + facts_part["blocking"] + metrics_part["blocking"]
+    if decision_errors:
+        blocking.extend(dict(x, kind="invalid_decision") for x in decision_errors)
+    if rejected_questions:
+        blocking.append({"kind": "question_rejected",
+                         "question_ids": [q["id"] for q in rejected_questions]})
     ok = bool(parts) and not blocking
-    ready = ok and not any(q.get("blocking") for q in questions)
+    ready = ok and not questions
     plan_fact = facts_part["plan"]
     services = list(dict.fromkeys(
         [_s(s.get("service_id")) for s in scenarios_list if _s(s.get("service_id"))]
@@ -2365,19 +2613,26 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
     }
     plan_id = hashlib.sha256(
         _canonical_json(payload).encode("utf-8")).hexdigest()[:32]
-    blocking_questions = [q for q in questions if q.get("blocking")]
-    optional_questions = [q for q in questions if not q.get("blocking")]
+    blocking_questions = questions
+    optional_questions = suggestions
     # 场景侧语义原文（含 field_comments/definitions）单独留审计指纹，与 answers_digest 区分。
     scenario_semantics = {}
     for sid in ids:
         value = scenarios[sid].get("sql_semantics")
         if value:
             scenario_semantics[sid] = value
-    # 审计 fingerprint：answers_digest=本次有效答案，user_answers_digest=调用方入参，
-    # scenario_semantics_digest=场景内嵌 sql_semantics 原文；空值返回空字符串。
+    # 审计 fingerprint：supplements/decisions 只审计，不参与 plan_id。
     answers_digest = _digest(answers)
     user_answers_digest = _digest(user_answers)
+    supplements_digest = answers_digest
+    decisions_digest = _digest(user_decisions)
     scenario_semantics_digest = _digest(scenario_semantics)
+    decisions_applied = [
+        {"question_id": item.get("question_id"), "option": item.get("option")}
+        for item in rejected_decisions
+    ] + [{"question_id": qid, "option": _decision_choice(decisions, qid)[0]}
+         for qid in sorted(used_decisions - {x.get("question_id")
+                                             for x in rejected_decisions})]
     plan_inputs = {
         "scenario_ids": ids,
         "fact_id": _s(fact_id),
@@ -2437,15 +2692,26 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
                         if target else None),
         "target_source": target_source, "grain": facts_part.get("grain"),
         "coverage": matched["covered"], "missing": matched["missing"],
-        "questions": questions, "ready_to_apply": ready,
+        "questions": questions, "suggestions": suggestions,
+        "resolved_questions": resolved_questions,
+        "rejected_questions": rejected_questions,
+        "decisions_applied": decisions_applied,
+        "decision_errors": decision_errors,
+        "unused_decisions": unused_decisions,
+        "ready_to_apply": ready,
         "question_counts": {"blocking": len(blocking_questions),
                             "optional": len(optional_questions)},
         "plan": plan_fact, "actions": actions,
         "warnings": analysis.get("warnings") or [],
         "ignored_answers": ignored_answers, "services": services,
         "plan_id": plan_id,
-        "plan_inputs": plan_inputs, "plan_answers": user_answers,
+        "plan_inputs": plan_inputs,
+        "plan_answers": user_answers, "plan_supplements": user_answers,
+        "plan_decisions": user_decisions,
+        "legacy_answers_ignored": legacy_answers_ignored,
         "answers_digest": answers_digest,
+        "supplements_digest": supplements_digest,
+        "decisions_digest": decisions_digest,
         "user_answers_digest": user_answers_digest,
         "scenario_semantics_digest": scenario_semantics_digest,
         "hint": hint,
@@ -2457,20 +2723,23 @@ def scenario_semantic_plan(scenario_id: str = "", fact_id: str = "",
                            mapping_service_id: str = "",
                            scenario_ids: list | None = None,
                            fact_table: Any = None,
-                           dimension_tables: Any = None) -> dict:
+                           dimension_tables: Any = None,
+                           decisions: dict | None = None,
+                           supplements: dict | None = None) -> dict:
     """只读计划：SQL 表/列 → 现有语义层差异 + 确认问题 + 待执行动作。
 
     `scenario_ids` 批量时一次合并分析、一个 plan_id；`scenario_id` 保持向后兼容。
     `plan_id` 是**有效写计划**的防陈旧指纹（SQL hash / 事实 / 字段指标 / actions），
-    不是语义模型；`answers_digest` / `user_answers_digest` /
-    `scenario_semantics_digest` 是审计指纹，不参与 plan_id。
-    `plan_answers` 是本次 clean 后的调用方 answers，apply 应原样复用。
+    不是语义模型；`answers_digest` / `supplements_digest` / `decisions_digest`
+    等是审计指纹，不参与 plan_id。`plan_supplements` / `plan_decisions` 是本次
+    clean 后的调用方输入，apply 应原样复用。旧场景 `sql_semantics.answers` 不再读取。
     """
     if not _scenario_id_list(scenario_id, scenario_ids):
         return {"ok": False, "error": "invalid_argument",
                 "hint": "必须提供 scenario_id 或 scenario_ids"}
     return _plan_core(scenario_id, fact_id, answers, mapping_service_id,
-                      scenario_ids, fact_table, dimension_tables)
+                      scenario_ids, fact_table, dimension_tables,
+                      decisions=decisions, supplements=supplements)
 
 
 def scenario_semantic_validate(scenario_id: str = "",
@@ -2790,12 +3059,16 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
                             session_no: str = "",
                             scenario_ids: list | None = None,
                             fact_table: Any = None,
-                            dimension_tables: Any = None) -> dict:
+                            dimension_tables: Any = None,
+                            decisions: dict | None = None,
+                            supplements: dict | None = None) -> dict:
     """确认后写入语义层（唯一写入口）。
 
     预览 `dry_run=true` 只需要有效 plan；真正写库才必须 `confirm=true` + `dry_run=false`。
+    `decisions` 只选 plan questions 的 option；`supplements` 只放非决策语义补充。
+    不接收 agent 提供的 actions；actions 只能由 plan 生成。
     `scenario_ids` 批量时一次事务写全部动作、一个 plan_id；只同步相关服务页。
-    `plan_id` 只校验有效写计划；缺中文名/枚举属于非阻断补充，不阻止 apply。
+    `plan_id` 只校验有效写计划；缺中文名/枚举属于 suggestions，不阻止 apply。
     """
     if not _write_enabled():
         return {"ok": False, "error": "analytics_write_disabled",
@@ -2805,7 +3078,8 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
         return {"ok": False, "error": "invalid_argument",
                 "hint": "scenario_id/scenario_ids 与 plan_id 必填；先调用 scenario_semantic_plan"}
     plan = _plan_core(scenario_id, fact_id, answers, mapping_service_id,
-                      ids, fact_table, dimension_tables)
+                      ids, fact_table, dimension_tables,
+                      decisions=decisions, supplements=supplements)
     if not plan.get("ok"):
         return {"ok": False, "error": "plan_blocked",
                 "blocking": plan.get("blocking"),
@@ -2815,10 +3089,14 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
     if not plan.get("ready_to_apply"):
         return {"ok": False, "error": "needs_confirmation",
                 "questions": plan.get("questions"),
+                "suggestions": plan.get("suggestions"),
+                "rejected_questions": plan.get("rejected_questions"),
+                "decision_errors": plan.get("decision_errors"),
+                "unused_decisions": plan.get("unused_decisions"),
                 "question_counts": plan.get("question_counts"),
                 "plan_id": plan.get("plan_id"),
-                "hint": "先补齐阻断项（事实选择/建事实/指标口径冲突）；"
-                        "缺中文名/枚举只是非阻断补充，可 apply 后补"}
+                "hint": "先用 decisions 解决 blocking questions；reject 不能 apply；"
+                        "缺中文名/枚举只是 suggestions，可 apply 后补"}
     if _s(plan_id) != _s(plan.get("plan_id")):
         return {"ok": False, "error": "plan_stale",
                 "expected_plan_id": plan.get("plan_id"),
@@ -2832,18 +3110,24 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
     if not actions:
         return {"ok": True, "applied": False, "dry_run": bool(dry_run),
                 "plan_id": plan.get("plan_id"), "summary": {},
-                "answers_digest": plan.get("answers_digest"),
-                "user_answers_digest": plan.get("user_answers_digest"),
-                "scenario_semantics_digest": plan.get("scenario_semantics_digest"),
+                "plan_decisions": plan.get("plan_decisions"),
+                "plan_supplements": plan.get("plan_supplements"),
+                "suggestions": plan.get("suggestions"),
+                "rejected_questions": plan.get("rejected_questions"),
+                "decisions_digest": plan.get("decisions_digest"),
+                "supplements_digest": plan.get("supplements_digest"),
                 "hint": "语义层已完整，没有需要写入的动作"}
     # dry_run 只是预览，不需要用户确认；真正写库才要求 confirm=true。
     if dry_run:
         return {"ok": True, "applied": False, "dry_run": True,
                 "plan_id": plan.get("plan_id"), "summary": summary,
                 "actions": actions,
-                "answers_digest": plan.get("answers_digest"),
-                "user_answers_digest": plan.get("user_answers_digest"),
-                "scenario_semantics_digest": plan.get("scenario_semantics_digest"),
+                "plan_decisions": plan.get("plan_decisions"),
+                "plan_supplements": plan.get("plan_supplements"),
+                "suggestions": plan.get("suggestions"),
+                "rejected_questions": plan.get("rejected_questions"),
+                "decisions_digest": plan.get("decisions_digest"),
+                "supplements_digest": plan.get("supplements_digest"),
                 "hint": "dry_run 不写库；确认后传 confirm=true、dry_run=false"}
     if not confirm:
         return {"ok": False, "error": "confirmation_required",
@@ -2908,13 +3192,17 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
              "count": check.get("count"), "error": check.get("error")}
             for sid, check in zip(scenario_list, scenario_checks)]
     after = _plan_core(scenario_id, fact_id, answers, mapping_service_id,
-                       ids, fact_table, dimension_tables)
+                       ids, fact_table, dimension_tables,
+                       decisions=decisions, supplements=supplements)
     return {
         "ok": True, "applied": True, "dry_run": False,
         "plan_id": plan.get("plan_id"), "summary": summary,
-        "answers_digest": plan.get("answers_digest"),
-        "user_answers_digest": plan.get("user_answers_digest"),
-        "scenario_semantics_digest": plan.get("scenario_semantics_digest"),
+        "plan_decisions": plan.get("plan_decisions"),
+        "plan_supplements": plan.get("plan_supplements"),
+        "suggestions": plan.get("suggestions"),
+        "rejected_questions": plan.get("rejected_questions"),
+        "decisions_digest": plan.get("decisions_digest"),
+        "supplements_digest": plan.get("supplements_digest"),
         "fact_id": target_fact, "scenario_ids": scenario_list,
         "pages": pages,
         "validation": {

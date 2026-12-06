@@ -152,7 +152,7 @@ def test_semantic_tools_and_task_registered():
     assert rows, "task page missing"
     content = rows[0]["content"] or ""
     meta = rows[0]["meta"] or ""
-    for text in (PLAN, APPLY, "列别名", "answers", "plan_id", "枚举"):
+    for text in (PLAN, APPLY, "列别名", "decisions", "supplements", "plan_id", "枚举"):
         assert text in content or text in meta, text
 
     agent = ke_db.psql_csv(
@@ -201,7 +201,7 @@ COMMIT;
         assert any(c["code"] == "avg_result_chars"
                    for c in plan["missing"]["derived_metrics"]), plan["missing"]
         assert not any(q.get("kind") == "enum" and q.get("code") == "tool_success"
-                       for q in plan["questions"]), plan["questions"]
+                       for q in plan.get("suggestions") or []), plan.get("suggestions")
 
         answers = {
             "labels": {
@@ -323,7 +323,8 @@ scenario_semantic_plan(scenario_id="sc_tool_context", fact_id="fact_agent_tool_c
 - tool_name 中文名=工具名称；
 - tool_success 是布尔枚举：true=成功，false=失败；
 - input_prompt 中文名=输入提示词。
-需要 answers 时请在**同一次** plan 调用里带上 labels/enums/fields 后重算。
+需要补充语义时请在**同一次** plan 调用里带上 supplements（labels/enums/fields）；blocking
+questions 用 decisions 选 option，不要提供 actions。
 最终只报告：调用的工具名、plan_id、questions、missing、ready_to_apply；不要 apply。"""
     run = run_query(client, query, title="semantic-extract-e2e")
     session_id = run["session_id"]
@@ -340,7 +341,9 @@ scenario_semantic_plan(scenario_id="sc_tool_context", fact_id="fact_agent_tool_c
     assert "scenario_semantic_apply" not in names, names
     assert "fact_match" not in names, names
     plans = [c for c in calls if c["name"] == "scenario_semantic_plan"]
-    assert any((c["args"].get("answers") or {}).get("enums") for c in plans), plans
+    assert any(((c["args"].get("supplements")
+                 or c["args"].get("answers") or {}).get("enums"))
+               for c in plans), plans
     assert "ready_to_apply" in run["report"] or "plan_id" in run["report"]
 
 
@@ -369,11 +372,12 @@ COMMIT;
         assert plan.get("target_fact") is None
         assert plan.get("target_source") == "create"
         # 新事实名称/粒度按场景名与 SQL 声明兜底：不再追问 fact_label，只回非阻断 bootstrap
-        assert not any(q.get("kind") == "fact_label" for q in plan["questions"])
+        assert not any(q.get("kind") == "fact_label"
+                       for q in plan.get("suggestions") or [])
         assert any(q.get("kind") == "fact_bootstrap" and not q.get("blocking")
-                   for q in plan["questions"]), plan["questions"]
+                   for q in plan.get("suggestions") or []), plan.get("suggestions")
         assert not any(q.get("kind") == "label" and q.get("code") == "turns"
-                       for q in plan["questions"])
+                       for q in plan.get("suggestions") or [])
 
         answers = {
             "fact": {"name": "Agent轮次事实", "grain": "session_id + message_id"},

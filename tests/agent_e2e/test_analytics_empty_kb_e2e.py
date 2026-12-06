@@ -507,8 +507,9 @@ def test_batch_scenario_ids_contract():
         any_of = schema.get("anyOf") or []
         assert {"required": ["scenario_id"]} in any_of, (name, any_of)
         assert {"required": ["scenario_ids"]} in any_of, (name, any_of)
+    # dry_run 预览不需要 confirm/kb_id；真正写库由 handler 校验 kb_id + confirm。
     assert tools["scenario_semantic_apply"]["inputSchema"]["required"] == [
-        "kb_id", "plan_id", "confirm"]
+        "plan_id"]
 
 
 

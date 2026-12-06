@@ -183,11 +183,12 @@ TOOL_SCHEMAS = [
             "name": "scenario_semantic_plan",
             "description": ("标准取数场景 → 语义层的**只读差异计划**：扫描场景 SQL 的表/列/聚合/过滤/分组，"
                             "和现有 Fact 的基础指标、派生指标、非指标字段、维度链接、物理映射比对，"
-                            "列出 missing 与 questions。questions.blocking=true 才阻断"
-                            "（事实选择/建事实/指标口径冲突等）；缺中文名/枚举只是可选补充，"
+                            "列出 missing、blocking questions 与 suggestions。questions 带稳定 id/options，"
+                            "只能用 decisions 按 option 回答；缺中文名/枚举/fact_bootstrap 属 suggestions，"
                             "用 SQL alias/列名/物理值兜底，不阻断。支持 `scenario_ids` 批量："
-                            "合并分析、只出一个 plan_id、一次 apply。返回 plan_answers/plan_inputs/"
-                            "answers_digest 等审计信息；plan_id 是有效写计划指纹，不是 answers 哈希。"
+                            "合并分析、只出一个 plan_id、一次 apply。返回 plan_decisions/plan_supplements/"
+                            "plan_inputs、decisions_digest/supplements_digest；plan_id 是有效写计划指纹，"
+                            "不是输入哈希。旧场景 sql_semantics.answers 不再读取。"
                             "本工具不写库、不执行 SQL。"),
             "inputSchema": {"type": "object", "properties": {
                 "scenario_id": {"type": "string", "description": "标准取数场景 ID（单场景）"},
@@ -197,13 +198,18 @@ TOOL_SCHEMAS = [
                 "fact_id": {"type": "string",
                             "description": "可选：目标事实 ID；不传则按来源事实/事实表自动判定"},
                 "answers": {"type": "object",
-                            "description": ("可选补充，不是完整配置：SQL 提不出的语义才填。"
-                                            "labels{code:中文名}（仅 SQL alias/field_comments 缺失时）、"
-                                            "enums{code:{true/false:标签}}、"
-                                            "fact{name,grain,code}、fields{col:{description,semantic_role,unit,value_domain,is_enum}}、"
-                                            "metrics{code:{unit,description,additivity,...}}；"
-                                            "不传 tables；批量时 answers.by_scenario{scenario_id:{...}} 覆盖全局。"
-                                            "缺失中文名/枚举不阻断。")},
+                            "description": ("兼容入口（deprecated）：等价于 supplements；"
+                                            "新调用请用 decisions/supplements。只补 SQL 提不出的语义，"
+                                            "不传 tables；缺失中文名/枚举不阻断。")},
+                "decisions": {"type": "object",
+                              "description": ("按 question.id 回答确定性分支："
+                                              "{qid:{option:'select:<fact_id>'|'create'|'reject'|"
+                                              "'keep_existing'|'ignore', reason?}}；"
+                                              "只能选 questions[].options；不接受 actions。")},
+                "supplements": {"type": "object",
+                                "description": ("可选语义补充（不是 question 回答）："
+                                                "labels/enums/metrics/fields/by_scenario；"
+                                                "优先 field_comments/metadata，缺中文名/枚举不阻断。")},
                 "mapping_service_id": {"type": "string",
                                        "description": "可选：必须与场景绑定服务一致"},
                 "fact_table": {
@@ -223,10 +229,12 @@ TOOL_SCHEMAS = [
             "description": ("标准取数场景 → 语义层的**唯一写入口**：把 plan 的差异写入 analytics 配置表，"
                             "再同步事实/维度/场景页与语义关系。必须同时满足 `confirm=true`、"
                             "`plan_id` 与当前有效计划一致、`dry_run=false`；只阻断事实选择/建事实/"
-                            "指标口径冲突等 blocking 问题，缺中文名/枚举可用 SQL alias/物理值兜底，不拒绝写入。"
+                            "指标口径冲突等 blocking questions；缺中文名/枚举属 suggestions，"
+                            "可用 SQL alias/物理值兜底，不拒绝写入。"
                             "`dry_run=true` 只预览、不需要 confirm；真正写库才要求 confirm=true,dry_run=false。"
                             "`scenario_ids` 批量时一次事务写全部动作、用同一个 plan_id。"
-                            "answers 应与 plan 相同（可直接回传 plan_answers）。"
+                            "decisions/supplements 应与 plan 相同（可直接回传 plan_decisions/plan_supplements）；"
+                            "不接受 agent 提供的 actions。"
                             "事实字段只映射 fact_table 登记的事实表；维表交给 Dimension；"
                             "写入后返回 mapping_lookup 与 scenario_lookup 的复核结果。"),
             "inputSchema": {"type": "object", "properties": {
@@ -237,7 +245,11 @@ TOOL_SCHEMAS = [
                 "kb_id": {"type": "string", "description": "同步知识页的目标库 UUID"},
                 "fact_id": {"type": "string", "description": "可选：目标事实 ID"},
                 "answers": {"type": "object",
-                            "description": "与 plan 相同的可选补充（可直接回传 plan_answers）；不要传 tables"},
+                            "description": "兼容入口（deprecated，等价 supplements）；不要传 tables"},
+                "decisions": {"type": "object",
+                              "description": "与 plan 相同的 decisions（可直接回传 plan_decisions）；只选 option，不接受 actions"},
+                "supplements": {"type": "object",
+                                "description": "与 plan 相同的可选语义补充（可直接回传 plan_supplements）"},
                 "plan_id": {"type": "string",
                             "description": "同一次 scenario_semantic_plan 返回的有效写计划指纹；SQL/事实/动作变化会失效"},
                 "confirm": {"type": "boolean",
