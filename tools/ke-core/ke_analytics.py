@@ -11,7 +11,15 @@
 页面同步
 --------
     import ke_analytics
-    ke_analytics.sync_pages(kb_id="<kb>", kind="all", dry_run=False)
+    ke_analytics.sync_pages(kb_id="<kb>", kind="all", dry_run=False)  # 旧入口（显式 KB）
+    ke_analytics.sync_projection(dry_run=False)                        # 自动 fanout 入口
+
+KB 投影
+-------
+`analytics.kb_projection` 记录 **fact / dimension 与知识库的多对多关系**
+（迁移见 `sql/analytics/021_kb_projection.sql`）：同步时按关系表自动 fanout，
+不用再逐个手填 `kb_id`。`scenario` 不进入多 KB 自动投影 —— 只写调用方显式
+指定的目标 KB；`service` 页与图关系跟随本次每个 KB 一起同步。
 
 同步是**幂等**的：按 `(kb_id, slug)` 更新页面；不会删除已有映射页/其它页。
 """
@@ -935,6 +943,291 @@ def render_scenario_page(spec: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# KB 投影关系（fact / dimension ↔ 知识库，多对多）
+# ---------------------------------------------------------------------------
+# 2026-12-08 用户口径：
+#   * fact / dimension 可以投影到多个知识库，关系真源是 analytics.kb_projection；
+#   * scenario 不进入多 KB 自动投影：只写调用方显式指定的目标 KB；
+#   * service 页与图关系跟随本次 fanout 的每个 KB 一起同步。
+KB_OBJECT_TYPES = ("fact", "dimension")
+KB_PROJECTION_STATUSES = ("active", "inactive")
+KB_PROJECTION_SOURCES = ("manual", "backfill", "sync")
+_KB_OBJECT_TABLE = {
+    "fact": ("analytics.fact", "fact_id", "code"),
+    "dimension": ("analytics.dimension", "dimension_id", "code"),
+}
+# 同步后要重建的 analytics 语义边（先删后加，避免维度减少后残留）
+ANALYTICS_REL_TYPES = (
+    "analytics:factUsesDimension",
+    "analytics:objectUsesMcpService",
+    "analytics:scenarioBasedOnFact",
+    "analytics:scenarioUsesMcpService",
+    "analytics:factRelation",
+)
+
+
+def _kb_object_columns(object_type: str) -> tuple[str, str, str]:
+    """object_type → (表, ID 列, code 列)；只允许 fact / dimension。"""
+    typ = (object_type or "").strip().lower()
+    if typ not in _KB_OBJECT_TABLE:
+        raise ValueError("object_type 只能是 fact / dimension")
+    return _KB_OBJECT_TABLE[typ]
+
+
+def _resolve_kb_object(object_type: str, object_id: str) -> dict:
+    """canonical fact_id/dimension_id；接受 ID、code 或旧 slug。歧义时报错不猜。"""
+    table, id_col, code_col = _kb_object_columns(object_type)
+    typ = object_type.strip().lower()
+    val = _s(object_id).strip()
+    if not val:
+        raise ValueError("object_id 不能为空")
+    rows = ke_db.psql_csv(
+        "SELECT %s AS object_id, %s AS object_code FROM %s "
+        "WHERE %s=%s OR %s=%s OR ('analytics/%s/' || %s)=%s "
+        "ORDER BY CASE WHEN %s=%s THEN 0 ELSE 1 END LIMIT 2"
+        % (id_col, code_col, table, id_col, _q(val), code_col, _q(val),
+           typ, code_col, _q(val), id_col, _q(val)))
+    if not rows:
+        raise ValueError("unknown_object:%s:%s" % (typ, val))
+    if len(rows) > 1:
+        raise ValueError("ambiguous_object:%s:%s" % (typ, val))
+    return rows[0]
+
+
+def _projection_lookup(object_type: str, object_id: str,
+                       include_inactive: bool = False) -> dict:
+    """一次查询拿到 (canonical object_id, 投影到的 KB IDs)；未知/歧义对象返回空。
+
+    LEFT JOIN 写法：对象没有关系时也会返回一行（kb_id 为 NULL），
+    这样调用方总能拿到 canonical ID 去登记新关系，不用二次查询。
+    """
+    table, id_col, code_col = _kb_object_columns(object_type)
+    typ = object_type.strip().lower()
+    val = _s(object_id).strip()
+    if not val:
+        return {"object_id": "", "kb_ids": [], "ambiguous": False}
+    status_clause = "" if include_inactive else " AND p.status='active'"
+    rows = ke_db.psql_csv(
+        "SELECT o.%s AS object_id, p.kb_id AS kb_id "
+        "  FROM %s o "
+        "  LEFT JOIN analytics.kb_projection p "
+        "         ON p.object_type=%s AND p.object_id = o.%s%s "
+        " WHERE o.%s=%s OR o.%s=%s OR ('analytics/%s/' || o.%s)=%s"
+        % (id_col, table, _q(typ), id_col, status_clause,
+           id_col, _q(val), code_col, _q(val), typ, code_col, _q(val)))
+    object_ids: list[str] = []
+    kb_ids: list[str] = []
+    for row in rows:
+        oid = _s(row.get("object_id")).strip()
+        if oid and oid not in object_ids:
+            object_ids.append(oid)
+        kb = _s(row.get("kb_id")).strip()
+        if kb and kb not in kb_ids:
+            kb_ids.append(kb)
+    if len(object_ids) > 1:
+        return {"object_id": "", "kb_ids": [], "ambiguous": True}
+    return {"object_id": object_ids[0] if object_ids else "",
+            "kb_ids": sorted(kb_ids), "ambiguous": False}
+
+
+def kb_ids_for_object(object_type: str, object_id: str,
+                      include_inactive: bool = False) -> list[str]:
+    """按对象查它投影到的 KB IDs（fact / dimension；接受 ID / code / 旧 slug）。
+
+    `scenario` 没有多 KB 关系：传进来直接返回 []（不要指望自动 fanout）。
+    """
+    typ = (object_type or "").strip().lower()
+    if typ not in KB_OBJECT_TYPES:
+        return []
+    return list(_projection_lookup(typ, object_id, include_inactive)["kb_ids"])
+
+
+def list_kb_objects(kb_id: str) -> dict:
+    """列出一个 KB 投影的 fact / dimension（核对用；scenario 不在此表）。"""
+    kb = _s(kb_id).strip()
+    out = {"kb_id": kb, "fact": [], "dimension": [], "count": 0}
+    if not kb:
+        return out
+    rows = ke_db.psql_csv(
+        "SELECT p.object_type AS object_type, p.object_id AS object_id, "
+        "       coalesce(f.code, d.code) AS object_code, "
+        "       coalesce(f.name, d.name) AS object_name, p.source AS source "
+        "  FROM analytics.kb_projection p "
+        "  LEFT JOIN analytics.fact f "
+        "         ON p.object_type='fact' AND f.fact_id=p.object_id "
+        "  LEFT JOIN analytics.dimension d "
+        "         ON p.object_type='dimension' AND d.dimension_id=p.object_id "
+        " WHERE p.kb_id=%s AND p.status='active' "
+        " ORDER BY p.object_type, object_code" % _q(kb))
+    for row in rows:
+        kind = _s(row.get("object_type"))
+        if kind in ("fact", "dimension"):
+            out[kind].append(row)
+    out["count"] = len(out["fact"]) + len(out["dimension"])
+    return out
+
+
+def _kb_projection_sql(rows: list[tuple], status: str = "active",
+                       source: str = "manual") -> str:
+    """关系 upsert 脚本：幂等（ON CONFLICT 更新状态/来源），rows=(kb, type, id)。"""
+    values = ",\n    ".join(
+        "(%s, %s, %s, %s, %s)" % (_q(_s(kb)), _q(_s(kind)), _q(_s(oid)),
+                                   _q(status), _q(source))
+        for kb, kind, oid in rows if _s(kb) and _s(oid))
+    return ("INSERT INTO analytics.kb_projection "
+            "(kb_id, object_type, object_id, status, source)\nVALUES\n    %s\n"
+            "ON CONFLICT (kb_id, object_type, object_id) DO UPDATE SET\n"
+            "    status = EXCLUDED.status,\n"
+            "    source = EXCLUDED.source,\n"
+            "    updated_at = now();\n" % values)
+
+
+def upsert_kb_projection(object_type: str, object_id: str, kb_ids: Any = None,
+                         status: str = "active", source: str = "manual",
+                         dry_run: bool = True) -> dict:
+    """登记 fact / dimension → KB 的投影关系（幂等；默认 dry_run 只回执 SQL）。
+
+    `kb_ids` 可传单个 KB 或列表；关系表是 fact/dimension 多 KB fanout 的唯一真源。
+    scenario 不登记（只写显式目标 KB），传进来直接报 `invalid_object_type`。
+    """
+    typ = (object_type or "").strip().lower()
+    stat = (status or "active").strip().lower()
+    src = (source or "manual").strip().lower()
+    out = {"ok": False, "object_type": typ, "object_id": _s(object_id),
+           "kb_ids": [], "status": stat, "source": src,
+           "dry_run": bool(dry_run), "applied": False}
+    if typ not in KB_OBJECT_TYPES:
+        return dict(out, error="invalid_object_type",
+                    hint="只登记 fact / dimension；scenario 只写显式目标 KB")
+    if stat not in KB_PROJECTION_STATUSES:
+        return dict(out, error="invalid_status", hint="status=active|inactive")
+    if src not in KB_PROJECTION_SOURCES:
+        return dict(out, error="invalid_source", hint="source=manual|backfill|sync")
+    wanted = [kb_ids] if isinstance(kb_ids, str) else list(kb_ids or [])
+    targets: list[str] = []
+    for raw in wanted:
+        kb = _s(raw).strip()
+        if kb and kb not in targets:
+            targets.append(kb)
+    if not targets:
+        return dict(out, error="kb_ids_required", hint="至少给一个 kb_id")
+    try:
+        obj = _resolve_kb_object(typ, object_id)
+    except ValueError as exc:
+        return dict(out, error=str(exc).split(":", 1)[0], detail=str(exc)[:300],
+                    hint="object_id 用 fact_id/dimension_id（code / 旧 slug 也接受）")
+    sql = _kb_projection_sql([(kb, typ, obj["object_id"]) for kb in targets],
+                             stat, src)
+    out.update({"object_id": obj["object_id"],
+                "object_code": _s(obj.get("object_code")),
+                "kb_ids": targets, "sql": sql})
+    if dry_run:
+        return dict(out, ok=True)
+    ke_db.psql(sql, stdin=True)
+    return dict(out, ok=True, applied=True)
+
+
+def _all_projection_kbs() -> list[str]:
+    rows = ke_db.psql_csv(
+        "SELECT DISTINCT kb_id FROM analytics.kb_projection "
+        " WHERE status='active' ORDER BY 1")
+    return [_s(r.get("kb_id")) for r in rows if _s(r.get("kb_id"))]
+
+
+def _projection_targets(objects: dict, explicit_kb: str = "",
+                        register: bool = True) -> dict:
+    """算出每个对象要同步到哪些 KB（scenario 只认显式 KB）。
+
+    返回 `{targets: {kb_id: {kind: [ids]}}, warnings, registrations}`；
+    `registrations` 是本次要顺带登记的 (kb, kind, object_id)，只在真实写入时执行。
+    """
+    targets: dict[str, dict[str, list]] = {}
+    warnings: list[dict] = []
+    registrations: list[tuple] = []
+
+    def add(kb: str, kind: str, object_id: str) -> None:
+        bucket = targets.setdefault(kb, {}).setdefault(kind, [])
+        if object_id not in bucket:
+            bucket.append(object_id)
+
+    explicit = _s(explicit_kb).strip()
+    for kind in KB_OBJECT_TYPES:
+        for raw in objects.get(kind) or []:
+            oid = _s(raw).strip()
+            if not oid:
+                continue
+            found = {"object_id": "", "kb_ids": [], "ambiguous": False}
+            try:
+                found = _projection_lookup(kind, oid)
+            except Exception as exc:  # noqa: BLE001 迁移未执行/库不可达 → 退回旧行为
+                warnings.append({"kind": kind, "id": oid, "ok": False,
+                                 "warning": True,
+                                 "error": "projection_lookup_failed",
+                                 "detail": str(exc)[:200]})
+            if found.get("ambiguous"):
+                warnings.append({"kind": kind, "id": oid, "ok": False,
+                                 "warning": True, "error": "ambiguous_object",
+                                 "hint": "ID 与 code 命中不同对象；请传 canonical ID"})
+                continue
+            kbs = list(found.get("kb_ids") or [])
+            canonical = _s(found.get("object_id")) or oid
+            if explicit and explicit not in kbs:
+                kbs.append(explicit)
+                if register:
+                    registrations.append((explicit, kind, canonical))
+            if not kbs:
+                warnings.append({"kind": kind, "id": oid, "ok": False,
+                                 "warning": True, "error": "no_projection",
+                                 "hint": "先 upsert_kb_projection 登记 KB，或显式传 kb_id"})
+                continue
+            for kb in kbs:
+                add(kb, kind, canonical)
+
+    scenario_ids = [_s(x).strip() for x in objects.get("scenario") or []
+                    if _s(x).strip()]
+    if scenario_ids:
+        if explicit:
+            for sid in scenario_ids:
+                add(explicit, "scenario", sid)
+        else:
+            for sid in scenario_ids:
+                warnings.append({"kind": "scenario", "id": sid, "ok": False,
+                                 "warning": True,
+                                 "error": "scenario_requires_explicit_kb",
+                                 "hint": "场景不进入多 KB 自动投影；必须显式传 kb_id"})
+
+    if "service" in objects:
+        wanted = [_s(x).strip() for x in objects.get("service") or []
+                  if _s(x).strip()]
+        if targets:
+            service_kbs = list(targets)
+        elif explicit:
+            service_kbs = [explicit]
+        else:
+            try:
+                service_kbs = _all_projection_kbs()
+            except Exception as exc:  # noqa: BLE001
+                service_kbs = []
+                warnings.append({"kind": "service", "id": "", "ok": False,
+                                 "warning": True,
+                                 "error": "projection_lookup_failed",
+                                 "detail": str(exc)[:200]})
+            if not service_kbs:
+                warnings.append({"kind": "service", "id": "", "ok": False,
+                                 "warning": True, "error": "no_projection",
+                                 "hint": "没有任何 KB 投影关系；先登记或显式传 kb_id"})
+        for kb in service_kbs:
+            if wanted:
+                for sid in wanted:
+                    add(kb, "service", sid)
+            else:
+                add(kb, "service", "")  # 空串 = 该库全部 active 服务
+
+    return {"targets": targets, "warnings": warnings,
+            "registrations": registrations}
+
+
+# ---------------------------------------------------------------------------
 # 页面同步（幂等；只写 Fact / Dimension / StandardQueryScenario）
 # ---------------------------------------------------------------------------
 def _write_page(kb_id: str, page: dict) -> dict:
@@ -1069,6 +1362,140 @@ def _binding_service_edges() -> list[tuple]:
     return out
 
 
+def _kb_analytics_slugs(kb_id: str) -> set[str]:
+    """该 KB 里已存在的 analytics 页 + MCP 服务页 slug（图边只认落地的页）。"""
+    rows = ke_db.psql_csv(
+        "SELECT DISTINCT slug FROM wiki_pages WHERE knowledge_base_id=%s "
+        "AND deleted_at IS NULL "
+        "AND (slug LIKE 'analytics/%%' OR slug LIKE 'agent/mcpservice/%%')"
+        % _q(kb_id))
+    return {_s(r.get("slug")) for r in rows if _s(r.get("slug"))}
+
+
+def _semantic_edges_for_kb(kb_id: str) -> list[tuple]:
+    """按 KB 过滤语义边：两端页面必须都在这个 KB。
+
+    为什么过滤：语义边是跨库全量配置，直接写进单个 KB 会产生大量
+    `目标页不存在`；按页面落地情况过滤后，多 KB fanout 各建各的边。
+    读不到页面索引时退回旧行为（全量边，由 add_edges_batch 逐条报错）。
+    """
+    edges = _semantic_edges()
+    if not edges:
+        return []
+    try:
+        slugs = _kb_analytics_slugs(kb_id)
+    except Exception:  # noqa: BLE001
+        return edges
+    if not slugs:
+        return []
+    return [e for e in edges if e[0] in slugs and e[2] in slugs]
+
+
+def _delete_analytics_edges(kb_id: str) -> None:
+    """重建前先删本库 analytics 对象的旧出边（维度减少/关系删除后不残留）。"""
+    import ke_neo4j  # noqa: PLC0415
+    for rel in ANALYTICS_REL_TYPES:
+        ke_neo4j.query(
+            "MATCH (a:BodhiInstance {kb_id:$kb})-[r:`%s`]->() "
+            "WHERE a.slug STARTS WITH 'analytics/' DELETE r" % rel,
+            {"kb": kb_id})
+
+
+def _sync_kb(kb_id: str, kind_map: dict, dry_run: bool,
+             sync_folders: bool, services: list[dict] | None = None) -> dict:
+    """把一批对象投影到单个 KB（页面 + 文件夹 + 图边），返回该 KB 的回执。"""
+    import ke_pages  # noqa: PLC0415
+    results: list[dict] = []
+    specs: list[tuple] = []
+    loaders = {"fact": fact_spec, "dimension": dimension_spec,
+               "scenario": scenario_spec}
+    for kind in ("fact", "dimension", "scenario"):
+        for raw in kind_map.get(kind) or []:
+            oid = _s(raw).strip()
+            if not oid:
+                continue
+            try:
+                page = _page_of(kind, loaders[kind](oid))
+                specs.append((kind, oid, page))
+            except Exception as exc:  # noqa: BLE001  单页失败不打断整批
+                results.append({"kind": kind, "id": oid, "kb_id": kb_id,
+                                "ok": False, "error": str(exc)[:400]})
+    if "service" in kind_map:
+        wanted = {_s(x).strip() for x in kind_map.get("service") or []
+                  if _s(x).strip()}
+        rows = list_active_services() if services is None else services
+        for row in rows:
+            sid = _s(row.get("service_id"))
+            if wanted and sid not in wanted:
+                continue
+            specs.append(("service", sid, _service_page(row)))
+    if dry_run:
+        for kind, oid, page in specs:
+            results.append({"kind": kind, "id": oid, "kb_id": kb_id,
+                            "slug": page["slug"], "ok": True,
+                            "receipt": {"dry_run": True}})
+        return {"kb_id": kb_id, "specs": len(specs), "written": 0,
+                "results": results, "edges": {}}
+    written = 0
+    batch: dict = {}
+    if specs:
+        try:
+            batch = ke_pages.write_knowledge_batch(
+                kb_id, [page for _, _, page in specs],
+                strict_source=True, sync_folders=False)
+        except Exception as exc:  # noqa: BLE001
+            results.append({"kind": "batch_write", "kb_id": kb_id, "ok": False,
+                            "error": str(exc)[:400]})
+        receipts = {str(r.get("slug")): r for r in batch.get("pages") or []}
+        for kind, oid, page in specs:
+            receipt = receipts.get(str(page.get("slug")))
+            if receipt:
+                results.append({"kind": kind, "id": oid, "kb_id": kb_id,
+                                "slug": page["slug"], "ok": True,
+                                "receipt": receipt})
+                written += 1
+            else:
+                results.append({"kind": kind, "id": oid, "kb_id": kb_id,
+                                "slug": page["slug"], "ok": False,
+                                "error": "knowledge_save 未返回该页"})
+        for err in batch.get("errors") or []:
+            results.append({"kind": "batch_error", "kb_id": kb_id, "ok": False,
+                            "error": str(err)[:400]})
+    if specs and sync_folders:
+        try:
+            ke_pages.sync_folders(kb_id)
+        except Exception as exc:  # noqa: BLE001
+            results.append({"kind": "folders", "kb_id": kb_id, "ok": False,
+                            "error": str(exc)[:400]})
+    edges: list[tuple] = []
+    edge_ready = False
+    if specs:
+        try:
+            edges = _semantic_edges_for_kb(kb_id)
+            edge_ready = True
+        except Exception as exc:  # noqa: BLE001  建边失败不删旧边
+            results.append({"kind": "edge_build", "kb_id": kb_id, "ok": False,
+                            "error": str(exc)[:400]})
+    edge_out: dict = {}
+    if edge_ready:
+        try:
+            _delete_analytics_edges(kb_id)
+        except Exception as exc:  # noqa: BLE001
+            results.append({"kind": "edge_cleanup", "kb_id": kb_id, "ok": False,
+                            "error": str(exc)[:400]})
+        if edges:
+            try:
+                import ke_graph  # noqa: PLC0415
+                edge_out = ke_graph.add_edges_batch(kb_id, edges)
+                results.append({"kind": "edges", "kb_id": kb_id, "ok": True,
+                                "edges": edge_out})
+            except Exception as exc:  # noqa: BLE001
+                results.append({"kind": "edges", "kb_id": kb_id, "ok": False,
+                                "error": str(exc)[:400]})
+    return {"kb_id": kb_id, "specs": len(specs), "written": written,
+            "results": results, "edges": edge_out}
+
+
 def _page_of(kind: str, spec: dict) -> dict:
     """把配置规格转成 ke_pages.write_knowledge 的 spec（不写映射页）。"""
     code = _s(spec.get("code") or spec.get("scenario_id") or spec.get("fact_id")
@@ -1119,6 +1546,9 @@ def sync_pages(kb_id: str, kind: str = "all", ids: list[str] | None = None,
     默认走 `sync_pages_affected` → `ke_pages.write_knowledge_batch`，与
     bodhi-mcp 的 knowledge_save 共用同一个写入内核；`batch=False` 仅保留旧的
     单页兼容路径。
+
+    `batch=True` 时 fact/dimension 会按 `analytics.kb_projection` fanout 到所有
+    关系 KB（`kb_id` 仍作为显式目标 + 首次登记），scenario 只写 `kb_id`。
     """
     if not kb_id:
         raise ValueError("sync_pages 需要 kb_id")
@@ -1223,128 +1653,143 @@ def sync_pages(kb_id: str, kind: str = "all", ids: list[str] | None = None,
                                 "ok": False, "error": str(exc)[:400]})
     if not dry_run:
         # 无论本次同步哪一类页面，都按配置重建全量语义边，避免局部同步清空其它边
-        edges = _semantic_edges()
+        try:
+            edges = _semantic_edges_for_kb(kb_id)
+        except Exception as exc:  # noqa: BLE001
+            edges = []  # 建边失败就不要删旧边（半套边比旧边更糟）
+            results.append({"kind": "edge_build", "ok": False,
+                            "error": str(exc)[:400]})
     if not dry_run and results:
         try:
             ke_pages.sync_folders(kb_id)
         except Exception as exc:  # noqa: BLE001
             results.append({"kind": "folders", "ok": False, "error": str(exc)[:400]})
     edge_out = {}
-    if not dry_run:
+    if not dry_run and (edges or ok):
         try:
             # 语义关系重建：先删本库 analytics 对象的旧出边，避免维度减少后残留
-            import ke_neo4j  # noqa: PLC0415
-            for rel in ("`analytics:factUsesDimension`",
-                        "`analytics:objectUsesMcpService`",
-                        "`analytics:scenarioBasedOnFact`",
-                        "`analytics:scenarioUsesMcpService`"):
-                ke_neo4j.query(
-                    "MATCH (a:BodhiInstance {kb_id:$kb})-[r:`%s`]->() "
-                    "WHERE a.slug STARTS WITH 'analytics/' DELETE r" % rel,
-                    {"kb": kb_id})
+            _delete_analytics_edges(kb_id)
         except Exception as exc:  # noqa: BLE001
             results.append({"kind": "edge_cleanup", "ok": False,
                             "error": str(exc)[:400]})
-    if not dry_run and edges:
-        try:
-            import ke_graph  # noqa: PLC0415
-            edge_out = ke_graph.add_edges_batch(kb_id, edges)
-            results.append({"kind": "edges", "ok": True, "edges": edge_out})
-        except Exception as exc:  # noqa: BLE001
-            results.append({"kind": "edges", "ok": False, "error": str(exc)[:400]})
+        if edges:
+            try:
+                import ke_graph  # noqa: PLC0415
+                edge_out = ke_graph.add_edges_batch(kb_id, edges)
+                results.append({"kind": "edges", "ok": True, "edges": edge_out})
+            except Exception as exc:  # noqa: BLE001
+                results.append({"kind": "edges", "ok": False, "error": str(exc)[:400]})
     return {"kb_id": kb_id, "kind": kind, "dry_run": bool(dry_run),
             "count": len(results), "written": ok, "edges": edge_out,
             "results": results}
 
 
 
-def sync_pages_affected(kb_id: str, objects: dict | None = None,
-                        dry_run: bool = True,
-                        sync_folders: bool = True) -> dict:
-    """只投影受影响对象；页面/图节点复用 knowledge_save 批量写入。"""
-    import ke_pages
-    if not kb_id:
-        raise ValueError("sync_pages_affected 需要 kb_id")
+def sync_pages_affected(kb_id: str = "", objects: dict | None = None,
+                        dry_run: bool = True, sync_folders: bool = True,
+                        register: bool = True) -> dict:
+    """只投影受影响对象；fact/dimension 按 KB 投影关系自动 fanout。
+
+    * `kb_id` 仍可显式给（旧调用完全兼容）：scenario 只写这个 KB；
+    * `kb_id` 省略时按 `analytics.kb_projection` 找 fact/dimension 的目标 KB；
+    * service 页/图边跟随本次每个 KB 一起同步；
+    * 返回按 KB 汇总，`results[]` 每项带 `kb_id`。
+    """
     objects = objects or {}
-    specs = []
-    results = []
-    loaders = {"fact": fact_spec, "dimension": dimension_spec, "scenario": scenario_spec}
-    for kind in ("fact", "dimension", "scenario"):
-        for object_id in objects.get(kind) or []:
-            try:
-                page = _page_of(kind, loaders[kind](str(object_id)))
-                specs.append((kind, str(object_id), page))
-            except Exception as exc:
-                results.append({"kind": kind, "id": str(object_id), "ok": False,
-                                "error": str(exc)[:400]})
-    if "service" in objects:
-        wanted = {str(x) for x in objects.get("service") or [] if str(x)}
-        for row in list_active_services():
-            sid = _s(row.get("service_id"))
-            if wanted and sid not in wanted:
-                continue
-            specs.append(("service", sid, _service_page(row)))
-    if dry_run:
-        for kind, object_id, page in specs:
-            results.append({"kind": kind, "id": object_id, "slug": page["slug"],
-                            "ok": True, "receipt": {"dry_run": True}})
-        return {"kb_id": kb_id, "kind": "affected", "dry_run": True,
-                "count": len(results), "written": 0, "edges": {},
-                "results": results}
+    explicit = _s(kb_id).strip()
+    if not any(objects.get(k) for k in ("fact", "dimension", "scenario")) \
+            and "service" not in objects:
+        return {"kb_id": explicit, "kind": "affected", "dry_run": bool(dry_run),
+                "count": 0, "written": 0, "edges": {}, "kb_ids": [],
+                "warnings": [], "registered": [], "results": [],
+                "hint": "没有需要同步的对象"}
+    plan = _projection_targets(objects, explicit, register=register)
+    targets = plan["targets"]
+    # 规划告警（无关系/歧义/迁移未执行）只放 warnings，不混进 pages results
+    results: list[dict] = []
+    registered: list[dict] = []
+    pending = [row for row in plan["registrations"] if _s(row[2]).strip()]
+    if pending and not dry_run:
+        try:
+            ke_db.psql(_kb_projection_sql(pending, "active", "sync"), stdin=True)
+            registered = [{"kb_id": kb, "kind": kind, "id": oid}
+                          for kb, kind, oid in pending]
+        except Exception as exc:  # noqa: BLE001  登记失败不阻断页面同步
+            results.append({"kind": "projection", "id": "", "ok": False,
+                            "warning": True, "error": "register_failed",
+                            "detail": str(exc)[:300]})
+    elif pending:
+        registered = [{"kb_id": kb, "kind": kind, "id": oid, "dry_run": True}
+                      for kb, kind, oid in pending]
+    services: list[dict] | None = None
+    per_kb: list[dict] = []
     written = 0
-    batch = {}
-    if specs:
-        try:
-            batch = ke_pages.write_knowledge_batch(
-                kb_id, [page for _, _, page in specs],
-                strict_source=True, sync_folders=False)
-        except Exception as exc:
-            results.append({"kind": "batch_write", "ok": False,
-                            "error": str(exc)[:400]})
-        receipts = {str(r.get("slug")): r for r in batch.get("pages") or []}
-        for kind, object_id, page in specs:
-            receipt = receipts.get(str(page.get("slug")))
-            if receipt:
-                results.append({"kind": kind, "id": object_id, "slug": page["slug"],
-                                "ok": True, "receipt": receipt})
-                written += 1
-            else:
-                results.append({"kind": kind, "id": object_id, "slug": page["slug"],
-                                "ok": False, "error": "knowledge_save 未返回该页"})
-        for err in batch.get("errors") or []:
-            results.append({"kind": "batch_error", "ok": False,
-                            "error": str(err)[:400]})
-    if specs and sync_folders:
-        try:
-            ke_pages.sync_folders(kb_id)
-        except Exception as exc:
-            results.append({"kind": "folders", "ok": False,
-                            "error": str(exc)[:400]})
-    edges = _semantic_edges() if specs else []
-    edge_out = {}
-    if edges:
-        try:
-            import ke_neo4j
-            for rel in ("analytics:factUsesDimension", "analytics:objectUsesMcpService",
-                        "analytics:scenarioBasedOnFact", "analytics:scenarioUsesMcpService"):
-                ke_neo4j.query(
-                    "MATCH (a:BodhiInstance {kb_id:$kb})-[r:`%s`]->() "
-                    "WHERE a.slug STARTS WITH 'analytics/' DELETE r" % rel,
-                    {"kb": kb_id})
-        except Exception as exc:
-            results.append({"kind": "edge_cleanup", "ok": False,
-                            "error": str(exc)[:400]})
-    if edges:
-        try:
-            import ke_graph
-            edge_out = ke_graph.add_edges_batch(kb_id, edges)
-            results.append({"kind": "edges", "ok": True, "edges": edge_out})
-        except Exception as exc:
-            results.append({"kind": "edges", "ok": False,
-                            "error": str(exc)[:400]})
-    return {"kb_id": kb_id, "kind": "affected", "dry_run": False,
-            "count": len(results), "written": written, "edges": edge_out,
-            "results": results}
+    for kb, kind_map in targets.items():
+        if "service" in kind_map and services is None:
+            try:
+                services = list_active_services()
+            except Exception as exc:  # noqa: BLE001
+                services = []
+                results.append({"kind": "service", "kb_id": kb, "ok": False,
+                                "error": str(exc)[:400]})
+        one = _sync_kb(kb, kind_map, dry_run, sync_folders, services)
+        per_kb.append(one)
+        results.extend(one["results"])
+        written += one["written"]
+    edges_by_kb = {one["kb_id"]: one["edges"] for one in per_kb
+                   if one.get("edges")}
+    if len(per_kb) == 1:
+        edge_out = per_kb[0].get("edges") or {}
+    elif per_kb:
+        edge_out = {"ok": True, "by_kb": edges_by_kb,
+                    "written": sum(int((v or {}).get("written") or 0)
+                                   for v in edges_by_kb.values())}
+    else:
+        edge_out = {}
+    out = {"kb_id": explicit, "kind": "affected", "dry_run": bool(dry_run),
+           "count": len(results), "written": written, "edges": edge_out,
+           "kb_ids": sorted(targets), "warnings": plan["warnings"],
+           "skipped": len(plan["warnings"]),
+           "registered": registered,
+           "per_kb": [{"kb_id": one["kb_id"], "specs": one["specs"],
+                       "written": one["written"]} for one in per_kb],
+           "results": results}
+    if not explicit and len(targets) > 1:
+        out["hint"] = ("已按 analytics.kb_projection 自动 fanout 到 %d 个知识库"
+                       % len(targets))
+    return out
+
+
+def sync_projection(kb_id: str = "", kind: str = "all",
+                    ids: list[str] | None = None, objects: dict | None = None,
+                    dry_run: bool = True, sync_folders: bool = True,
+                    register: bool = True) -> dict:
+    """自动 fanout 入口：不用逐个手填 kb_id。
+
+    * fact / dimension 按 `analytics.kb_projection` 找目标 KB（没有关系就跳过）；
+    * scenario 仍需 `kb_id`：只在显式目标 KB 同步（不进入多 KB 自动投影）；
+    * `kind=all` 且没给 `kb_id` 时跳过 scenario，只同步 fact/dimension/service。
+    """
+    explicit = _s(kb_id).strip()
+    if objects is None:
+        if kind == "all":
+            objects = {k: list_ids(k) for k in KB_OBJECT_TYPES}
+            objects["service"] = []
+            if explicit:
+                objects["scenario"] = list_ids("scenario")
+        elif kind in KB_OBJECT_TYPES:
+            objects = {kind: ids or list_ids(kind)}
+        elif kind == "scenario":
+            objects = {"scenario": ids or list_ids("scenario")}
+        elif kind == "service":
+            objects = {"service": ids or []}
+        else:
+            raise ValueError("kind 只能是 all / fact / dimension / scenario / service")
+    out = sync_pages_affected(explicit, objects, dry_run=dry_run,
+                              sync_folders=sync_folders, register=register)
+    out["entry"] = "sync_projection"
+    return out
+
 
 def _resolve_mapping_object(object_type: str, object_id: str) -> tuple[dict, str]:
     """解析 canonical / code / 标题 / 旧 slug 到内部对象；返回 (row, input_form)。"""

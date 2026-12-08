@@ -85,7 +85,11 @@ def scenario_semantic_plan_tool(args: dict) -> dict:
         args.get("answers") or {}, str(args.get("mapping_service_id", "")),
         args.get("scenario_ids"), args.get("fact_table"),
         args.get("dimension_tables"), decisions=args.get("decisions"),
-        supplements=args.get("supplements"))
+        supplements=args.get("supplements"),
+        field_scope=str(args.get("field_scope") or "sql"),
+        described_tables=args.get("described_tables"),
+        source_sql=str(args.get("source_sql") or ""),
+        service_name=str(args.get("service_name") or ""))
 
 
 @handle("scenario_semantic_apply")
@@ -97,12 +101,19 @@ def scenario_semantic_apply_tool(args: dict) -> dict:
         bool(args.get("dry_run", True)), str(args.get("mapping_service_id", "")),
         str(args.get("session_no", "")), args.get("scenario_ids"),
         args.get("fact_table"), args.get("dimension_tables"),
-        decisions=args.get("decisions"), supplements=args.get("supplements"))
+        decisions=args.get("decisions"), supplements=args.get("supplements"),
+        field_scope=str(args.get("field_scope") or "sql"),
+        described_tables=args.get("described_tables"),
+        source_sql=str(args.get("source_sql") or ""),
+        service_name=str(args.get("service_name") or ""),
+        save_scenario=bool(args.get("save_scenario", False)),
+        scenario_name=str(args.get("scenario_name") or ""),
+        scenario_intent=str(args.get("scenario_intent") or ""))
 
 
 @handle("scenario_save")
 def scenario_save_tool(args: dict) -> dict:
-    """标准取数场景最小保存契约：SQL 校验 + create/update/ambiguous + canonical 页。"""
+    """标准取数场景最小保存契约：本地语法/配置校验 + create/update/ambiguous + canonical 页。"""
     def _flag(value, default: bool = False) -> bool:
         if value is None:
             return default
@@ -127,7 +138,8 @@ def scenario_save_tool(args: dict) -> dict:
         confirm=_flag(args.get("confirm"), False),
         max_rows=int(args.get("max_rows", 20) or 20),
         session_no=str(args.get("session_no", "")),
-        timeout=float(args.get("timeout", 30) or 30))
+        timeout=float(args.get("timeout", 30) or 30),
+        sql_execution=args.get("sql_execution"))
 
 
 @handle("ontology_types")

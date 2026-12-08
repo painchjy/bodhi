@@ -2,9 +2,11 @@
 
 `dsdf-mcp` 独立提供与 `analytics_sql` 相同的三个工具：
 
-- `list_tables(service_id?, keyword?, limit?, offset?, ticket?)`
-- `describe_table(table, schema?, service_id?, ticket?)`
-- `run_select(sql, max_rows=200, service_id?, ticket?)`
+- `list_tables(keyword?, limit?, offset?, ticket?)`
+- `describe_table(table, schema?, ticket?)`
+- `run_select(sql, max_rows=200, ticket?)`
+
+服务由**当前 MCP 端点**的 JDBC 配置决定；调用方用 WeKnora 注册的 MCP 名称/工具前缀选择服务，不需要传 `service_id`。
 
 以及 Phase II 的票据工具：
 
@@ -187,9 +189,9 @@ Phase II 在固定策略之上增加**动态授权**：模型只能申请管理�
 WeKnora 侧本轮不做身份注入补丁，因此授权上下文与 API Key 由**智能体平台按每次工具调用注入**：
 
 ```text
-list_tables(service_id?, keyword?, limit?, offset?, ticket?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
-describe_table(table, schema?, service_id?, ticket?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
-run_select(sql, max_rows?, service_id?, ticket?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
+list_tables(keyword?, limit?, offset?, ticket?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
+describe_table(table, schema?, ticket?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
+run_select(sql, max_rows?, ticket?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
 request_scope_ticket(policy_id, reason?, api_key?, tenant_id?, user_id?, session_id?, agent_id?)
 ```
 
@@ -314,7 +316,7 @@ stdout（systemd `StandardOutput` → `/var/log/dsdf-mcp.log`）每次启动/调
 | `DSDF_SERVICE_ID` / `DSDF_SERVICE_NAME` / `DSDF_SERVICE_SCOPE` | 兼容回执中的 service 元数据 |
 | `DSDF_MCP_HOST` / `DSDF_MCP_PORT` | 监听地址，默认 `0.0.0.0:8772` |
 
-`service_id` 参数仍保留；固定连接只接受配置中的 `DSDF_SERVICE_ID`，不用于动态选择数据库。
+调用方不需要传 `service_id`：端点只使用配置中的 `DSDF_SERVICE_ID` 连接，不能通过参数动态选择数据库。旧调用即使传了 `service_id` 也会被忽略（兼容期），新工具契约不再暴露该参数。
 
 ## 依赖与部署
 

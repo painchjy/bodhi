@@ -32,7 +32,8 @@
   <button onclick="loadRows()">刷新</button>
   <label>Token <input id="token" placeholder="可选" style="width:140px"></label>
   <button onclick="loadInterface()">映射接口校验</button>
-  <span class="muted">映射/枚举/join/filter 只在此编辑，不生成 wiki 页。维度成员值在 diag.tool_dimension / tool_problem_dimension；物理映射用 binding + field_mapping；页面只显示 mapping_object_type / mapping_object_id / mapping_service_id。</span>
+  <button onclick="loadKbProjection()">KB 投影关系</button>
+  <span class="muted">映射/枚举/join/filter 只在此编辑，不生成 wiki 页。维度成员值在 diag.tool_dimension / tool_problem_dimension；物理映射用 binding + field_mapping；页面只显示 mapping_object_type / mapping_object_id / mapping_service_id。fact/dimension ↔ KB 关系在表 <code>kb_projection</code> 中查询/编辑（需先执行 021 迁移）。</span>
 </div>
 <div class="wrap">
   <div class="card">
@@ -63,7 +64,10 @@
 </div>
 <script>
 const $ = (id) => document.getElementById(id);
-const COLUMN_LABELS = {object_type: "映射对象类型", object_id: "映射对象 ID", service_id: "映射服务 ID"};
+const COLUMN_LABELS = {
+  object_type: "映射对象类型", object_id: "映射对象 ID", service_id: "映射服务 ID",
+  kb_id: "知识库 ID", source: "关系来源", status: "状态"
+};
 let schema = {};
 
 function authHeaders() {
@@ -164,6 +168,16 @@ async function loadInterface() {
     const data = await api("/api/mapping-interface?kb_id=" + encodeURIComponent(kb));
     $("interface").textContent = JSON.stringify(data, null, 2);
   } catch (e) { $("interface").textContent = "映射接口校验失败：" + e.message; }
+}
+
+async function loadKbProjection() {
+  try {
+    const kb = $("kb").value.trim();
+    const path = kb ? "/api/kb-projection?kb_id=" + encodeURIComponent(kb)
+                    : "/api/kb-projection";
+    const data = await api(path);
+    $("interface").textContent = JSON.stringify(data, null, 2);
+  } catch (e) { $("interface").textContent = "KB 投影关系查询失败：" + e.message; }
 }
 
 async function syncPages() {

@@ -17,6 +17,7 @@
 可用任务：
 
 - `bpmn/task/智能问数运行状态取数`
+- `bpmn/task/从成功SQL提取语义层`
 - `bpmn/task/从标准取数场景提取语义层`
 - `bpmn/task/保存分析案例`
 - `bpmn/task/执行分析案例`
@@ -27,9 +28,11 @@
 从 `tools/list` 复制完整工具名，不要自己拼接前缀。工具分为：
 
 - 知识/语义：`mcp_bodhi_ontology_knowledge_lookup`、`mcp_bodhi_ontology_fact_match`、`mcp_bodhi_ontology_mapping_lookup`、`mcp_bodhi_ontology_scenario_lookup`
-- 语义层提取：`mcp_bodhi_ontology_scenario_semantic_validate`、`mcp_bodhi_ontology_scenario_semantic_plan`、`mcp_bodhi_ontology_scenario_semantic_apply`
+- 语义层提取：`mcp_bodhi_ontology_scenario_save`、`mcp_bodhi_ontology_scenario_semantic_validate`、`mcp_bodhi_ontology_scenario_semantic_plan`、`mcp_bodhi_ontology_scenario_semantic_apply`
 - 归因/溯源：`mcp_bodhi_ontology_metric_trace_plan`、`mcp_bodhi_ontology_metric_trace_apply`、`mcp_bodhi_ontology_metric_trace_lookup`
-- 只读 SQL：`mcp_agent_diag_list_tables`、`mcp_agent_diag_describe_table`、`mcp_agent_diag_run_select`
+- 只读 SQL：使用**场景绑定 MCP 服务**的 `list_tables` / `describe_table` / `run_select`；工具名前缀以
+  `scenario_semantic_validate` 返回的 `required_sql_tool_prefix`（WeKnora 注册名）为准。
+  禁止把 `mcp_agent_diag_*` 用于非 `agent_diag` 场景；同名工具不等于同一数据库。
 
 `run_select` 只允许单条 `SELECT`/`WITH`；禁止 INSERT/UPDATE/DELETE/DDL。
 
@@ -51,10 +54,20 @@
 6. **场景选择**：只有全部 mapping 通过后才调用 `scenario_lookup(mapping_object_id=<事实>, mapping_service_id=..., intent=...)`。场景的来源事实必须与场景服务有公共 active MCP 服务；有多个候选或多个 join 路径时必须向用户确认，不能自行选。`required=true` 的 `scenario_filter` 必须进入 SQL。
 7. **校验场景映射**：`scenario_join` 只能连接事实表↔事实表；维度 JOIN 由 `fact_dimension` + 维度 `binding/field_mapping` 生成，不写入 scenario_join。用 `field_mapping` 校验 join/filter，不匹配时停止并回报 `scenario_mapping_conflict`。
 8. **生成 SQL**：以 `fact_table.role='primary'` 的事实表为主表；多事实表按 `scenario_join` 关联；direct 维度取事实列；join 维度按 `fact_key=dimension_key` + 维度映射；时间公式按维度公式渲染；使用显式字段别名；只生成单条 SELECT。事实字段不得映射到维表。
-9. **执行**：调用 `run_select`；失败按错误修正，最多重试 2 次，同一错误不要重复。
+9. **执行**：调用场景绑定 MCP 服务的 `run_select`（不要用 agent_diag 代跑）；失败按错误修正，最多重试 2 次，同一错误不要重复。
 10. **回答**：返回 SQL 摘要、结果、mapping 对象 ID、mapping 服务 ID、使用的场景、来源页；不编造数据。用户明确要“输入提示词”时，SQL 必须 `SELECT input_prompt`，最终结果必须保留该列或逐轮展示提示词摘要，不能只返回 token。
 
-## 任务分流：语义层提取
+## 任务分流：从成功 SQL 提取语义层
+
+用户已经在上下文中成功执行 SQL、但不想创建场景时，选 `bpmn/task/从成功SQL提取语义层`：
+
+1. 不调用 `scenario_save`，不要求 `scenario_id`；
+2. `scenario_semantic_plan(source_sql=..., fact_id?/fact_table?, service_name?, supplements?, decisions?, field_scope?)`；
+3. `scenario_semantic_apply(source_sql=同一条, plan_id=同一次, kb_id?）`；`kb_id` 可省略，按 `analytics.kb_projection` 自动 fanout；给 `kb_id` 则登记当前 KB；
+4. 需要同时保存场景时，apply 传 `save_scenario=true` + `scenario_name`/`scenario_intent` + 显式 `kb_id`，或语义写入后单独走“场景保存”任务；
+5. source SQL 模式不写 `scenario/scenario_fact`、不生成场景页。
+
+## 任务分流：标准取数场景语义提取
 
 - 选中 `bpmn/task/从标准取数场景提取语义层` 时，**不要走上面的问数步骤**：不调用 `fact_match`，不按用户问题生成 SQL；工具参数、步骤、`decisions/supplements` 形状和一次性语义输入规则**全部以该任务页 `skos:note` 为准**。
 - 场景页是 entity：SQL 在 `analytics:sqlStatement`，SQL 提不出的字段语义在 `analytics:sqlSemantics.field_comments`（字段名→中文注释）。场景不写回 `answers`；指标名称/聚合/单位由 SQL 别名和 select 计算逻辑生成。
@@ -70,14 +83,35 @@
   - 场景粒度看 SQL 首行 `-- grain: ...`；没有注释时看 GROUP BY。只有 exact / fact_contains
     才复用已有事实；scenario_contains / partial 必须停下来询问是否新建事实，不能把维度字段硬塞进事实粒度；
   - 只有 SQL 与用户输入都没有、且现有语义层未覆盖时，才一次性列出全部问题，不得猜。
-- 严格按任务页执行：`scenario_semantic_validate`（**静态校验，不执行 SQL**）→
-  用场景绑定服务 `run_select(service_id=场景 service_id, sql=source_sql, max_rows=1)`
-  **实际执行**（失败即停）→ `scenario_semantic_plan`（decisions/supplements 可选）→
+- 严格按任务页执行：`scenario_semantic_validate`（**静态校验，不执行 SQL**；先读返回的
+  `required_sql_tool_prefix`）→ 用该绑定服务
+  `run_select(sql=source_sql, max_rows=1)（不要传 analytics service_id）`
+  **实际执行**（失败即停）→ `scenario_semantic_plan`（decisions/supplements/field_scope 可选）→
   `scenario_semantic_apply(dry_run=true)` 展示 diff（预览不需要 confirm）→
   用户确认后 `confirm=true,dry_run=false`。
+- **场景保存是独立任务**：只有用户明确要求新建/更新标准取数场景时才调
+  `scenario_save`；已有 `scenario_id` 直接进入 `scenario_lookup` →
+  `scenario_semantic_validate` → `run_select`，不要重复保存。`scenario_save` 只做
+  SQL 语法/本地配置校验（回执 `sql_syntax_ok` / `sql_executed=false` /
+  `requires_run_select=true` / `sql_hash`），**不调用 `run_select`**，也不依赖平台 MCP
+  服务（`platform_service_id` / `platform_service_name` / `service_url`）或外部
+  `service_id`；SQL 是否可执行由绑定服务的 `run_select` 实际执行决定，可把执行回执作为
+  `sql_execution` 传回（仅审计、按 `sql_hash` 匹配，不做执行）。save 失败（语法错误除外）
+  且场景已存在时只记 warning 继续，不中断语义提取。
+- **字段范围**：默认 `field_scope="sql"`，只提取场景 SQL 使用字段。需要补事实表全量字段时显式传
+  `field_scope="fact_table"`：先用同一绑定 MCP 服务对每个事实表调用 `describe_table`，把结果原样作为
+  `described_tables=[{schema,table,columns:[...],service:{...}}]` 传给 plan/apply（保留 describe 返回的
+  `service`，服务不一致会 fail closed）；未提供 comment 的字段**不新增**
+  fact_field，只生成非阻断 `field_comment` question（提示补 `field_comments`）；已有 fact_field
+  的 comment 变化或 describe 缺列会生成 blocking questions，必须用 decisions 确认后才 apply。禁止用 agent_diag 的
+  describe_table 结果冒充其他服务的事实表。
 - `ready_to_apply=true` 即可 apply：缺中文名/枚举/fact_bootstrap 属于 **suggestions**，
   不要为它们反复追问，缺省用 SQL alias/列名/物理值兜底；blocking `questions` 必须用
-  `decisions` 选择 option；`reject` 不能 apply。
+  `decisions` 选择 option；`reject` 不能 apply。`field_scope=fact_table` 的
+  `field_comment` 是非阻断 question：不补 comment 不会新增 fact_field，但不阻止 apply。
+  SELECT 中 `sum/avg/min/max` 的参数列（含派生表达式内的聚合）首次提取即标为 measure；
+  `count/count_distinct` 的键不标 measure。已有 descriptive 字段若被公式证明是 measure，
+  会产生 blocking `fact_field_role`，必须确认 `apply_role` 才修改。
 - `plan` 与 `apply` 的 `decisions/supplements` 必须完全一致（可直接回传
   `plan_decisions` / `plan_supplements`）；`plan_id` 只用**同一次 plan** 的，不要复用旧值。
 - SQL 优先：中文列别名/聚合/FILTER/派生表达式以 SQL 为准，supplements 只补 SQL 提不出的

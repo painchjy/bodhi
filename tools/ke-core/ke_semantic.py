@@ -80,20 +80,90 @@ def _table_role(table: dict) -> str:
 
 
 # answers 只回答 SQL 提不出的语义；表角色走工具参数/SQL/已登记配置，不放进 answers。
-ANSWER_KEYS = ("labels", "enums", "metrics", "fields", "fact", "by_scenario",
-               "field_comments")
+# `labels` 只接受“主名称字符串”；`aliases`/`synonyms` 是已有对象的同义词（写 synonyms）。
+ANSWER_KEYS = ("labels", "aliases", "synonyms", "enums", "metrics", "fields",
+               "fact", "by_scenario", "field_comments")
+SEMANTIC_ROLES = ("grain_key", "dimension_key", "measure", "descriptive",
+                  "filter", "timestamp")
+
+
+def _alias_values(value: Any) -> list[str]:
+    """aliases/synonyms 值归一：字符串、字符串列表或 `{synonyms:[...]}`。"""
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    if isinstance(value, (list, tuple)):
+        out: list[str] = []
+        for item in value:
+            for text in _alias_values(item):
+                if text not in out:
+                    out.append(text)
+        return out
+    if isinstance(value, dict):
+        for key in ("synonyms", "aliases", "values", "value"):
+            if key in value:
+                return _alias_values(value.get(key))
+    return []
+
+
+def _alias_map(answers: Any) -> dict:
+    """合并 `aliases`/`synonyms` 两个 supplement：`{目标: [同义词...]}`。"""
+    raw = answers if isinstance(answers, dict) else {}
+    out: dict[str, list[str]] = {}
+    for key in ("aliases", "synonyms"):
+        value = raw.get(key)
+        if not isinstance(value, dict):
+            continue
+        for target, items in value.items():
+            name = _s(target).strip()
+            if not name:
+                continue
+            bucket = out.setdefault(name, [])
+            for text in _alias_values(items):
+                if text not in bucket:
+                    bucket.append(text)
+    return out
+
+
+def _label_map(answers: Any) -> tuple[dict, list[str]]:
+    """`labels` 只接受主名称字符串；dict/list 值一律丢弃并回报（不猜）。"""
+    raw = (answers or {}).get("labels") if isinstance(answers, dict) else {}
+    if not isinstance(raw, dict):
+        return {}, []
+    kept: dict = {}
+    dropped: list[str] = []
+    for key, value in raw.items():
+        name = _s(key).strip()
+        if not name:
+            continue
+        if isinstance(value, str) and value.strip():
+            kept[name] = value.strip()
+        else:
+            dropped.append("labels.%s" % name)
+    return kept, dropped
 
 
 def _clean_answers(answers: Any) -> tuple[dict, list[str]]:
-    """只保留契约 key；返回 (clean, 被忽略的 key 列表)。"""
+    """只保留契约 key；返回 (clean, 被忽略/丢弃的 key 列表)。"""
     raw = answers if isinstance(answers, dict) else {}
     clean: dict = {}
     for key in ANSWER_KEYS:
         value = raw.get(key)
         if isinstance(value, dict):
             clean[key] = json.loads(json.dumps(value, ensure_ascii=False))
+    labels, dropped = _label_map(clean)
+    if labels:
+        clean["labels"] = labels
+    else:
+        clean.pop("labels", None)
+    aliases = _alias_map(clean)
+    if aliases:
+        clean["aliases"] = aliases
+    # synonyms 是 aliases 的等价入口，归一后只保留一个 key，避免重复扫描。
+    clean.pop("synonyms", None)
+    wrong_type = [key for key in ("labels", "aliases", "synonyms")
+                  if key in raw and not isinstance(raw.get(key), dict)]
     ignored = sorted(_s(key) for key in raw if key not in ANSWER_KEYS)
-    return clean, ignored
+    return clean, sorted(set(ignored + dropped + wrong_type))
 
 
 def _clean_decisions(decisions: Any) -> tuple[dict, list[str]]:
@@ -354,6 +424,136 @@ def _default_metric_description(cand: dict, name: str, aggregation: str,
     return text + "。"
 
 
+_MEASURE_AGGREGATIONS = ("sum", "avg", "min", "max")
+_SQL_TOKEN_STOP = {
+    "and", "or", "not", "is", "in", "like", "between", "as", "case", "when",
+    "then", "else", "end", "null", "true", "false", "distinct", "filter",
+    "where", "over", "partition", "by", "order", "rows", "range", "asc",
+    "desc", "cast", "coalesce", "nullif", "if", "numeric", "integer", "text",
+    "varchar", "decimal", "bigint", "double", "float", "date", "timestamp",
+    "interval", "current", "default", "unknown",
+}
+
+
+def _plain_sql_columns(expression: str) -> list[str]:
+    """Extract unqualified column names from one SQL expression.
+
+    The scanner intentionally keeps only ``alias.column`` refs. Measure
+    inference also needs bare columns such as ``sum(call_count)``. Strings,
+    comments, casts and function names are removed first; CASE branches only
+    inspect THEN/ELSE so filter predicates are not misread as measures.
+    """
+    text = ke_semantic_sql._mask(_s(expression))
+    if re.search(r"\bcase\b", text, re.I):
+        branches = re.findall(
+            r"\b(?:then|else)\s+(.+?)(?=\bwhen\b|\belse\b|\bend\b)",
+            text, flags=re.I | re.S)
+        if branches:
+            text = " ".join(branches)
+    text = re.sub(r"::\s*[A-Za-z_][A-Za-z0-9_]*", " ", text)
+    text = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*\s*(?=\()", " ", text)
+    found: list[str] = []
+    for match in re.finditer(
+            r"(?<![.\w])([A-Za-z_][A-Za-z0-9_]*)(?!\s*\.)", text):
+        token = match.group(1)
+        if token.lower() not in _SQL_TOKEN_STOP and token not in found:
+            found.append(token)
+    return found
+
+
+def _aggregate_calls(expression: str) -> list[tuple[str, str]]:
+    """Return ``(func, arg)`` for aggregate calls in an expression."""
+    text = ke_semantic_sql._mask(_s(expression))
+    calls: list[tuple[str, str]] = []
+    seen = set()
+    for match in re.finditer(
+            r"\b(count|sum|avg|min|max)\s*\(", text, re.I):
+        open_index = match.end() - 1
+        close_index = ke_semantic_sql._paren_end(text, open_index)
+        if close_index < 0:
+            continue
+        arg = text[open_index + 1:close_index].strip()
+        arg = re.sub(r"^distinct\s+", "", arg, flags=re.I).strip()
+        key = (match.group(1).lower(), arg)
+        if key not in seen:
+            seen.add(key)
+            calls.append(key)
+    return calls
+
+
+def _measure_refs(expression: str) -> list[tuple[str, str]]:
+    """Return ``(alias, column)``/``("", column)`` refs for a measure arg."""
+    text = ke_semantic_sql._mask(_s(expression))
+    if re.search(r"\bcase\b", text, re.I):
+        branches = re.findall(
+            r"\b(?:then|else)\s+(.+?)(?=\bwhen\b|\belse\b|\bend\b)",
+            text, flags=re.I | re.S)
+        if branches:
+            text = " ".join(branches)
+    refs: list[tuple[str, str]] = []
+    for ref in ke_semantic_sql._colrefs(text):
+        refs.append((_s(ref.get("alias")), _s(ref.get("column"))))
+    for column in _plain_sql_columns(text):
+        refs.append(("", column))
+    out = []
+    for alias, column in refs:
+        key = (alias.lower(), column.lower())
+        if column and key not in {(a.lower(), c.lower()) for a, c in out}:
+            out.append((alias, column))
+    return out
+
+
+def _infer_measure_columns(parsed: dict, role_of, resolve,
+                           primary_key: list | None) -> dict:
+    """Infer measure source columns from every SELECT aggregate formula.
+
+    This is intentionally based on the current SQL, not only on already
+    persisted derived metrics: ``sum(a) / NULLIF(sum(b), 0)`` marks both
+    ``a`` and ``b`` as measures on the first extraction.
+    """
+    primary = tuple(primary_key or [])
+    out: dict[tuple, dict] = {}
+    for column in parsed.get("columns") or []:
+        if not column.get("aggregation") and not column.get("expression_language"):
+            continue
+        expression = _s(column.get("expression"))
+        calls = _aggregate_calls(expression)
+        if not calls and _s(column.get("aggregation")).lower() in _MEASURE_AGGREGATIONS:
+            calls = [(_s(column.get("aggregation")).lower(),
+                      _s(column.get("arg")))]
+        found: list[tuple[tuple, str]] = []
+        for func, arg in calls:
+            if func not in _MEASURE_AGGREGATIONS:
+                continue
+            for alias, name in _measure_refs(arg):
+                if alias:
+                    key = tuple(resolve({"alias": alias, "column": name}))
+                elif len(primary) >= 2:
+                    key = (primary[0], primary[1], name)
+                else:
+                    continue
+                if len(key) < 3 or not all(key) or role_of(key) != "fact":
+                    continue
+                normalized = (_s(key[0]).lower(), _s(key[1]).lower(),
+                              _s(key[2]).lower())
+                found.append((normalized, func))
+        # A derived formula may contain several aggregates. Only assign the
+        # metric alias as the field name when it has one unique measure source;
+        # a ratio of two measures keeps column names instead of duplicating the
+        # result metric name onto both inputs.
+        label = ((_s(column.get("label")) or _s(column.get("alias")))
+                 if len({key for key, _func in found}) == 1 else "")
+        for normalized, func in found:
+            info = out.setdefault(normalized, {
+                "schema": normalized[0], "table": normalized[1],
+                "column": normalized[2], "aggregation": func,
+                "formula": expression, "label": "",
+            })
+            if label and not _s(info.get("label")):
+                info["label"] = label
+    return out
+
+
 def _semantic_role(role: str, cand: dict) -> str:
     """把现有 UI role 归一到事实字段语义角色。"""
     explicit = _s(cand.get("semantic_role"))
@@ -497,6 +697,41 @@ def _load_fact_catalog(fact_id: str) -> dict:
         "by_semantic": by_semantic,
     }
 
+def _platform_service_meta(service_name: str) -> dict:
+    """Resolve platform MCP service by the analytics service's exact name.
+
+    The tool prefix is what the agent must use; a scenario bound to dsdf_mcp
+    must not be executed with mcp_agent_diag_* even though tool names match.
+    """
+    name = _s(service_name).strip()
+    if not name:
+        return {}
+    row = _one(
+        "SELECT id, name, url, enabled FROM mcp_services "
+        " WHERE deleted_at IS NULL AND name=%s "
+        " ORDER BY created_at DESC LIMIT 1" % _q(name)) or {}
+    if not row:
+        # WeKnora names are often normalized (`dsdf_mcp` vs `dsdfmcp`).
+        # This is an explicit display-name fallback only; no fuzzy matching.
+        normalized = re.sub(r"[^a-z0-9]", "", name.lower())
+        row = _one(
+            "SELECT id, name, url, enabled FROM mcp_services "
+            " WHERE deleted_at IS NULL AND lower(replace(name, '_', ''))=%s "
+            " ORDER BY created_at DESC LIMIT 1" % _q(normalized)) or {}
+    if not row:
+        return {}
+    enabled = row.get("enabled", True)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() not in ("0", "false", "no", "off")
+    platform_name = _s(row.get("name")) or name
+    return {"platform_service_id": _s(row.get("id")),
+            "platform_service_name": platform_name,
+            "platform_service_url": _s(row.get("url")),
+            "platform_service_enabled": bool(enabled),
+            "mcp_service_name": platform_name,
+            "required_sql_tool_prefix": "mcp_%s_" % platform_name}
+
+
 def _load_scenario(scenario_id: str) -> dict:
     row = _one(
         "SELECT s.*, m.service_name, m.database_type, m.status AS service_status "
@@ -540,9 +775,11 @@ def _apply_field_comments(answers: dict) -> dict:
         text = _s(comment).strip()
         if not field or not text:
             continue
-        labels.setdefault(field, text)
+        # field_comments is the explicit field-comment source and wins over
+        # labels/description copied from older answers or scenario metadata.
+        labels[field] = text
         item = fields.setdefault(field, {})
-        if isinstance(item, dict) and not _s(item.get("description")):
+        if isinstance(item, dict):
             item["description"] = text
     return out
 
@@ -923,34 +1160,39 @@ def _analyze(parsed: dict, catalog: dict, fact_id: str = "",
             "scenario_ids": [scenario_id] if scenario_id else [],
         })
 
+    measure_columns = _infer_measure_columns(
+        parsed, role_of, resolve, primary_key)
     fields = _collect_fields(parsed, role_of, resolve, mark, usage)
-    existing_field_cols = {
-        (_s(f["table"][0]), _s(f["table"][1]), _s(f["column"]))
-        for f in fields
-    }
-    # Ossie 风格：sum/avg/min/max 的物理数值列也登记为 fact_field(measure)，
-    # 便于事实页区分“度量字段”和“描述字段”；count 的行计数不登记为数值列。
-    for metric in metrics:
-        if _s(metric.get("aggregation")).lower() not in (
-                "sum", "avg", "min", "max"):
-            continue
-        source = metric.get("source") or {}
-        col = _s(source.get("column"))
-        key = (_s(source.get("schema")), _s(source.get("table")), col)
-        if not col or col == "*" or key in existing_field_cols:
+    existing_field_cols = set()
+    for field in fields:
+        key = (_s(field["table"][0]).lower(),
+               _s(field["table"][1]).lower(),
+               _s(field["column"]).lower())
+        existing_field_cols.add(key)
+        measure = measure_columns.get(key)
+        if measure:
+            # One physical column can appear as a bare SELECT/GROUP BY field
+            # and in an aggregate formula. Formula evidence wins: it is a
+            # measure, not a descriptive field.
+            field["semantic_role"] = "measure"
+            field["measure_formula"] = _s(measure.get("formula"))
+    # sum/avg/min/max source columns from all SELECT formulas (including
+    # derived expressions) are measure fields; count row keys stay non-measure.
+    for key, measure in measure_columns.items():
+        if key in existing_field_cols:
             continue
         existing_field_cols.add(key)
-        name = (_s(metric.get("label")) or _s(metric.get("alias")) or col)
+        col = _s(measure.get("column"))
+        name = _s(measure.get("label")) or col
         fields.append({
             "kind": "fact_field",
             "table": [key[0], key[1]], "column": col,
-            "alias": _s(metric.get("alias")) or name,
-            "label": name, "code": _ident(col, col),
+            "alias": col, "label": name, "code": _ident(col, col),
             "source": {"schema": key[0], "table": key[1], "column": col},
             "role": "display", "semantic_role": "measure",
-            "data_type": "numeric",
-            "boolean": False,
-            "scenario_ids": list(metric.get("scenario_ids") or []),
+            "data_type": "numeric", "boolean": False,
+            "measure_formula": _s(measure.get("formula")),
+            "scenario_ids": [scenario_id] if scenario_id else [],
         })
     for item in fields:
         link = _direct_link(catalog, item["column"])
@@ -980,6 +1222,7 @@ def _analyze(parsed: dict, catalog: dict, fact_id: str = "",
     return {
         "scenario_id": scenario_id,
         "parsed": matched, "tables": tables, "metrics": metrics, "fields": fields,
+        "measure_columns": measure_columns,
         "dimension_links": _dedupe_links(links),
         "unknown": [c for c in parsed.get("columns") or []
                     if not c.get("aggregation") and not (c.get("refs") or [])],
@@ -1310,6 +1553,7 @@ def _merge_analyses(parts: list[dict]) -> dict:
     merged = {
         "scenario_id": "", "parsed": {"group_by": [], "tables": []},
         "tables": [], "metrics": [], "fields": [], "dimension_links": [],
+        "measure_columns": {},
         "unknown": [], "warnings": [], "fact_tables": [], "dimension_tables": [],
         "primary_fact_table": [], "table_grains": {}, "fact_table_overrides": [],
         "declared_grain": [], "grain_payload": {},
@@ -1363,6 +1607,12 @@ def _merge_analyses(parts: list[dict]) -> dict:
             if _s(existing.get("role")) in ("", "display") \
                     and _s(field.get("role")) not in ("", "display"):
                 existing["role"] = field["role"]
+            if field.get("semantic_role") == "measure":
+                existing["semantic_role"] = "measure"
+                if _s(field.get("measure_formula")):
+                    existing["measure_formula"] = field["measure_formula"]
+        for key, measure in (part.get("measure_columns") or {}).items():
+            merged["measure_columns"].setdefault(key, measure)
         merged["dimension_links"].extend(part.get("dimension_links") or [])
         merged["unknown"].extend(part.get("unknown") or [])
         merged["warnings"].extend(part.get("warnings") or [])
@@ -1522,12 +1772,17 @@ def _match_existing(analysis: dict, catalog: dict, fact_catalog: dict) -> dict:
     return {"covered": covered, "missing": missing}
 
 
-def _label(answers: dict, *keys) -> str:
+def _label_match(answers: dict, *keys) -> tuple[str, str]:
+    """返回 `(主名称, 命中的 key)`；用于回报哪些 labels 真正被消费。"""
     labels = (answers or {}).get("labels") or {}
     for key in keys:
         if key and labels.get(key):
-            return _s(labels[key])
-    return ""
+            return _s(labels[key]), _s(key)
+    return "", ""
+
+
+def _label(answers: dict, *keys) -> str:
+    return _label_match(answers, *keys)[0]
 
 
 def _first_label(sql_label: Any, answer_label: Any, *fallbacks: Any) -> str:
@@ -1560,6 +1815,93 @@ def _enum_answer(answers: dict, *keys) -> dict:
 
 def _field_answer(answers: dict, column: str) -> dict:
     return ((answers or {}).get("fields") or {}).get(column) or {}
+
+
+def _explicit_field_roles(answers: Any) -> dict:
+    """`supplements.fields[column|code].semantic_role`：显式角色，优先级最高。"""
+    fields = (answers or {}).get("fields") or {}
+    out: dict[str, str] = {}
+    if not isinstance(fields, dict):
+        return out
+    for key, value in fields.items():
+        if not isinstance(value, dict):
+            continue
+        role = _s(value.get("semantic_role")).strip().lower()
+        name = _s(key).strip().lower()
+        if name and role in SEMANTIC_ROLES:
+            out[name] = role
+    return out
+
+
+def _synonym_list(value: Any) -> list[str]:
+    """synonyms 可能是 jsonb list 或 JSON 字符串；归一成去重字符串列表。"""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        try:
+            value = json.loads(text)
+        except Exception:  # noqa: BLE001  非 JSON：按单个同义词处理
+            value = [text]
+    if not isinstance(value, (list, tuple)):
+        return []
+    out: list[str] = []
+    for item in value:
+        text = _s(item).strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _with_aliases(answers: Any, values: list[str], *keys: Any) -> list[str]:
+    """把 `aliases`/`synonyms` supplement 追加到候选对象的 synonyms。"""
+    out = _synonyms(*values)
+    alias_map = _alias_map(answers)
+    for key in keys:
+        for text in alias_map.get(_s(key), []) or []:
+            if text not in out:
+                out.append(text)
+    return out
+
+
+def _label_report(answers: Any, used: set, matched: dict | None,
+                  fact_catalog: dict | None) -> tuple[list, list]:
+    """回报 labels 是否真正写进动作：避免 `applied:false` 被误解为已写入。"""
+    labels = (answers or {}).get("labels") or {}
+    comments = (answers or {}).get("field_comments") or {}
+    sql_names: set[str] = set()
+    for kind in ("base_metrics", "derived_metrics", "fact_fields"):
+        for cand in ((matched or {}).get("missing") or {}).get(kind) or []:
+            for value in (cand.get("code"), cand.get("alias"),
+                          cand.get("label"), cand.get("column")):
+                text = _s(value).strip()
+                if text:
+                    sql_names.add(text)
+    existing_names: set[str] = set()
+    for item in (fact_catalog or {}).get("fact_fields") or []:
+        existing_names.update(_s(item.get(k)).strip()
+                              for k in ("code", "name") if _s(item.get(k)).strip())
+    for kind in ("base_metrics", "derived_metrics"):
+        for item in (fact_catalog or {}).get(kind) or []:
+            existing_names.update(_s(item.get(k)).strip()
+                                  for k in ("code", "name")
+                                  if _s(item.get(k)).strip())
+    for mapping in (fact_catalog or {}).get("mappings") or []:
+        if _s(mapping.get("source_column")).strip():
+            existing_names.add(_s(mapping.get("source_column")).strip())
+    applied, unapplied = [], []
+    for key in labels:
+        if key in used or key in comments:
+            applied.append(key)
+            continue
+        if key in sql_names:
+            reason = "sql_alias_preferred"
+        elif key in existing_names:
+            reason = "existing_object_unchanged"
+        else:
+            reason = "no_matching_object"
+        unapplied.append({"key": key, "label": _s(labels[key]), "reason": reason})
+    return applied, unapplied
 
 
 def _metric_answer(answers: dict, code: str) -> dict:
@@ -1674,6 +2016,27 @@ def _question_options(question: dict) -> list[dict]:
             {"id": "keep_existing", "action": "keep_existing"},
             {"id": "reject", "action": "reject"},
         ]
+    if kind == "fact_field_update":
+        return [
+            {"id": "keep_existing", "action": "keep_existing"},
+            {"id": "apply_description", "action": "apply_description"},
+            {"id": "reject", "action": "reject"},
+        ]
+    if kind == "fact_field_remove":
+        return [
+            {"id": "keep", "action": "keep"},
+            {"id": "deactivate", "action": "deactivate"},
+            {"id": "reject", "action": "reject"},
+        ]
+    if kind == "fact_field_role":
+        return [
+            {"id": "keep_existing", "action": "keep_existing"},
+            {"id": "apply_role", "action": "apply_role"},
+            {"id": "reject", "action": "reject"},
+        ]
+    if kind == "field_comment":
+        # Non-blocking prompt: provide field_comments in the next plan, or ignore.
+        return [{"id": "ignore", "action": "ignore"}]
     return [{"id": "reject", "action": "reject"}]
 
 
@@ -1715,7 +2078,8 @@ def _fact_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
                   target_source: str, fact_catalog: dict, answers: dict,
                   scenarios: list | None = None, explicit_fact_id: str = "",
                   grain_payload: dict | None = None,
-                  decisions: dict | None = None) -> dict:
+                  decisions: dict | None = None,
+                  synthetic: bool = False) -> dict:
     """事实 / 事实表 / binding 的动作与问题（指标/字段在 `_metric_actions`）。"""
     actions: list[dict] = []
     questions: list[dict] = []
@@ -1894,6 +2258,12 @@ def _fact_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
         if service_id and service_id not in [x["service_id"] for x in service_rows]:
             service_rows.append({"service_id": service_id,
                                  "database_type": _s(item.get("database_type"))})
+    if synthetic and not service_rows and target:
+        # source_sql 模式不强制 service：目标事实已绑定服务时复用其 binding；
+        # 没有则明确跳过 field_mapping（不伪造 binding_id）。
+        for service_id in _service_bindings(fact_id):
+            if service_id and service_id not in [x["service_id"] for x in service_rows]:
+                service_rows.append({"service_id": service_id, "database_type": ""})
     plan_fact["bindings"] = []
     for index, service in enumerate(service_rows):
         service_id = _s(service.get("service_id"))
@@ -1917,7 +2287,7 @@ def _fact_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
                              "service_id": reusable[0].get("service_id"),
                              "reuse": bool(reusable[0].get("reuse"))}
                             if reusable else {})
-    if not plan_fact["binding"].get("binding_id"):
+    if not plan_fact["binding"].get("binding_id") and not synthetic:
         blocking.append({"kind": "binding_missing",
                          "service_id": _s(scenario.get("service_id")),
                          "hint": "场景未绑定 MCP 服务；先补齐 scenario.service_id"})
@@ -1925,6 +2295,629 @@ def _fact_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
             "blocking": blocking,
             "plan": dict(plan_fact, grain_ok=grain_ok), "grain": grain_payload}
 
+
+
+def _described_table_map(value: Any) -> tuple[dict, list[str]]:
+    """Normalize describe_table output into {(schema,table): entry}."""
+    if not value:
+        return {}, []
+    items = value if isinstance(value, (list, tuple)) else [value]
+    out: dict[tuple, dict] = {}
+    errors: list[str] = []
+    for item in items:
+        if isinstance(item, dict) and isinstance(item.get("columns"), list):
+            schema = _s(item.get("schema") or item.get("schema_name")).strip()
+            table = _s(item.get("table") or item.get("table_name")).strip()
+            service = item.get("service")
+            if isinstance(service, dict):
+                service = service.get("service_name") or service.get("name")
+            service = _s(service).strip() if service else ""
+            columns = item.get("columns")
+        elif isinstance(item, dict):
+            for key, columns in item.items():
+                if not isinstance(columns, list):
+                    continue
+                schema, _, table = _s(key).partition(".")
+                if not table:
+                    schema, table = "", schema
+                out[(_s(schema).lower(), _s(table).lower())] = {
+                    "schema": schema, "table": table, "columns": columns}
+            continue
+        else:
+            errors.append("invalid_described_table")
+            continue
+        if not table or not isinstance(columns, list):
+            errors.append("invalid_described_table")
+            continue
+        normalized = []
+        for index, column in enumerate(columns):
+            if not isinstance(column, dict):
+                continue
+            name = _s(column.get("name") or column.get("column_name")).strip()
+            if not name:
+                continue
+            nullable = column.get("is_nullable", column.get("nullable", True))
+            if isinstance(nullable, str):
+                nullable = nullable.strip().lower() not in (
+                    "no", "false", "0", "n")
+            normalized.append({
+                "name": name,
+                "data_type": _s(column.get("data_type") or column.get("type")),
+                "comment": _s(column.get("comment") or column.get("description")
+                              or column.get("remarks")).strip(),
+                "is_nullable": bool(nullable),
+                "sort_order": int(column.get("ordinal_position") or index + 1),
+            })
+        out[(_s(schema).lower(), _s(table).lower())] = {
+            "schema": schema, "table": table, "columns": normalized,
+            "service_name": _s(service).strip()}
+    return out, errors
+
+
+def _fact_field_source_map(fact_catalog: dict) -> tuple[dict, dict, dict]:
+    """Return field_by_id, field_by_code, source->field from active mappings."""
+    fields = (fact_catalog or {}).get("fact_fields") or []
+    field_by_id = {_s(f.get("field_id")): f for f in fields if _s(f.get("field_id"))}
+    field_by_code = {_s(f.get("code")): f for f in fields if _s(f.get("code"))}
+    source_fields: dict[tuple, dict] = {}
+    for mapping in (fact_catalog or {}).get("mappings") or []:
+        if _s(mapping.get("semantic_kind")) != "non_metric_field":
+            continue
+        field = field_by_id.get(_s(mapping.get("semantic_id")))
+        if not field:
+            continue
+        source = (_s(mapping.get("source_schema")).lower(),
+                  _s(mapping.get("source_table")).lower(),
+                  _s(mapping.get("source_column")).lower())
+        if all(source):
+            source_fields[source] = field
+    return field_by_id, field_by_code, source_fields
+
+
+def _catalog_measure_columns(fact_catalog: dict) -> dict:
+    """Infer measure sources from already persisted metrics.
+
+    Existing base metrics carry ``measure_field_id`` directly. Existing
+    derived metric expressions are scanned for field codes/names so a later
+    scenario can recognize the same measure even when it only uses a formula.
+    """
+    field_by_id, field_by_code, source_fields = _fact_field_source_map(fact_catalog)
+    by_name = {_s(f.get("name")).lower(): f
+               for f in (fact_catalog or {}).get("fact_fields") or []
+               if _s(f.get("name"))}
+    base_by_code = {_s(m.get("code")).lower(): m
+                    for m in (fact_catalog or {}).get("base_metrics") or []
+                    if _s(m.get("code"))}
+    source_by_field = {_s(f.get("field_id")): source
+                       for source, f in source_fields.items()}
+    out: dict[tuple, dict] = {}
+
+    def add(source: tuple, formula: str = "") -> None:
+        if not all(source):
+            return
+        key = (_s(source[0]).lower(), _s(source[1]).lower(),
+               _s(source[2]).lower())
+        out.setdefault(key, {
+            "schema": source[0], "table": source[1], "column": source[2],
+            "aggregation": "", "formula": formula,
+            "source": "catalog_metric",
+        })
+
+    for metric in (fact_catalog or {}).get("base_metrics") or []:
+        if _s(metric.get("aggregation")).lower() not in _MEASURE_AGGREGATIONS:
+            continue
+        field = field_by_id.get(_s(metric.get("measure_field_id")))
+        if not field:
+            field = field_by_code.get(_s(metric.get("measure_expression")))
+        source = source_by_field.get(_s((field or {}).get("field_id")))
+        if source:
+            add(source, _s(metric.get("measure_expression")))
+    for metric in (fact_catalog or {}).get("derived_metrics") or []:
+        expression = _s(metric.get("expression"))
+        for func, arg in _aggregate_calls(expression):
+            if func not in _MEASURE_AGGREGATIONS:
+                continue
+            for _alias, name in _measure_refs(arg):
+                field = field_by_code.get(_ident(name)) or by_name.get(name.lower())
+                if field:
+                    source = source_by_field.get(_s(field.get("field_id")))
+                    if source:
+                        add(source, expression)
+                    continue
+                base = base_by_code.get(name.lower())
+                if base:
+                    field = field_by_id.get(_s(base.get("measure_field_id")))
+                    source = source_by_field.get(_s((field or {}).get("field_id")))
+                    if source:
+                        add(source, expression)
+    return out
+
+
+def _field_role_plan(measure_columns: dict, fact_catalog: dict,
+                     decisions: dict, used_decisions: set[str],
+                     resolved_ids: set[str], rejected_decisions: list[dict],
+                     decision_errors: list[dict], answers: dict | None = None) -> dict:
+    """Pick semantic_role for existing fact_field rows.
+
+    Priority: ``supplements.fields[column|code].semantic_role`` (explicit) beats
+    SQL formula inference.  An explicit role that differs from the persisted
+    value becomes a direct ``fact_field`` update action (no extra question);
+    SQL-only evidence for a descriptive field still asks for confirmation.
+    """
+    result = {"questions": [], "actions": [], "suggestions": [],
+              "blocking": [], "errors": [], "explicit": []}
+    _, field_by_code, source_fields = _fact_field_source_map(fact_catalog)
+    field_by_code = {_s(key).lower(): value for key, value in field_by_code.items()}
+    field_by_column: dict[str, dict] = {}
+    for source, field in source_fields.items():
+        field_by_column.setdefault(_s(source[2]).lower(), field)
+    explicit_roles = _explicit_field_roles(answers or {})
+    handled: set[str] = set()
+
+    def _apply_explicit(field: dict, key: str, role: str) -> None:
+        field_id = _s(field.get("field_id"))
+        if not field_id or field_id in handled:
+            return
+        handled.add(field_id)
+        current = _s(field.get("semantic_role")) or "descriptive"
+        if current == role:
+            return
+        updated = dict(field)
+        updated["semantic_role"] = role
+        result["actions"].append({"kind": "fact_field", "id": field_id,
+                                  "data": updated})
+        result["explicit"].append({"field_id": field_id,
+                                   "code": _s(field.get("code")),
+                                   "target": key, "from": current,
+                                   "semantic_role": role})
+
+    for key, role in explicit_roles.items():
+        field = field_by_code.get(key) or field_by_column.get(key)
+        if field:
+            _apply_explicit(field, key, role)
+
+    for key, measure in (measure_columns or {}).items():
+        field = source_fields.get(tuple(key))
+        if not field:
+            continue
+        field_id = _s(field.get("field_id"))
+        if field_id in handled:
+            continue
+        current = _s(field.get("semantic_role")) or "descriptive"
+        if current == "measure":
+            continue
+        qid = _qid("fact_field_role", "%s.%s.%s" % tuple(key))
+        option, _value = _decision_choice(decisions, qid)
+        question = {
+            "id": qid, "kind": "fact_field_role", "target": "fact_field:%s" % field_id,
+            "blocking": True, "field_id": field_id,
+            "table": "%s.%s" % (key[0], key[1]), "column": key[2],
+            "current": current, "proposed": "measure",
+            "formula": _s(measure.get("formula")),
+            "prompt": "SELECT 聚合公式表明字段 %s.%s 是度量字段；是否更新 semantic_role？"
+                      % (key[1], key[2]),
+        }
+        if not option:
+            result["questions"].append(question)
+            continue
+        used_decisions.add(qid)
+        if option == "keep_existing":
+            resolved_ids.add(qid)
+        elif option == "reject":
+            rejected_decisions.append({"question_id": qid, "option": option,
+                                       "kind": "fact_field_role"})
+        elif option == "apply_role":
+            updated = dict(field)
+            updated["semantic_role"] = "measure"
+            result["actions"].append({
+                "kind": "fact_field", "id": field_id, "data": updated})
+            resolved_ids.add(qid)
+        else:
+            decision_errors.append({"question_id": qid, "option": option,
+                                    "error": "invalid_option"})
+    return result
+
+
+def _fact_table_field_plan(fact_tables: list, described: Any, fact_catalog: dict,
+                           answers: dict, ids: list[str], decisions: dict,
+                           used_decisions: set[str], resolved_ids: set[str],
+                           rejected_decisions: list[dict],
+                           decision_errors: list[dict],
+                           matched: dict, service_name: str = "",
+                           measure_columns: dict | None = None,
+                           label_usage: set | None = None) -> dict:
+    """Enrich fact_field from describe_table + user field_comments.
+
+    New fields are created only when a user/describe comment exists. Missing
+    comments are non-blocking ``field_comment`` questions. Existing fields are
+    never changed without a blocking decision; described columns absent from
+    fact_field get a ``fact_field_remove`` question. Callers cannot inject actions.
+    """
+    result = {"new_candidates": [], "questions": [], "suggestions": [],
+              "actions": [], "blocking": [], "errors": [],
+              "drop_sql_candidates": []}
+    table_map, parse_errors = _described_table_map(described)
+    if parse_errors:
+        result["blocking"].append({"kind": "described_tables_invalid",
+                                   "errors": parse_errors})
+    if not fact_tables:
+        result["blocking"].append({"kind": "fact_table_missing",
+                                   "hint": "field_scope=fact_table 需要先识别事实表"})
+        return result
+    _, _, source_fields = _fact_field_source_map(fact_catalog)
+    sql_candidates = (matched.get("missing", {}) or {}).get("fact_fields") or []
+    sql_by_source = {}
+    for cand in sql_candidates:
+        source = (_s((cand.get("source") or {}).get("schema")).lower(),
+                  _s((cand.get("source") or {}).get("table")).lower(),
+                  _s((cand.get("source") or {}).get("column")).lower())
+        if all(source):
+            sql_by_source[source] = cand
+    comments = (answers.get("field_comments") or {})
+    explicit_roles = _explicit_field_roles(answers)
+    described_columns_all: set[str] = set()
+    for schema, table in fact_tables:
+        key = (_s(schema).lower(), _s(table).lower())
+        entry = table_map.get(key)
+        if not entry:
+            result["blocking"].append({
+                "kind": "described_table_required", "schema": schema,
+                "table": table,
+                "hint": "field_scope=fact_table 必须用场景绑定 MCP 的 describe_table 获取该事实表列后传入 described_tables",
+            })
+            continue
+        described_service = _s(entry.get("service_name")).strip()
+        if (service_name and described_service
+                and described_service != _s(service_name).strip()):
+            result["blocking"].append({
+                "kind": "described_service_mismatch", "schema": schema,
+                "table": table, "expected_service": _s(service_name),
+                "described_service": described_service,
+                "hint": "describe_table 不是场景绑定服务的结果；禁止跨服务补字段"})
+            continue
+        columns = entry.get("columns") or []
+        if not columns:
+            result["blocking"].append({
+                "kind": "described_table_empty", "schema": schema, "table": table,
+                "hint": "describe_table 返回 0 列；先确认表和服务"})
+            continue
+        described_columns = {_s(c.get("name")).lower(): c for c in columns}
+        described_columns_all.update(described_columns)
+        table_source_fields = {
+            source: field for source, field in source_fields.items()
+            if source[0] == key[0] and source[1] == key[1]}
+        # A SQL column absent from describe_table is a schema mismatch: never
+        # create a fact_field silently; ask for a corrected describe result.
+        for sql_source, sql_cand in list(sql_by_source.items()):
+            if (sql_source[0] == key[0] and sql_source[1] == key[1]
+                    and sql_source[2] not in described_columns):
+                result["drop_sql_candidates"].append(sql_cand)
+                result["suggestions"].append({
+                    "kind": "field_not_in_describe", "blocking": False,
+                    "target": "fact_field:%s.%s.%s" % (
+                        schema, table, sql_source[2]),
+                    "table": "%s.%s" % (schema, table),
+                    "column": sql_source[2],
+                    "prompt": "SQL 字段 %s.%s 不在 describe_table 结果中；请确认事实表/服务，未新增 fact_field"
+                              % (table, sql_source[2]),
+                })
+        # Existing mapped fields absent from describe_table -> ask to deactivate.
+        for source, field in sorted(table_source_fields.items()):
+            if source[2] in described_columns:
+                continue
+            field_id = _s(field.get("field_id"))
+            qid = _qid("fact_field_remove",
+                       "%s.%s.%s" % (key[0], key[1], source[2]))
+            option, _value = _decision_choice(decisions, qid)
+            question = {
+                "id": qid, "kind": "fact_field_remove",
+                "target": "fact_field:%s" % field_id,
+                "blocking": True, "field_id": field_id, "column": source[2],
+                "table": "%s.%s" % (schema, table),
+                "prompt": "describe_table 不再包含字段 %s.%s；是否停用 fact_field？"
+                          % (table, source[2]),
+            }
+            if not option:
+                result["questions"].append(question)
+                continue
+            used_decisions.add(qid)
+            if option == "keep":
+                resolved_ids.add(qid)
+            elif option == "reject":
+                rejected_decisions.append({"question_id": qid, "option": option,
+                                           "kind": "fact_field_remove"})
+            elif option == "deactivate":
+                result["actions"] += [
+                    {"kind": "fact_field_disable", "id": field_id,
+                     "data": {"field_id": field_id}},
+                    {"kind": "field_mapping_disable", "id": field_id,
+                     "data": {"field_id": field_id}},
+                    {"kind": "enum_mapping_disable", "id": field_id,
+                     "data": {"field_id": field_id}},
+                ]
+                resolved_ids.add(qid)
+            else:
+                decision_errors.append({"question_id": qid, "option": option,
+                                        "error": "invalid_option"})
+        # Described columns: update existing, create only when comment exists.
+        for index, column in enumerate(described_columns.values()):
+            column_name = _s(column.get("name"))
+            label_name, label_key = _label_match(answers, column_name)
+            user_comment = (_s(comments.get(column_name)).strip()
+                            or label_name
+                            or _s((answers.get("fields") or {}).get(
+                                column_name, {}).get("description")).strip())
+            if label_key and label_name and user_comment == label_name \
+                    and label_usage is not None:
+                label_usage.add(label_key)
+            described_comment = _s(column.get("comment")).strip()
+            comment = user_comment or described_comment
+            source = (key[0], key[1], column_name.lower())
+            existing = table_source_fields.get(source)
+            if existing:
+                current = _s(existing.get("description")) or _s(existing.get("name"))
+                if comment and comment != current:
+                    qid = _qid("fact_field_update",
+                               "%s.%s.%s" % (key[0], key[1], column_name.lower()))
+                    option, _value = _decision_choice(decisions, qid)
+                    question = {
+                        "id": qid, "kind": "fact_field_update",
+                        "target": "fact_field:%s" % _s(existing.get("field_id")),
+                        "blocking": True, "field_id": _s(existing.get("field_id")),
+                        "column": column_name, "table": "%s.%s" % (schema, table),
+                        "current": current, "proposed": comment,
+                        "prompt": "字段 %s.%s 的说明发生变化；是否更新 fact_field？"
+                                  % (table, column_name),
+                    }
+                    if not option:
+                        result["questions"].append(question)
+                    else:
+                        used_decisions.add(qid)
+                        if option == "keep_existing":
+                            resolved_ids.add(qid)
+                        elif option == "reject":
+                            rejected_decisions.append({"question_id": qid,
+                                                       "option": option,
+                                                       "kind": "fact_field_update"})
+                        elif option == "apply_description":
+                            updated = dict(existing)
+                            # field_comments is the explicit comment source; keep
+                            # name/description consistent with the confirmed value.
+                            updated["name"] = comment
+                            updated["description"] = comment
+                            result["actions"].append({
+                                "kind": "fact_field",
+                                "id": _s(existing.get("field_id")),
+                                "data": updated})
+                            resolved_ids.add(qid)
+                        else:
+                            decision_errors.append({"question_id": qid,
+                                                    "option": option,
+                                                    "error": "invalid_option"})
+                continue
+            sql_cand = sql_by_source.get(source)
+            if sql_cand is not None:
+                if comment:
+                    if not _s(sql_cand.get("description")):
+                        sql_cand["description"] = comment
+                else:
+                    # Explicit fact_table scope is comment-gated even for SQL
+                    # columns: no user/describe comment -> do not create fact_field.
+                    result["drop_sql_candidates"].append(sql_cand)
+                    result["questions"].append({
+                        "kind": "field_comment", "blocking": False,
+                        "target": "fact_field:%s.%s.%s" % (
+                            schema, table, column_name),
+                        "table": "%s.%s" % (schema, table),
+                        "column": column_name,
+                        "prompt": "字段 %s.%s 没有 comment；提供 field_comment 后才会新增 fact_field"
+                                  % (table, column_name),
+                    })
+                continue
+            if not comment:
+                result["questions"].append({
+                    "kind": "field_comment", "blocking": False,
+                    "target": "fact_field:%s.%s.%s" % (schema, table, column_name),
+                    "table": "%s.%s" % (schema, table), "column": column_name,
+                    "prompt": "字段 %s.%s 没有 comment；提供 field_comment 后才会新增 fact_field"
+                              % (table, column_name),
+                })
+                continue
+            measure = (measure_columns or {}).get(
+                (key[0], key[1], column_name.lower()))
+            code = _ident(column_name, column_name)
+            # 显式 semantic_role 高于 SQL 公式推断；没有显式值才看公式。
+            explicit_role = (explicit_roles.get(column_name.lower())
+                             or explicit_roles.get(code.lower()))
+            result["new_candidates"].append({
+                "kind": "fact_field", "table": [schema, table], "column": column_name,
+                "alias": "", "label": "", "code": code,
+                "source": {"schema": schema, "table": table, "column": column_name},
+                "role": "display",
+                "semantic_role": explicit_role or ("measure" if measure else "descriptive"),
+                "data_type": _s(column.get("data_type")) or "text",
+                "is_nullable": bool(column.get("is_nullable", True)),
+                "boolean": _s(column.get("data_type")).lower() == "boolean",
+                "description": comment, "scenario_ids": list(ids),
+                "sort_order": 1000 + index * 10,
+            })
+    # User comments outside described fact-table columns must not be silently dropped.
+    for field, comment in comments.items():
+        fname = _s(field).strip()
+        if not fname or not _s(comment).strip():
+            continue
+        if not any(fname.lower() == col for col in described_columns_all):
+            result["suggestions"].append({
+                "kind": "field_comment_not_in_describe", "blocking": False,
+                "field": fname,
+                "prompt": "字段 comment %s 不在 describe_table 的事实表列中，未新增 fact_field"
+                          % fname,
+            })
+    return result
+
+
+def _synonym_plan(fact_catalog: dict, answers: dict, plan_fact: dict,
+                  matched: dict | None = None) -> dict:
+    """`aliases`/`synonyms` supplement → 已有对象的 synonyms 更新动作。
+
+    SQL 别名仍是主名称来源；这里只补同义词。新对象在创建时已把 aliases 合并进
+    synonyms，因此不会再额外生成更新动作。
+    """
+    result = {"actions": [], "suggestions": [], "applied": [],
+              "unresolved": []}
+    alias_map = _alias_map(answers)
+    if not alias_map:
+        return result
+    _, field_by_code, source_fields = _fact_field_source_map(fact_catalog)
+    field_by_code = {_s(key).lower(): value for key, value in field_by_code.items()}
+    field_by_column: dict[str, dict] = {}
+    for source, field in source_fields.items():
+        field_by_column.setdefault(_s(source[2]).lower(), field)
+    base_by_code = {_s(m.get("code")).lower(): m
+                    for m in fact_catalog.get("base_metrics") or []
+                    if _s(m.get("code"))}
+    derived_by_code = {_s(m.get("code")).lower(): m
+                       for m in fact_catalog.get("derived_metrics") or []
+                       if _s(m.get("code"))}
+    base_by_name = {_s(m.get("name")).lower(): m
+                    for m in fact_catalog.get("base_metrics") or []
+                    if _s(m.get("name"))}
+    derived_by_name = {_s(m.get("name")).lower(): m
+                       for m in fact_catalog.get("derived_metrics") or []
+                       if _s(m.get("name"))}
+    field_by_name = {_s(f.get("name")).lower(): f
+                     for f in fact_catalog.get("fact_fields") or []
+                     if _s(f.get("name"))}
+    synonym_matches: dict[str, tuple] = {}
+    for kind, items in (("base_metric", fact_catalog.get("base_metrics") or []),
+                        ("derived_metric", fact_catalog.get("derived_metrics") or []),
+                        ("fact_field", fact_catalog.get("fact_fields") or [])):
+        for item in items:
+            for text in _synonym_list(item.get("synonyms")):
+                synonym_matches.setdefault(text.lower(), (kind, item))
+
+    created: dict[str, set[str]] = {
+        "base_metric": {_s(m.get("metric_id"))
+                        for m in plan_fact.get("base_metrics") or []},
+        "derived_metric": {_s(m.get("metric_id"))
+                           for m in plan_fact.get("derived_metrics") or []},
+        "fact_field": {_s(f.get("field_id"))
+                       for f in plan_fact.get("fact_fields") or []},
+    }
+    created_keys: dict[str, set[str]] = {}
+    # SQL 候选的 alias/label/column 也可能被用户用来指代新对象；只对**真正进了
+    # plan_fact** 的候选做映射，避免冲突被跳过时错误声称 aliases 已应用。
+    missing = (matched or {}).get("missing") or {}
+    cand_index: dict[str, dict] = {}
+    for kind, cands in (("base_metric", missing.get("base_metrics") or []),
+                        ("derived_metric", missing.get("derived_metrics") or []),
+                        ("fact_field", missing.get("fact_fields") or [])):
+        index: dict[str, dict] = {}
+        for cand in cands:
+            for value in (cand.get("code"), cand.get("alias"), cand.get("label"),
+                          cand.get("column")):
+                text = _s(value).strip().lower()
+                if text:
+                    index.setdefault(text, cand)
+        cand_index[kind] = index
+    for kind, items in (("base_metric", plan_fact.get("base_metrics") or []),
+                        ("derived_metric", plan_fact.get("derived_metrics") or []),
+                        ("fact_field", plan_fact.get("fact_fields") or [])):
+        keys: set[str] = set()
+        index = cand_index.get(kind) or {}
+        for item in items:
+            item_keys = [_s(item.get(k)).strip().lower()
+                         for k in ("code", "name", "column")]
+            keys.update(text for text in item_keys if text)
+            for text in item_keys:
+                cand = index.get(text)
+                if not cand:
+                    continue
+                for value in (cand.get("code"), cand.get("alias"),
+                              cand.get("label"), cand.get("column")):
+                    text = _s(value).strip().lower()
+                    if text:
+                        keys.add(text)
+        created_keys[kind] = keys
+
+    def _match(target: str):
+        key = _s(target).strip().lower()
+        for kind, by_code in (("base_metric", base_by_code),
+                              ("derived_metric", derived_by_code),
+                              ("fact_field", field_by_code)):
+            if key in by_code:
+                return kind, by_code[key]
+        for kind, by_name in (("base_metric", base_by_name),
+                              ("derived_metric", derived_by_name),
+                              ("fact_field", field_by_name)):
+            if key in by_name:
+                return kind, by_name[key]
+        if key in synonym_matches:
+            return synonym_matches[key]
+        if key in field_by_column:
+            return "fact_field", field_by_column[key]
+        return "", {}
+
+    action_kinds = {"base_metric": "base_metric_synonyms",
+                    "derived_metric": "derived_metric_synonyms",
+                    "fact_field": "fact_field_synonyms"}
+    id_fields = {"base_metric": "metric_id", "derived_metric": "metric_id",
+                 "fact_field": "field_id"}
+    # 同一个对象可能被多个 alias key（code/name/既有 synonym）命中：先按对象
+    # 累积合并，最后每个对象只生成一条 UPDATE，避免后一条覆盖前一条。
+    planned: dict[tuple, dict] = {}
+    for target in sorted(alias_map):
+        values = alias_map[target]
+        key = _s(target).strip().lower()
+        new_kind = next((kind for kind in created_keys
+                         if key in created_keys[kind]), "")
+        if new_kind:
+            # 新对象创建动作已带 aliases；记录为已应用，不再生成重复更新。
+            result["applied"].append({"target": target, "kind": new_kind,
+                                      "created": True, "synonyms": values})
+            continue
+        kind, entity = _match(target)
+        if not entity:
+            result["unresolved"].append({"target": target, "synonyms": values})
+            result["suggestions"].append({
+                "kind": "alias_unresolved", "blocking": False,
+                "target": "alias:%s" % target,
+                "prompt": "aliases 目标「%s」不是当前事实的 base_metric/"
+                          "derived_metric/fact_field；未写入 synonyms" % target,
+            })
+            continue
+        entity_id = _s(entity.get(id_fields[kind]))
+        if not entity_id or entity_id in created[kind]:
+            result["applied"].append({"target": target, "kind": kind,
+                                      "id": entity_id, "created": True,
+                                      "synonyms": values})
+            continue
+        planned_key = (kind, entity_id)
+        entry = planned.get(planned_key)
+        if entry is None:
+            existing = _synonym_list(entity.get("synonyms"))
+            entry = {"id": entity_id, "code": _s(entity.get("code")),
+                     "name": _s(entity.get("name")), "semantic_kind": kind,
+                     "synonyms": existing, "previous": existing, "added": []}
+            planned[planned_key] = entry
+        added = [text for text in values if text not in entry["synonyms"]]
+        entry["synonyms"] = entry["synonyms"] + added
+        entry["added"] = entry["added"] + added
+        result["applied"].append({"target": target, "kind": kind,
+                                  "id": entity_id, "added": added,
+                                  "synonyms": list(entry["synonyms"])})
+    for entry in planned.values():
+        if not entry["added"]:
+            continue
+        result["actions"].append({
+            "kind": action_kinds[entry["semantic_kind"]], "id": entry["id"],
+            "data": {"id": entry["id"], "code": entry["code"],
+                     "name": entry["name"],
+                     "semantic_kind": entry["semantic_kind"],
+                     "synonyms": entry["synonyms"],
+                     "previous": entry["previous"]},
+        })
+    return result
 
 
 def _code_id_map(table, fact_id, id_col):
@@ -1944,7 +2937,8 @@ def _mapping_id_map(binding_id):
 
 def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
                     plan_fact: dict, fact_catalog: dict, answers: dict,
-                    matched: dict, scenarios: list | None = None) -> dict:
+                    matched: dict, scenarios: list | None = None,
+                    label_usage: set | None = None) -> dict:
     """缺失指标 / 字段 / 映射 / 枚举 / 维度 / 场景关联 的动作与问题。"""
     actions: list[dict] = []
     questions: list[dict] = []
@@ -1999,11 +2993,25 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
             return ""
         return "_" + _ident(binding.get("service_id") or binding.get("binding_id"))
 
+    def _mapping_skipped() -> None:
+        if any(_s(s.get("kind")) == "mapping_skipped_no_binding" for s in suggestions):
+            return
+        suggestions.append({
+            "kind": "mapping_skipped_no_binding", "blocking": False,
+            "target": "fact:%s" % fact_id,
+            "prompt": "事实没有 active binding（未给可用 service_name）；本次只写事实/字段/指标，"
+                      "不写 field_mapping/enum_mapping；登记服务或绑定后重跑 plan 补映射",
+        })
+
     def add_mappings(kind: str, semantic_id: str, code: str, source: dict,
                      data_type: str, aggregation: str = "", expression: str = "",
                      sort_order: int = 0) -> None:
         for index, binding in enumerate(bindings):
             binding_id = _s(binding.get("binding_id"))
+            if not binding_id:
+                # 没有 binding 不能伪造 field_mapping.binding_id；明确跳过，不静默。
+                _mapping_skipped()
+                continue
             existing = (mapping_ids.get(binding_id) or {}).get((kind, semantic_id), "")
             prefix = "metric" if kind == "base_metric" else "field"
             mapping_id = existing or ("map_%s_%s_%s%s" % (
@@ -2028,6 +3036,9 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
         database_type = _s(scenario.get("database_type")).lower()
         for index, binding in enumerate(bindings):
             binding_id = _s(binding.get("binding_id"))
+            if not binding_id:
+                _mapping_skipped()
+                continue
             suffix = _binding_suffix(index, binding)
             for physical, label in labels.items():
                 if not label:
@@ -2061,8 +3072,11 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
         # （golden 015 用 answers.code 归一 SQL alias，例如 total_tokens_sum → total_tokens）。
         code = _ident(_s(answer.get("code")) or lookup)
         # 名称 SQL 中文别名优先；SQL 为空/非中文才用 answers.labels/alias/列名兜底。
-        name = _first_label(label, _label(scoped, code, sql_code, alias, label),
-                            alias, code)
+        answer_label, label_key = _label_match(scoped, code, sql_code, alias, label)
+        name = _first_label(label, answer_label, alias, code)
+        if label_key and answer_label and name == answer_label \
+                and label_usage is not None:
+            label_usage.add(label_key)
         if not _has_cjk(name) and not cand.get("auto_count"):
             suggestions.append(_label_question("base_metric", code,
                                                label or alias or code))
@@ -2092,9 +3106,9 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
             source.get("column"), name, aggregation)
         additivity = _s(answer.get("additivity")) or _default_additivity(
             dict(cand, aggregation=aggregation))
-        synonyms = answer.get("synonyms")
-        if not isinstance(synonyms, list):
-            synonyms = _synonyms(name, label, alias, code)
+        synonyms = (_synonym_list(answer.get("synonyms"))
+                    or [name, label, alias, code])
+        synonyms = _with_aliases(scoped, synonyms, code, sql_code, alias, label, name)
         additivity_scope = answer.get("additivity_scope")
         if not isinstance(additivity_scope, dict):
             additivity_scope = {}
@@ -2134,8 +3148,11 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
                   or _metric_answer(scoped, alias))
         code = _ident(_s(answer.get("code")) or sql_code)
         # 名称 SQL 中文别名优先；SQL 为空/非中文才用 answers/alias 兜底。
-        name = _first_label(label, _label(scoped, code, sql_code, alias, label),
-                            alias, code)
+        answer_label, label_key = _label_match(scoped, code, sql_code, alias, label)
+        name = _first_label(label, answer_label, alias, code)
+        if label_key and answer_label and name == answer_label \
+                and label_usage is not None:
+            label_usage.add(label_key)
         if not _has_cjk(name):
             suggestions.append(_label_question("derived_metric", code,
                                                label or alias or code))
@@ -2156,9 +3173,9 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
                           % (expression or "—", metric_grain or "—"))
         unit = (_s(answer.get("unit"))
                 or _infer_unit("", name, "avg"))
-        synonyms = answer.get("synonyms")
-        if not isinstance(synonyms, list):
-            synonyms = _synonyms(name, label, alias, code)
+        synonyms = (_synonym_list(answer.get("synonyms"))
+                    or [name, label, alias, code])
+        synonyms = _with_aliases(scoped, synonyms, code, sql_code, alias, label, name)
         item = {
             "metric_id": metric_id, "fact_id": fact_id, "code": code,
             "name": name,
@@ -2183,8 +3200,13 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
         answer = _field_answer(scoped, column) or _field_answer(scoped, code)
         sql_name = _strip_enum_hint(label)
         # 字段名同样 SQL 中文别名优先；answers.labels 只在 SQL 名称缺失/非中文时兜底。
-        name = _first_label(sql_name, _label(scoped, code, column),
-                            alias, code)
+        # described-table comment 作为最后名称兜底；用户 field_comment 仍优先。
+        answer_label, label_key = _label_match(scoped, code, column)
+        name = _first_label(sql_name, answer_label,
+                            _s(cand.get("description")), alias, code)
+        if label_key and answer_label and name == answer_label \
+                and label_usage is not None:
+            label_usage.add(label_key)
         if not _has_cjk(name):
             suggestions.append(_label_question("fact_field", code,
                                                sql_name or alias))
@@ -2204,10 +3226,11 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
             continue
         seen_field_ids.add(field_id)
         source = _fixed_source(cand, all_tables, primary_key, catalog, analysis)
-        synonyms = answer.get("synonyms")
-        if not isinstance(synonyms, list):
-            synonyms = _synonyms(name, alias, code)
-        description = _s(answer.get("description"))
+        synonyms = _synonym_list(answer.get("synonyms")) or [name, alias, code]
+        synonyms = _with_aliases(scoped, synonyms, code, column, alias, label,
+                                 sql_name, name)
+        description = (_s(answer.get("description"))
+                       or _s(cand.get("description")))
         if not description and semantic_role == "measure":
             description = next(
                 (_s(m.get("description")) for m in plan_fact["base_metrics"]
@@ -2222,10 +3245,13 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
             "unit": _s(answer.get("unit")) or _infer_unit(
                 source.get("column"), name, ""),
             "synonyms": synonyms,
-            "is_nullable": bool(answer.get("is_nullable", True)),
+            "is_nullable": bool(answer.get(
+                "is_nullable", cand.get("is_nullable", True))),
             "value_domain": _s(answer.get("value_domain")),
             "is_enum": is_enum,
-            "sort_order": int(answer.get("sort_order") or 100 + index * 10),
+            "sort_order": int(answer.get("sort_order")
+                              or cand.get("sort_order")
+                              or 100 + index * 10),
             "status": "active",
         }
         plan_fact["fact_fields"].append(item)
@@ -2303,6 +3329,54 @@ def _metric_actions(scenario: dict, catalog: dict, analysis: dict, target: dict,
 # ---------------------------------------------------------------------------
 # 计划入口
 # ---------------------------------------------------------------------------
+def _source_service(service_name: str = "") -> tuple[dict, list[str]]:
+    """source_sql 模式解析 analytics 本地服务（按 service_name 精确匹配）。
+
+    只读 `analytics.mcp_service`，不读平台 `mcp_services`，也不要求外部 service_id。
+    未提供/查不到时返回空服务，由调用方降级为“只写事实/字段/指标，跳过 mapping”。
+    """
+    name = _s(service_name).strip()
+    if not name:
+        return {}, ["service_name_not_provided: 未提供 service_name；本次不写 "
+                    "field_mapping/enum_mapping，仅提取事实/字段/指标"]
+    rows = _rows(
+        "SELECT service_id, service_name, database_type, status "
+        "  FROM analytics.mcp_service WHERE service_name=%s "
+        " ORDER BY service_id" % _q(name))
+    if not rows:
+        # WeKnora display names may normalize underscores; exact normalized
+        # match only, never fuzzy guessing.
+        normalized = re.sub(r"[^a-z0-9]", "", name.lower())
+        rows = _rows(
+            "SELECT service_id, service_name, database_type, status "
+            "  FROM analytics.mcp_service "
+            " WHERE lower(replace(service_name, '_', ''))=%s "
+            " ORDER BY service_id" % _q(normalized))
+    active = [row for row in rows if _s(row.get("status")) == "active"]
+    if len(active) == 1:
+        return active[0], []
+    if not active:
+        return {}, ["service_not_found: analytics.mcp_service 没有 active 的 "
+                    "service_name=%s；本次不写 field_mapping/enum_mapping" % name]
+    return {}, ["service_ambiguous: service_name=%s 匹配多个 active 服务；"
+                "本次不写 field_mapping/enum_mapping" % name]
+
+
+def _synthetic_scenario(source_sql: str, service_name: str = "",
+                        service: dict | None = None) -> dict:
+    """source_sql 直接提取用的内存场景：不落库、不生成场景页、不写 scenario_fact。"""
+    service = service or {}
+    return {
+        "scenario_id": "", "name": "", "status": "active",
+        "service_id": _s(service.get("service_id")),
+        "service_status": _s(service.get("status")),
+        "service_name": _s(service.get("service_name")) or _s(service_name).strip(),
+        "database_type": _s(service.get("database_type")),
+        "source_sql": _s(source_sql), "sql_semantics": {},
+        "synthetic": True,
+    }
+
+
 def _preflight(scenario: dict, scenario_facts: list,
                mapping_service_id: str = "") -> tuple[dict, list]:
     service_id = _s(scenario.get("service_id"))
@@ -2349,32 +3423,48 @@ def _preflight(scenario: dict, scenario_facts: list,
 def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = None,
                mapping_service_id: str = "", scenario_ids: list | None = None,
                fact_table: Any = None, dimension_tables: Any = None,
-               decisions: dict | None = None, supplements: dict | None = None) -> dict:
+               decisions: dict | None = None, supplements: dict | None = None,
+               field_scope: str = "sql", described_tables: Any = None,
+               source_sql: str = "", service_name: str = "") -> dict:
     ids = _scenario_id_list(scenario_id, scenario_ids)
-    if not ids:
+    source_sql = _s(source_sql)
+    # source_sql 直接提取：没有已保存场景，用内存 synthetic scenario；不写
+    # scenario/scenario_fact、不生成场景页，也不要求外部 service_id。
+    synthetic = bool(source_sql.strip()) and not ids
+    if not ids and not synthetic:
         return {"ok": False, "error": "invalid_argument", "scenario_id": "",
-                "scenario_ids": [], "hint": "必须提供 scenario_id 或 scenario_ids"}
+                "scenario_ids": [], "mode": "scenario",
+                "hint": "必须提供 scenario_id/scenario_ids，或 source_sql 直接提取"}
+    mode = "source_sql" if synthetic else "scenario"
+    # 同时给 scenario_id 与 source_sql 时以已保存场景为准；明确告警，不静默。
+    ignored_source_sql = bool(ids and source_sql.strip())
+    keys = ids or [""]
     scenarios: dict[str, dict] = {}
-    missing = []
-    for sid in ids:
-        scenario = _load_scenario(sid)
-        if scenario:
-            scenarios[sid] = scenario
-        else:
-            missing.append(sid)
-    if missing:
-        return {"ok": False, "error": "scenario_not_found",
-                "scenario_id": ids[0], "scenario_ids": ids,
-                "missing_scenario_ids": missing,
-                "hint": "先调用 scenario_lookup(scenario_id=...) 确认场景存在"}
-    scenarios_list = [scenarios[sid] for sid in ids]
+    source_warnings: list[str] = []
+    if synthetic:
+        service, source_warnings = _source_service(service_name)
+        scenarios[""] = _synthetic_scenario(source_sql, service_name, service)
+    else:
+        missing = []
+        for sid in ids:
+            scenario = _load_scenario(sid)
+            if scenario:
+                scenarios[sid] = scenario
+            else:
+                missing.append(sid)
+        if missing:
+            return {"ok": False, "error": "scenario_not_found",
+                    "scenario_id": ids[0], "scenario_ids": ids,
+                    "mode": mode, "missing_scenario_ids": missing,
+                    "hint": "先调用 scenario_lookup(scenario_id=...) 确认场景存在"}
+    scenarios_list = [scenarios[sid] for sid in keys]
     user_answers, user_decisions, ignored_user = _split_inputs(
         answers, decisions, supplements)
     base_by_sid: dict[str, dict] = {}
     base_answers: dict = {}
     ignored_base: set[str] = set()
     legacy_answers_ignored: list[str] = []
-    for sid in ids:
+    for sid in keys:
         semantics = scenarios[sid].get("sql_semantics") or {}
         # Legacy sql_semantics.answers is deliberately ignored after migration.
         # Only field_comments is a supported persisted semantic supplement.
@@ -2397,35 +3487,45 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
     rejected_decisions: list[dict] = []
     decision_errors: list[dict] = []
     checks_list, blocking, facts_by_sid = [], [], {}
-    for sid in ids:
-        scenario_facts = _scenario_facts(sid)
-        facts_by_sid[sid] = scenario_facts
-        checks, part_blocking = _preflight(scenarios[sid], scenario_facts,
-                                           mapping_service_id)
-        if len(ids) > 1:
-            checks = dict(checks, scenario_id=sid)
-        checks_list.append(checks)
-        for item in part_blocking:
-            item = dict(item)
+    if synthetic:
+        scenario = scenarios[""]
+        checks_list = [{"mode": "source_sql", "scenario_exists": False,
+                        "source_sql_present": bool(source_sql.strip()),
+                        "service_present": bool(_s(scenario.get("service_id"))),
+                        "service_active": _s(scenario.get("service_status")) == "active",
+                        "service_name": _s(scenario.get("service_name")),
+                        "binding_actions": []}]
+        facts_by_sid[""] = []
+    else:
+        for sid in ids:
+            scenario_facts = _scenario_facts(sid)
+            facts_by_sid[sid] = scenario_facts
+            checks, part_blocking = _preflight(scenarios[sid], scenario_facts,
+                                               mapping_service_id)
             if len(ids) > 1:
-                item.setdefault("scenario_id", sid)
-            blocking.append(item)
+                checks = dict(checks, scenario_id=sid)
+            checks_list.append(checks)
+            for item in part_blocking:
+                item = dict(item)
+                if len(ids) > 1:
+                    item.setdefault("scenario_id", sid)
+                blocking.append(item)
     scenario_facts, seen_facts = [], set()
-    for sid in ids:
-        for fact in facts_by_sid[sid]:
+    for sid in keys:
+        for fact in facts_by_sid.get(sid) or []:
             fact_id_value = _s(fact.get("fact_id"))
             if fact_id_value and fact_id_value not in seen_facts:
                 seen_facts.add(fact_id_value)
                 scenario_facts.append(fact)
     catalog = _load_catalog()
     parsed_by_sid: dict[str, dict] = {}
-    for sid in ids:
+    for sid in keys:
         parsed = ke_semantic_sql.parse_sql(_s(scenarios[sid].get("source_sql")))
         parsed_by_sid[sid] = parsed
         if not parsed.get("ok"):
             blocking.append({"kind": "sql_unsupported",
                              "unsupported": parsed.get("unsupported"),
-                             "scenario_id": sid})
+                             **({"scenario_id": sid} if sid else {})})
 
     def _part_for(sid: str, target_id: str = "") -> dict | None:
         parsed = parsed_by_sid.get(sid) or {}
@@ -2437,13 +3537,13 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
             _s(scenarios[sid].get("source_sql")))
         return part
 
-    parts = [part for part in (_part_for(sid) for sid in ids) if part]
+    parts = [part for part in (_part_for(sid) for sid in keys) if part]
     analysis = _merge_analyses(parts) if parts else {
         "scenario_id": "", "parsed": {"group_by": [], "tables": []},
-        "tables": [], "metrics": [], "fields": [], "dimension_links": [],
-        "unknown": [], "warnings": [], "fact_tables": [], "dimension_tables": [],
-        "primary_fact_table": [], "table_grains": {}, "fact_table_overrides": [],
-        "declared_grain": [], "grain_payload": {}}
+        "tables": [], "metrics": [], "fields": [], "measure_columns": {},
+        "dimension_links": [], "unknown": [], "warnings": [], "fact_tables": [],
+        "dimension_tables": [], "primary_fact_table": [], "table_grains": {},
+        "fact_table_overrides": [], "declared_grain": [], "grain_payload": {}}
     answers_context = {"base_by_sid": base_by_sid, "user": answers}
     analysis["answers_context"] = answers_context
     target, target_source = (None, "")
@@ -2461,7 +3561,7 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
         if target and not fact_id:
             # 重新分析一次：count(*) 之类没有显式列时，来源列按目标事实的主表粒度键补
             parts = [part for part in
-                     (_part_for(sid, _s(target.get("fact_id"))) for sid in ids) if part]
+                     (_part_for(sid, _s(target.get("fact_id"))) for sid in keys) if part]
             analysis = _merge_analyses(parts)
             analysis["answers_context"] = answers_context
     if target_source == "ambiguous":
@@ -2503,7 +3603,43 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
         "mappings": [], "fact_dimensions": [], "by_semantic": {}}
     if len(ids) > 1:
         analysis["grain_payload"] = _batch_grain(parts, catalog, target, fact_catalog)
+    measure_columns = dict(analysis.get("measure_columns") or {})
+    measure_columns.update(_catalog_measure_columns(fact_catalog))
+    analysis["measure_columns"] = measure_columns
+    role_plan = _field_role_plan(
+        measure_columns, fact_catalog, decisions, used_decisions,
+        resolved_question_ids, rejected_decisions, decision_errors,
+        answers=answers)
     matched = _match_existing(analysis, catalog, fact_catalog)
+    label_usage: set[str] = set()
+    field_scope = _s(field_scope or "sql").lower()
+    field_plan = {"new_candidates": [], "questions": [], "suggestions": [],
+                  "actions": [], "blocking": [], "errors": []}
+    if field_scope not in ("sql", "fact_table"):
+        field_plan["blocking"].append({"kind": "invalid_field_scope",
+                                       "field_scope": field_scope,
+                                       "hint": "field_scope 只能是 sql 或 fact_table"})
+    elif field_scope == "fact_table":
+        scenario_services = {_s(scenarios[sid].get("service_name"))
+                             for sid in keys if _s(scenarios[sid].get("service_name"))}
+        field_plan = _fact_table_field_plan(
+            analysis.get("fact_tables") or [], described_tables, fact_catalog,
+            answers, ids, decisions, used_decisions, resolved_question_ids,
+            rejected_decisions, decision_errors, matched,
+            service_name=(next(iter(scenario_services))
+                          if len(scenario_services) == 1 else ""),
+            measure_columns=measure_columns, label_usage=label_usage)
+        # New fields are fed into the normal fact_field pipeline only after the
+        # comment gate above; SQL-discovered candidates keep their role/alias.
+        if field_plan.get("new_candidates"):
+            matched["missing"]["fact_fields"] = (
+                list(field_plan["new_candidates"])
+                + list(matched["missing"].get("fact_fields") or []))
+        drop_ids = {id(c) for c in field_plan.get("drop_sql_candidates") or []}
+        if drop_ids:
+            matched["missing"]["fact_fields"] = [
+                c for c in matched["missing"].get("fact_fields") or []
+                if id(c) not in drop_ids]
     # Metric-conflict decisions are applied before action generation: keep existing
     # means skip the conflicting new candidates; reject remains an open blocker.
     for conflict in _metric_conflicts(analysis.get("metrics")):
@@ -2528,19 +3664,27 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
         else:
             decision_errors.append({"question_id": qid, "option": option,
                                     "error": "invalid_option"})
-    primary_scenario = scenarios[ids[0]]
+    primary_scenario = scenarios[keys[0]]
     facts_part = _fact_actions(primary_scenario, catalog, analysis, target,
                                target_source, fact_catalog, answers,
                                scenarios=scenarios_list, explicit_fact_id=fact_id,
                                grain_payload=analysis.get("grain_payload"),
-                               decisions=decisions)
+                               decisions=decisions, synthetic=synthetic)
     metrics_part = _metric_actions(primary_scenario, catalog, analysis, target,
                                    facts_part["plan"], fact_catalog, answers,
-                                   matched, scenarios=scenarios_list)
-    actions = facts_part["actions"] + metrics_part["actions"]
+                                   matched, scenarios=scenarios_list,
+                                   label_usage=label_usage)
+    synonym_part = _synonym_plan(fact_catalog, answers, facts_part["plan"],
+                                 matched)
+    actions = (facts_part["actions"] + metrics_part["actions"]
+               + role_plan.get("actions", [])
+               + field_plan.get("actions", [])
+               + synonym_part.get("actions", []))
     questions = _decorate_questions(
         _metric_conflicts(analysis.get("metrics"))
-        + facts_part["questions"] + metrics_part["questions"])
+        + facts_part["questions"] + metrics_part["questions"]
+        + role_plan.get("questions", [])
+        + field_plan.get("questions", []))
     # Some metric conflicts are produced by _metric_actions (existing code conflicts),
     # not only by _metric_conflicts(analysis); resolve those decisions here too.
     for q in list(questions):
@@ -2561,11 +3705,40 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
         else:
             decision_errors.append({"question_id": qid, "option": option,
                                     "error": "invalid_option"})
+    # field_comment is a non-blocking prompt: ignore hides it; the normal path
+    # is to provide field_comments and re-plan so the prompt disappears.
+    for q in list(questions):
+        if _s(q.get("kind")) != "field_comment":
+            continue
+        qid = _s(q.get("id"))
+        option, _value = _decision_choice(decisions, qid)
+        if not option:
+            continue
+        used_decisions.add(qid)
+        if option == "ignore":
+            resolved_question_ids.add(qid)
+        else:
+            decision_errors.append({"question_id": qid, "option": option,
+                                    "error": "invalid_option"})
     resolved_questions = [q for q in questions if q["id"] in resolved_question_ids]
     questions = [q for q in questions if q["id"] not in resolved_question_ids]
+    labels_applied, labels_unapplied = _label_report(
+        answers, label_usage, matched, fact_catalog)
+    label_suggestions = [{
+        "kind": "label_ignored", "blocking": False,
+        "target": "label:%s" % item["key"], "code": item["key"],
+        "reason": item["reason"],
+        "prompt": "labels「%s」未写入（%s）；labels 只给新对象取主名称，"
+                  "已有对象请用 aliases/synonyms 写 synonyms"
+                  % (item["key"], item["reason"]),
+    } for item in labels_unapplied]
     suggestions = _decorate_questions(
         (facts_part.get("suggestions") or [])
-        + (metrics_part.get("suggestions") or []))
+        + (metrics_part.get("suggestions") or [])
+        + (role_plan.get("suggestions") or [])
+        + (field_plan.get("suggestions") or [])
+        + (synonym_part.get("suggestions") or [])
+        + label_suggestions)
     # A decision for a non-blocking suggestion may explicitly ignore it.
     suggestion_ids = {q["id"] for q in suggestions}
     for qid, decision in decisions.items():
@@ -2585,21 +3758,24 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
     unused_decisions = sorted(set(decisions) - used_decisions)
     for item in unused_decisions:
         decision_errors.append({"question_id": item, "error": "unknown_question"})
-    blocking = blocking + facts_part["blocking"] + metrics_part["blocking"]
+    blocking = (blocking + facts_part["blocking"] + metrics_part["blocking"]
+                + (role_plan.get("blocking") or [])
+                + (field_plan.get("blocking") or []))
     if decision_errors:
         blocking.extend(dict(x, kind="invalid_decision") for x in decision_errors)
     if rejected_questions:
         blocking.append({"kind": "question_rejected",
                          "question_ids": [q["id"] for q in rejected_questions]})
     ok = bool(parts) and not blocking
-    ready = ok and not questions
+    blocking_questions = [q for q in questions if q.get("blocking", True)]
+    ready = ok and not blocking_questions
     plan_fact = facts_part["plan"]
     services = list(dict.fromkeys(
         [_s(s.get("service_id")) for s in scenarios_list if _s(s.get("service_id"))]
         + [_s(b.get("service_id")) for b in plan_fact.get("bindings") or []
            if _s(b.get("service_id"))]))
     sql_hashes = {sid: (parsed_by_sid.get(sid) or {}).get("sql_hash")
-                  for sid in ids}
+                  for sid in keys}
     # plan_id 是“防陈旧写计划”指纹：只覆盖 apply 实际会写的有效计划
     # （场景 SQL hash、事实、字段/指标结构、动作），不是语义模型。
     # answers/digests 明确不参与哈希：补一条不影响动作的说明不应让已确认计划失效。
@@ -2613,11 +3789,11 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
     }
     plan_id = hashlib.sha256(
         _canonical_json(payload).encode("utf-8")).hexdigest()[:32]
-    blocking_questions = questions
-    optional_questions = suggestions
+    optional_questions = (suggestions
+                          + [q for q in questions if not q.get("blocking", True)])
     # 场景侧语义原文（含 field_comments/definitions）单独留审计指纹，与 answers_digest 区分。
     scenario_semantics = {}
-    for sid in ids:
+    for sid in keys:
         value = scenarios[sid].get("sql_semantics")
         if value:
             scenario_semantics[sid] = value
@@ -2634,13 +3810,19 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
          for qid in sorted(used_decisions - {x.get("question_id")
                                              for x in rejected_decisions})]
     plan_inputs = {
+        "mode": mode,
         "scenario_ids": ids,
         "fact_id": _s(fact_id),
         "mapping_service_id": _s(mapping_service_id),
+        "service_name": _s(service_name),
+        "source_sql_hash": sql_hashes.get("", "") if synthetic else "",
         "fact_table": analysis.get("fact_table_overrides") or [],
         "dimension_tables": _table_overrides(dimension_tables, "dimension"),
         "sql_hash": sql_hashes,
         "target_fact_id": _s(plan_fact.get("fact_id")),
+        "field_scope": field_scope,
+        "described_tables": (described_tables
+                             if isinstance(described_tables, (dict, list)) else None),
     }
     table_roles = {}
     for table in analysis.get("tables") or []:
@@ -2657,29 +3839,40 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
     elif not ready:
         hint = "前置条件未通过；先修复 blocking 项，不要继续写库。"
     elif optional_questions:
-        hint = ("计划可 apply；非阻断补充项：%s（已用 SQL alias/列名/物理值兜底，"
-                "可稍后补）" % "、".join(sorted({_s(q.get("kind"))
-                                                 for q in optional_questions})))
+        hint = ("计划可 apply；非阻断补充项：%s（field_comment 用 field_comments 补；"
+                "其余已用 SQL alias/列名/物理值兜底，可稍后补）"
+                % "、".join(sorted({_s(q.get("kind"))
+                                    for q in optional_questions})))
     else:
         hint = "语义层已完整；可先 dry_run 预览 diff，再 confirm=true apply。"
+    if synthetic:
+        hint = ("source_sql 直接提取（未保存场景、不写 scenario_fact、不生成场景页）："
+                + hint)
+        if source_warnings:
+            hint += "；服务提示：" + "；".join(source_warnings)
+    elif ignored_source_sql:
+        hint += "；同时给了 scenario_id 与 source_sql，已按已保存场景提取（source_sql 未使用）"
     return {
-        "ok": ok, "scenario_id": ids[0], "scenario_ids": ids,
+        "ok": ok, "mode": mode,
+        "scenario_id": ids[0] if ids else "", "scenario_ids": ids,
         "scenario": {"name": primary_scenario.get("name"),
                      "service_id": primary_scenario.get("service_id"),
                      "service_name": primary_scenario.get("service_name"),
                      "database_type": primary_scenario.get("database_type"),
-                     "source_sql": primary_scenario.get("source_sql")},
+                     "source_sql": primary_scenario.get("source_sql"),
+                     "mode": mode,
+                     "synthetic": synthetic},
         "scenarios": [{"scenario_id": sid,
                        "name": scenarios[sid].get("name"),
                        "service_id": scenarios[sid].get("service_id"),
                        "sql_hash": (parsed_by_sid.get(sid) or {}).get("sql_hash")}
                       for sid in ids],
-        "preflight": (checks_list[0] if len(ids) == 1
+        "preflight": (checks_list[0] if len(keys) == 1
                       else {"ok": not blocking, "scenarios": checks_list}),
         "blocking": blocking,
-        "sql": {"hash": (parsed_by_sid.get(ids[0]) or {}).get("sql_hash"),
+        "sql": {"hash": (parsed_by_sid.get(keys[0]) or {}).get("sql_hash"),
                 "hashes": {sid: (parsed_by_sid.get(sid) or {}).get("sql_hash")
-                           for sid in ids},
+                           for sid in keys},
                 "unsupported": [p.get("unsupported") for p in parsed_by_sid.values()
                                 if not p.get("ok")],
                 "tables": analysis["tables"], "joins": joins},
@@ -2690,6 +3883,7 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
                          "tables": [[t.get("source_schema"), t.get("source_table")]
                                     for t in target.get("tables") or []]}
                         if target else None),
+        "field_scope": field_scope,
         "target_source": target_source, "grain": facts_part.get("grain"),
         "coverage": matched["covered"], "missing": matched["missing"],
         "questions": questions, "suggestions": suggestions,
@@ -2702,8 +3896,27 @@ def _plan_core(scenario_id: str = "", fact_id: str = "", answers: dict | None = 
         "question_counts": {"blocking": len(blocking_questions),
                             "optional": len(optional_questions)},
         "plan": plan_fact, "actions": actions,
-        "warnings": analysis.get("warnings") or [],
+        "warnings": (analysis.get("warnings") or [])
+                    + [{"kind": "source_sql_service_unresolved", "detail": text}
+                       for text in source_warnings]
+                    + ([{"kind": "source_sql_ignored",
+                         "detail": "同时给了 scenario_id 与 source_sql；按已保存场景提取"}]
+                       if ignored_source_sql else []),
         "ignored_answers": ignored_answers, "services": services,
+        "service": {"service_id": primary_scenario.get("service_id"),
+                    "service_name": primary_scenario.get("service_name"),
+                    "database_type": primary_scenario.get("database_type"),
+                    "resolved": bool(primary_scenario.get("service_id"))},
+        "explicit_field_roles": role_plan.get("explicit") or [],
+        "labels_applied": labels_applied,
+        "labels_unapplied": labels_unapplied,
+        "aliases_applied": synonym_part.get("applied") or [],
+        "aliases_unresolved": synonym_part.get("unresolved") or [],
+        # 保存场景是独立动作：这里只回传可复用的 scenario_save 入参，不调用它。
+        "scenario_save_args": ({"source_sql": source_sql,
+                                "service_name": _s(service_name),
+                                "fact_id": _s(plan_fact.get("fact_id"))}
+                               if synthetic else None),
         "plan_id": plan_id,
         "plan_inputs": plan_inputs,
         "plan_answers": user_answers, "plan_supplements": user_answers,
@@ -2725,21 +3938,35 @@ def scenario_semantic_plan(scenario_id: str = "", fact_id: str = "",
                            fact_table: Any = None,
                            dimension_tables: Any = None,
                            decisions: dict | None = None,
-                           supplements: dict | None = None) -> dict:
+                           supplements: dict | None = None,
+                           field_scope: str = "sql",
+                           described_tables: Any = None,
+                           source_sql: str = "",
+                           service_name: str = "") -> dict:
     """只读计划：SQL 表/列 → 现有语义层差异 + 确认问题 + 待执行动作。
 
     `scenario_ids` 批量时一次合并分析、一个 plan_id；`scenario_id` 保持向后兼容。
+    也可**不带 scenario_id**，直接传 `source_sql`（可选 `fact_id` / `fact_table` /
+    `service_name`）：构造内存 synthetic scenario 直接提取语义层，不写
+    scenario/scenario_fact、不生成场景页；保存场景请另行调用 `scenario_save`。
     `plan_id` 是**有效写计划**的防陈旧指纹（SQL hash / 事实 / 字段指标 / actions），
     不是语义模型；`answers_digest` / `supplements_digest` / `decisions_digest`
     等是审计指纹，不参与 plan_id。`plan_supplements` / `plan_decisions` 是本次
     clean 后的调用方输入，apply 应原样复用。旧场景 `sql_semantics.answers` 不再读取。
+    `field_scope="fact_table"` 需要 `described_tables`（场景绑定 MCP 的 describe_table
+    原始结果）；无 comment 的新字段只产生非阻断 field_comment question。
+    `supplements.labels` 只接受主名称字符串；已有对象同义词用 `aliases`/`synonyms`。
     """
-    if not _scenario_id_list(scenario_id, scenario_ids):
-        return {"ok": False, "error": "invalid_argument",
-                "hint": "必须提供 scenario_id 或 scenario_ids"}
+    if not _scenario_id_list(scenario_id, scenario_ids) \
+            and not _s(source_sql).strip():
+        return {"ok": False, "error": "invalid_argument", "mode": "scenario",
+                "hint": "必须提供 scenario_id/scenario_ids，或 source_sql 直接提取"}
     return _plan_core(scenario_id, fact_id, answers, mapping_service_id,
                       scenario_ids, fact_table, dimension_tables,
-                      decisions=decisions, supplements=supplements)
+                      decisions=decisions, supplements=supplements,
+                      field_scope=field_scope,
+                      described_tables=described_tables,
+                      source_sql=source_sql, service_name=service_name)
 
 
 def scenario_semantic_validate(scenario_id: str = "",
@@ -2773,6 +4000,10 @@ def scenario_semantic_validate(scenario_id: str = "",
             continue
         facts = _scenario_facts(sid)
         checks, part_blocking = _preflight(scenario, facts, mapping_service_id)
+        # WeKnora platform lookup is optional convenience for the agent's
+        # tool prefix. It is not an execution dependency and must not block
+        # semantic extraction: SQL is executed by the agent, not by bodhi.
+        platform = _platform_service_meta(scenario.get("service_name"))
         parsed = ke_semantic_sql.parse_sql(_s(scenario.get("source_sql")))
         analysis = (_analyze(parsed, catalog, fact_table=fact_table,
                              dimension_tables=dimension_tables, scenario_id=sid)
@@ -2785,10 +4016,13 @@ def scenario_semantic_validate(scenario_id: str = "",
             "unsupported": parsed.get("unsupported") or [],
             "tables": analysis.get("tables") or [],
             "binding_actions": checks.get("binding_actions") or [],
-            "service": {"service_id": scenario.get("service_id"),
-                        "service_name": scenario.get("service_name"),
-                        "database_type": scenario.get("database_type"),
-                        "status": scenario.get("service_status")},
+            "service": {
+                "service_name": scenario.get("service_name"),
+                "database_type": scenario.get("database_type"),
+                "status": scenario.get("service_status"),
+            },
+            "mcp_service_name": platform.get("mcp_service_name", ""),
+            "required_sql_tool_prefix": platform.get("required_sql_tool_prefix", ""),
             "facts": facts,
         }
         results.append(item)
@@ -2799,9 +4033,16 @@ def scenario_semantic_validate(scenario_id: str = "",
             blocking.append(entry)
     if len(ids) == 1:
         out = dict(results[0], scenario_ids=ids)
-        out["hint"] = ("静态前置校验通过；**未执行 SQL**。下一步必须用绑定 MCP 服务 "
-                       "run_select(service_id=场景 service_id, sql=source_sql) 实际执行，"
-                       "失败即停；成功后调用 scenario_semantic_plan") if out["ok"] \
+        prefix = _s(out.get("required_sql_tool_prefix"))
+        out["hint"] = ("静态前置校验通过；**未执行 SQL**。下一步用绑定 MCP 服务 "
+                       "%srun_select(sql=source_sql, max_rows=1) 实际执行"
+                       "（不要传 analytics service_id；外部 MCP 使用自身配置），"
+                       "失败即停；成功后调用 scenario_semantic_plan" % prefix
+                       if prefix else
+                       "静态前置校验通过；**未执行 SQL**。下一步用场景绑定的 MCP 工具 "
+                       "run_select(sql=source_sql, max_rows=1) 实际执行"
+                       "（不要传 analytics service_id），失败即停；成功后调用 "
+                       "scenario_semantic_plan") if out["ok"] \
             else "静态前置校验未通过；先修复 blocking 项，不要继续提取语义层"
         return out
     tables, seen = [], set()
@@ -2821,8 +4062,9 @@ def scenario_semantic_validate(scenario_id: str = "",
         "binding_actions": [x for item in results
                             for x in item.get("binding_actions") or []],
         "scenarios": results,
-        "hint": ("静态前置校验通过；**未执行 SQL**。下一步用各场景绑定服务 "
-                 "run_select 实际执行，失败即停；成功后调用一次批量 "
+        "hint": ("静态前置校验通过；**未执行 SQL**。下一步用各场景绑定的 MCP 工具 "
+                 "run_select(sql=source_sql) 实际执行（不要传 analytics service_id），"
+                 "失败即停；成功后调用一次批量 "
                  "scenario_semantic_plan(scenario_ids=[...])") if not blocking
         else "静态前置校验未通过；先修复 blocking 项，不要继续提取语义层",
     }
@@ -2980,6 +4222,17 @@ def _action_sql(action: dict) -> str:
                _lit(data.get("value_domain")),
                "true" if data.get("is_enum") else "false",
                int(data.get("sort_order") or 0)))
+    if kind == "fact_field_disable":
+        return ("UPDATE analytics.fact_field SET status='inactive', updated_at=now() "
+                "WHERE field_id=%s;" % _lit(data.get("field_id")))
+    if kind == "field_mapping_disable":
+        return ("UPDATE analytics.field_mapping SET status='inactive', updated_at=now() "
+                "WHERE semantic_kind='non_metric_field' AND semantic_id=%s;"
+                % _lit(data.get("field_id")))
+    if kind == "enum_mapping_disable":
+        return ("UPDATE analytics.enum_mapping SET status='inactive' "
+                "WHERE semantic_kind='non_metric_field' AND semantic_id=%s;"
+                % _lit(data.get("field_id")))
     if kind == "field_mapping":
         return (
             "INSERT INTO analytics.field_mapping "
@@ -3048,6 +4301,16 @@ def _action_sql(action: dict) -> str:
             "status=EXCLUDED.status;"
             % (_lit(data.get("scenario_id")), _lit(data.get("fact_id")),
                int(data.get("sort_order") or 0), _lit(data.get("note"))))
+    if kind in ("base_metric_synonyms", "derived_metric_synonyms",
+                "fact_field_synonyms"):
+        table, id_col = {
+            "base_metric_synonyms": ("analytics.base_metric", "metric_id"),
+            "derived_metric_synonyms": ("analytics.derived_metric", "metric_id"),
+            "fact_field_synonyms": ("analytics.fact_field", "field_id"),
+        }[kind]
+        return ("UPDATE %s SET synonyms=%s::jsonb, updated_at=now() "
+                "WHERE %s=%s;" % (table, _jsonb(data.get("synonyms") or []),
+                                  id_col, _lit(data.get("id"))))
     return ""
 
 
@@ -3061,7 +4324,14 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
                             fact_table: Any = None,
                             dimension_tables: Any = None,
                             decisions: dict | None = None,
-                            supplements: dict | None = None) -> dict:
+                            supplements: dict | None = None,
+                            field_scope: str = "sql",
+                            described_tables: Any = None,
+                            source_sql: str = "",
+                            service_name: str = "",
+                            save_scenario: bool = False,
+                            scenario_name: str = "",
+                            scenario_intent: str = "") -> dict:
     """确认后写入语义层（唯一写入口）。
 
     预览 `dry_run=true` 只需要有效 plan；真正写库才必须 `confirm=true` + `dry_run=false`。
@@ -3069,17 +4339,24 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
     不接收 agent 提供的 actions；actions 只能由 plan 生成。
     `scenario_ids` 批量时一次事务写全部动作、一个 plan_id；只同步相关服务页。
     `plan_id` 只校验有效写计划；缺中文名/枚举属于 suggestions，不阻止 apply。
+    `source_sql` 模式（无 scenario_id）只写 fact/field/metric/mapping：不写
+    scenario/scenario_fact、不同步场景页；synonyms 动作会触发 fact 页面同步。
     """
     if not _write_enabled():
         return {"ok": False, "error": "analytics_write_disabled",
                 "hint": "设置 BODHI_ANALYTICS_WRITE=1 后才允许写语义层"}
     ids = _scenario_id_list(scenario_id, scenario_ids)
-    if not ids or not _s(plan_id).strip():
+    synthetic = bool(_s(source_sql).strip()) and not ids
+    if (not ids and not synthetic) or not _s(plan_id).strip():
         return {"ok": False, "error": "invalid_argument",
-                "hint": "scenario_id/scenario_ids 与 plan_id 必填；先调用 scenario_semantic_plan"}
+                "hint": "plan_id 必填，且必须提供 scenario_id/scenario_ids 或 source_sql；"
+                        "先调用 scenario_semantic_plan"}
     plan = _plan_core(scenario_id, fact_id, answers, mapping_service_id,
                       ids, fact_table, dimension_tables,
-                      decisions=decisions, supplements=supplements)
+                      decisions=decisions, supplements=supplements,
+                      field_scope=field_scope,
+                      described_tables=described_tables,
+                      source_sql=source_sql, service_name=service_name)
     if not plan.get("ok"):
         return {"ok": False, "error": "plan_blocked",
                 "blocking": plan.get("blocking"),
@@ -3104,11 +4381,29 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
                 "hint": "有效写计划已变化（场景 SQL/事实/字段指标/动作或 apply 参数不同）；"
                         "重新 plan 并用新 plan_id apply"}
     actions = plan.get("actions") or []
+    mode = _s(plan.get("mode")) or ("source_sql" if synthetic else "scenario")
+    supplement_report = {
+        "labels_applied": plan.get("labels_applied") or [],
+        "labels_unapplied": plan.get("labels_unapplied") or [],
+        "aliases_applied": plan.get("aliases_applied") or [],
+        "aliases_unresolved": plan.get("aliases_unresolved") or [],
+    }
     summary = {}
     for action in actions:
         summary[action.get("kind")] = summary.get(action.get("kind"), 0) + 1
     if not actions:
+        hint = "语义层已完整，没有需要写入的动作"
+        if supplement_report["labels_unapplied"]:
+            hint += ("；labels 未写入：%s（labels 只给新对象取主名称；"
+                     "已有对象请用 aliases/synonyms）"
+                     % "、".join(item.get("key", "")
+                                 for item in supplement_report["labels_unapplied"]))
+        if supplement_report["aliases_unresolved"]:
+            hint += ("；aliases 未解析：%s"
+                     % "、".join(item.get("target", "")
+                                 for item in supplement_report["aliases_unresolved"]))
         return {"ok": True, "applied": False, "dry_run": bool(dry_run),
+                "mode": mode,
                 "plan_id": plan.get("plan_id"), "summary": {},
                 "plan_decisions": plan.get("plan_decisions"),
                 "plan_supplements": plan.get("plan_supplements"),
@@ -3116,10 +4411,13 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
                 "rejected_questions": plan.get("rejected_questions"),
                 "decisions_digest": plan.get("decisions_digest"),
                 "supplements_digest": plan.get("supplements_digest"),
-                "hint": "语义层已完整，没有需要写入的动作"}
+                "labels_unapplied": supplement_report["labels_unapplied"],
+                "aliases_unresolved": supplement_report["aliases_unresolved"],
+                "supplement_report": supplement_report,
+                "hint": hint}
     # dry_run 只是预览，不需要用户确认；真正写库才要求 confirm=true。
     if dry_run:
-        return {"ok": True, "applied": False, "dry_run": True,
+        return {"ok": True, "applied": False, "dry_run": True, "mode": mode,
                 "plan_id": plan.get("plan_id"), "summary": summary,
                 "actions": actions,
                 "plan_decisions": plan.get("plan_decisions"),
@@ -3128,15 +4426,16 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
                 "rejected_questions": plan.get("rejected_questions"),
                 "decisions_digest": plan.get("decisions_digest"),
                 "supplements_digest": plan.get("supplements_digest"),
+                "labels_unapplied": supplement_report["labels_unapplied"],
+                "aliases_unresolved": supplement_report["aliases_unresolved"],
+                "supplement_report": supplement_report,
                 "hint": "dry_run 不写库；确认后传 confirm=true、dry_run=false"}
     if not confirm:
-        return {"ok": False, "error": "confirmation_required",
+        return {"ok": False, "error": "confirmation_required", "mode": mode,
                 "plan_id": plan.get("plan_id"),
                 "answers_digest": plan.get("answers_digest"),
+                "supplement_report": supplement_report,
                 "hint": "让用户确认 diff 后传 confirm=true"}
-    if not _s(kb_id).strip():
-        return {"ok": False, "error": "kb_id_required",
-                "hint": "写入后要同步知识页；kb_id 必填"}
     statements = [sql for sql in (_action_sql(a) for a in actions) if sql]
     if len(statements) != len(actions):
         return {"ok": False, "error": "unsupported_action",
@@ -3163,10 +4462,15 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
     if services:
         affected["service"] = services
     try:
+        # kb_id 不再必填：给了就登记本次绑定；省略时按 kb_projection
+        # 自动 fanout 到已关联的 KB（scenario 只同步显式 kb_id）。
         pages_raw = ke_analytics.sync_pages_affected(
-            kb_id, affected, dry_run=False)
+            kb_id, affected, dry_run=False, register=bool(_s(kb_id).strip()))
         pages = {"count": pages_raw.get("count"),
                  "written": pages_raw.get("written"),
+                 "kb_ids": pages_raw.get("kb_ids") or [],
+                 "warnings": pages_raw.get("warnings") or [],
+                 "registered": pages_raw.get("registered") or [],
                  "errors": [r for r in pages_raw.get("results") or []
                             if r.get("ok") is False][:10]}
     except Exception as exc:  # noqa: BLE001
@@ -3175,27 +4479,58 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
         mapping = ke_analytics.mapping_lookup("fact", target_fact, primary_service)
     except Exception as exc:  # noqa: BLE001
         mapping = {"ok": False, "error": str(exc)[:300]}
-    scenario_checks = []
-    for sid in scenario_list:
-        try:
-            scenario_checks.append(ke_analytics.scenario_lookup(scenario_id=sid))
-        except Exception as exc:  # noqa: BLE001
-            scenario_checks.append({"ok": False, "error": str(exc)[:300]})
-    scenario_block = {
-        "ok": bool(scenario_checks) and all(x.get("ok") for x in scenario_checks),
-        "count": sum(int(x.get("count") or 0) for x in scenario_checks),
-        "error": next((x.get("error") for x in scenario_checks if x.get("error")), None),
-    }
-    if len(scenario_list) > 1:
-        scenario_block["scenarios"] = [
-            {"scenario_id": sid, "ok": check.get("ok"),
-             "count": check.get("count"), "error": check.get("error")}
-            for sid, check in zip(scenario_list, scenario_checks)]
+    if synthetic:
+        # source_sql 模式没有场景对象：不做 scenario_lookup，也不写场景页。
+        scenario_checks = []
+        scenario_block = {"ok": True, "count": 0, "skipped": True,
+                          "reason": "source_sql"}
+    else:
+        scenario_checks = []
+        for sid in scenario_list:
+            try:
+                scenario_checks.append(ke_analytics.scenario_lookup(scenario_id=sid))
+            except Exception as exc:  # noqa: BLE001
+                scenario_checks.append({"ok": False, "error": str(exc)[:300]})
+        scenario_block = {
+            "ok": bool(scenario_checks) and all(x.get("ok") for x in scenario_checks),
+            "count": sum(int(x.get("count") or 0) for x in scenario_checks),
+            "error": next((x.get("error") for x in scenario_checks if x.get("error")), None),
+        }
+        if len(scenario_list) > 1:
+            scenario_block["scenarios"] = [
+                {"scenario_id": sid, "ok": check.get("ok"),
+                 "count": check.get("count"), "error": check.get("error")}
+                for sid, check in zip(scenario_list, scenario_checks)]
     after = _plan_core(scenario_id, fact_id, answers, mapping_service_id,
                        ids, fact_table, dimension_tables,
-                       decisions=decisions, supplements=supplements)
+                       decisions=decisions, supplements=supplements,
+                       field_scope=field_scope,
+                       described_tables=described_tables,
+                       source_sql=source_sql, service_name=service_name)
+    scenario_save_result = {}
+    if synthetic and save_scenario:
+        if not _s(kb_id).strip():
+            scenario_save_result = {
+                "ok": False, "error": "kb_id_required",
+                "hint": "source_sql 同时保存场景需要显式 kb_id（场景只进一个 KB）",
+            }
+        else:
+            try:
+                import ke_scenario  # noqa: PLC0415
+                scenario_save_result = ke_scenario.scenario_save(
+                    kb_id=kb_id,
+                    name=_s(scenario_name).strip() or "SQL语义提取场景",
+                    intent=_s(scenario_intent).strip(),
+                    source_sql=source_sql,
+                    service_name=service_name,
+                    fact_id=target_fact,
+                    dry_run=False, confirm=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                scenario_save_result = {"ok": False, "error": "scenario_save_failed",
+                                        "detail": str(exc)[:400]}
     return {
-        "ok": True, "applied": True, "dry_run": False,
+        "ok": True, "applied": True, "dry_run": False, "mode": mode,
         "plan_id": plan.get("plan_id"), "summary": summary,
         "plan_decisions": plan.get("plan_decisions"),
         "plan_supplements": plan.get("plan_supplements"),
@@ -3203,7 +4538,11 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
         "rejected_questions": plan.get("rejected_questions"),
         "decisions_digest": plan.get("decisions_digest"),
         "supplements_digest": plan.get("supplements_digest"),
+        "labels_unapplied": supplement_report["labels_unapplied"],
+        "aliases_unresolved": supplement_report["aliases_unresolved"],
+        "supplement_report": supplement_report,
         "fact_id": target_fact, "scenario_ids": scenario_list,
+        "scenario_save": scenario_save_result,
         "pages": pages,
         "validation": {
             "mapping": {"ok": mapping.get("ok"),
@@ -3214,7 +4553,10 @@ def scenario_semantic_apply(scenario_id: str = "", kb_id: str = "",
             "remaining_actions": len(after.get("actions") or []),
             "converged": not (after.get("actions") or []),
         },
-        "hint": ("已写入并同步页面；请复核 fact/场景页与 mapping_lookup"
+        "hint": (("已写入并同步 fact 页面（source_sql 模式不生成场景页）；"
+                  "请复核 fact 页与 mapping_lookup"
+                  if synthetic else
+                  "已写入并同步页面；请复核 fact/场景页与 mapping_lookup")
                  if (after.get("actions") or []) == [] else
                  "已写入，但重新 plan 仍有待补项；检查 answers 是否完整"),
     }

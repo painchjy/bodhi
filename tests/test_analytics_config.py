@@ -8,7 +8,8 @@
 4. 页面只写语义，物理映射提示走 mapping_lookup / 管理台；
 5. MCP 服务页只投影 active 服务；
 6. Schema v1.5：fact_table.role、mcp_service.service_name 唯一、死字段清理；
-7. Schema v1.6：018 指标度量表达式、可加性范围、事实字段语义角色。
+7. Schema v1.6：018 指标度量表达式、可加性范围、事实字段语义角色；
+8. Schema v1.7：021 fact/dimension ↔ KB 多对多投影（回填 wiki_pages 关系）+ 自动 fanout。
 
 跑法：`python3 tests/test_analytics_config.py`
 """
@@ -32,6 +33,7 @@ MIGRATION_017 = os.path.join(SQL_DIR, "017_scenario_sql_semantics.sql")
 MIGRATION_018 = os.path.join(SQL_DIR, "018_metric_semantics.sql")
 MIGRATION_019 = os.path.join(SQL_DIR, "019_attribution.sql")
 MIGRATION_020 = os.path.join(SQL_DIR, "020_drop_legacy_answers.sql")
+MIGRATION_021 = os.path.join(SQL_DIR, "021_kb_projection.sql")
 INIT_DB = os.path.join(H.REPO, "deploy", "packages", "02-mcp-server", "init-db.sh")
 ADMIN = os.path.join(H.REPO, "tools", "analytics-admin", "server.py")
 DIAG_SCHEMA = os.path.join(H.REPO, "sql", "diag", "001_schema.sql")
@@ -54,6 +56,7 @@ def main() -> int:
     v18_sql = H.read(MIGRATION_018)
     v19_sql = H.read(MIGRATION_019)
     v20_sql = H.read(MIGRATION_020)
+    v21_sql = H.read(MIGRATION_021) if os.path.exists(MIGRATION_021) else ""
     init_db = H.read(INIT_DB)
     semantic_code = H.read(os.path.join(KE_CORE, "ke_semantic.py"))
     semantic_sql_code = H.read(os.path.join(KE_CORE, "ke_semantic_sql.py"))
@@ -74,6 +77,7 @@ def main() -> int:
         "fact_field", "mcp_service", "binding", "field_mapping", "enum_mapping",
         "scenario", "scenario_join", "scenario_filter", "scenario_fact",
         "fact_relation", "derived_metric_operand", "metric_trace",
+        "kb_projection",
     }
     expected_views = {
         "v_fact_dimension_path", "v_metric_catalog", "v_dimension_spec",
@@ -215,6 +219,56 @@ def main() -> int:
         and "source_table, role" in code
         and "source_table, role" in admin_code
     )
+    # Schema v1.7：KB 投影关系（fact/dimension 多对多；scenario 不登记）
+    kb_block = table_block("kb_projection")
+    kb_projection_ok = (
+        "kb_id" in kb_block and "object_type" in kb_block
+        and "object_id" in kb_block and "status" in kb_block
+        and "source" in kb_block
+        and "created_at" in kb_block and "updated_at" in kb_block
+        and "PRIMARY KEY (kb_id, object_type, object_id)" in kb_block
+        and "CHECK (object_type IN ('fact', 'dimension'))" in kb_block
+        and "CHECK (status IN ('active', 'inactive'))" in kb_block
+        and "CHECK (source IN ('manual', 'backfill', 'sync'))" in kb_block
+        and "'scenario'" not in kb_block
+        and "ix_kb_projection_object" in schema
+        and "trg_kb_projection_updated" in schema
+    )
+    kb_migration_ok = all(x in v21_sql for x in (
+        "CREATE TABLE IF NOT EXISTS analytics.kb_projection",
+        "PRIMARY KEY (kb_id, object_type, object_id)",
+        "CREATE OR REPLACE FUNCTION analytics.touch_updated_at()",
+        "to_regclass('wiki_pages')",
+        "ON CONFLICT (kb_id, object_type, object_id) DO NOTHING",
+        "JOIN analytics.fact f ON (''analytics/fact/'' || f.code) = wp.slug",
+        "JOIN analytics.dimension d ON (''analytics/dimension/'' || d.code) = wp.slug",
+        "wp.knowledge_base_id::text",
+        "deleted_at",
+        "GET DIAGNOSTICS",
+    ))
+    kb_api_ok = all(x in code for x in (
+        "def kb_ids_for_object", "def list_kb_objects",
+        "def upsert_kb_projection", "def sync_projection",
+        "def _projection_targets", "def _kb_projection_sql",
+        "def _semantic_edges_for_kb", "def _sync_kb",
+        "analytics.kb_projection",
+        "ON CONFLICT (kb_id, object_type, object_id) DO UPDATE",
+        "scenario_requires_explicit_kb",
+        "no_projection",
+    ))
+    kb_scenario_boundary_ok = (
+        "'scenario'" not in kb_block
+        and 'KB_OBJECT_TYPES = ("fact", "dimension")' in code
+        and 'objects["scenario"] = list_ids("scenario")' in code
+        and "if explicit:" in code
+    )
+    kb_edges_ok = (
+        "ANALYTICS_REL_TYPES" in code
+        and "analytics:factRelation" in code
+        and "_semantic_edges_for_kb" in code
+        and "_delete_analytics_edges" in code
+        and "knowledge_base_id=%s" in code
+    )
     fact = {
         "fact_id": "fact_x", "code": "x", "name": "XFact", "grain": "k",
         "description": "示例事实",
@@ -337,7 +391,7 @@ def main() -> int:
                   and "CONVERT_TZ" in formula_mysql)
 
     checks = {
-        "表 = 21（实际 %d）" % len(tables): tables == expected_tables,
+        "表 = 22（实际 %d）" % len(tables): tables == expected_tables,
         "已删除 dimension_value/dimension_mapping":
             "CREATE TABLE IF NOT EXISTS analytics.dimension_value" not in schema
             and "CREATE TABLE IF NOT EXISTS analytics.dimension_mapping" not in schema,
@@ -394,6 +448,9 @@ def main() -> int:
         "管理台含 dimension_table": '"dimension_table"' in admin_code,
         "管理台含归因三表": all(x in admin_code for x in (
             '"fact_relation"', '"derived_metric_operand"', '"metric_trace"')),
+        "管理台含 KB 投影关系": all(x in admin_code for x in (
+            '"kb_projection"', "/api/kb-projection",
+            "upsert_kb_projection", "list_kb_objects")),
         "fact_table 组成": "CREATE TABLE IF NOT EXISTS analytics.fact_table" in schema
                            and "fact_table" in fact_table_sql,
         "事实字段不映射维表": "DELETE FROM analytics.field_mapping" in fact_table_sql
@@ -453,6 +510,16 @@ def main() -> int:
             and "020_drop_legacy_answers.sql" in init_db
             and init_db.index("019_attribution.sql")
             < init_db.index("020_drop_legacy_answers.sql"),
+        "021 KB 投影关系表（仅 fact/dimension）": kb_projection_ok,
+        "021 幂等回填 wiki_pages 关系": kb_migration_ok,
+        "021 在 020 后执行（init-db 顺序）":
+            os.path.exists(MIGRATION_021)
+            and "021_kb_projection.sql" in init_db
+            and init_db.index("020_drop_legacy_answers.sql")
+            < init_db.index("021_kb_projection.sql"),
+        "ke_analytics KB 投影 API + fanout": kb_api_ok,
+        "scenario 不进入多 KB 自动投影": kb_scenario_boundary_ok,
+        "图边按 KB 过滤（含 factRelation 清理）": kb_edges_ok,
         "v1.5 写库 SQL 不含死字段": write_v15_ok,
         "v1.5 role 归一助手": role_helper_ok,
         "v1.5 代码只读 role（不含 is_primary）": code_v15_ok,

@@ -376,10 +376,13 @@ def _denied_function(sql: str, policy: Policy) -> str:
 
 
 def _active_service(service_id: str = "") -> dict:
+    """Return the service bound to **this MCP endpoint**.
+
+    Callers select a service by choosing the WeKnora-registered MCP tool
+    name/prefix; the endpoint itself owns the JDBC config. ``service_id`` is
+    accepted only for backward compatibility and is deliberately ignored.
+    """
     config = jdbc.load_config()
-    requested = str(service_id or "").strip()
-    if requested and requested != config.service_id:
-        raise ValueError("没有可用的 DSDF MCP 服务：%s" % requested)
     return config.service()
 
 
@@ -1364,7 +1367,7 @@ TOOLS = [
     {"name": "list_tables",
      "description": _list_tables_tool_description(),
      "inputSchema": {"type": "object", "properties": {
-         "service_id": {"type": "string"}, "keyword": {"type": "string"},
+         "keyword": {"type": "string"},
          "limit": {"type": "integer", "description": "本页最大返回条数；0/省略=500，最大 2000"},
          "offset": {"type": "integer", "description": "分页偏移，默认 0"},
          "ticket": {"type": "string"},
@@ -1373,14 +1376,14 @@ TOOLS = [
      "description": _describe_table_tool_description(),
      "inputSchema": {"type": "object", "properties": {
          "table": {"type": "string"}, "schema": {"type": "string"},
-         "service_id": {"type": "string"}, "ticket": {"type": "string"},
+         "ticket": {"type": "string"},
          **_context_tool_properties()},
          "required": ["table"]}},
     {"name": "run_select",
      "description": "在当前策略允许的表/视图上执行单条只读 SELECT/CTE；禁止 DML/DDL，最多返回 max_rows 行。携带 ticket 时按 ticket 的动态策略执行。授权上下文（api_key/tenant_id/user_id/session_id/agent_id）由智能体平台按每次调用注入。",
      "inputSchema": {"type": "object", "properties": {
          "sql": {"type": "string"}, "max_rows": {"type": "integer"},
-         "service_id": {"type": "string"}, "ticket": {"type": "string"},
+         "ticket": {"type": "string"},
          **_context_tool_properties()},
          "required": ["sql"]}},
     {"name": "request_scope_ticket",

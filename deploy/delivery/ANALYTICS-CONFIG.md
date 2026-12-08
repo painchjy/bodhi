@@ -62,7 +62,7 @@ sql/analytics/020_drop_legacy_answers.sql
 再执行 `020_drop_legacy_answers.sql` 清理旧场景 `sql_semantics.answers`；
 否则在未迁移的旧库上，新版 `002` seed 会先于 `016` 引用不存在的 `role` 列而失败，
 `015` 也会先于 `017` 引用不存在的 `sql_semantics` 列。
-初始化后应有：21 张配置表 + 10 个视图；`dimension_table` 至少 4 行（两个工具分类维度 × 2 个来源表）。
+初始化后应有：22 张配置表 + 10 个视图；`dimension_table` 至少 4 行（两个工具分类维度 × 2 个来源表）；`kb_projection` 记录 fact/dimension ↔ KB 的多对多关系。
 
 ## 3. 服务启动
 

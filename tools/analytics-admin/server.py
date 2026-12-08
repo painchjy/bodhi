@@ -2,7 +2,7 @@
 
 边界
 ----
-* 仅管理 PostgreSQL `analytics` schema 的 18 张配置表（白名单）；
+* 仅管理 PostgreSQL `analytics` schema 的 22 张配置表（白名单，含 KB 投影关系）；
 * 不暴露给智能体；默认只监听 127.0.0.1；
 * 映射/枚举/join/filter 在这里可视化编辑，不生成 wiki 页；
 * 「同步页面」调用 `ke_analytics.sync_pages`，只投影 Fact / Dimension / Scenario；
@@ -43,6 +43,7 @@ TABLES = (
     "mcp_service", "binding", "field_mapping", "enum_mapping",
     "scenario", "scenario_join", "scenario_filter", "scenario_fact",
     "fact_relation", "derived_metric_operand", "metric_trace",
+    "kb_projection",
 )
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 TOKEN = ke_db.env_value("BODHI_ANALYTICS_ADMIN_TOKEN", "").strip()
@@ -376,6 +377,25 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path == "/api/mapping-interface/validate":
                 kb_id = str(params.get("kb_id", [""])[0])
                 self._send(200, mapping_interface(kb_id))
+            elif parsed.path == "/api/kb-projection":
+                kb_id = str(params.get("kb_id", [""])[0]).strip()
+                object_type = str(params.get("object_type", [""])[0]).strip()
+                object_id = str(params.get("object_id", [""])[0]).strip()
+                if object_type and object_id:
+                    self._send(200, {
+                        "ok": True, "object_type": object_type,
+                        "object_id": object_id,
+                        "kb_ids": ke_analytics.kb_ids_for_object(
+                            object_type, object_id),
+                    })
+                elif kb_id:
+                    self._send(200, dict(
+                        ke_analytics.list_kb_objects(kb_id), ok=True))
+                else:
+                    self._send(200, {
+                        "ok": True, "rows": _rows("kb_projection", 1000),
+                        "hint": "给 kb_id 按库查，或给 object_type+object_id 按对象查",
+                    })
             elif parsed.path == "/api/sync":
                 self._send(200, {"ok": True, "note": "同步请用 POST"})
             else:
@@ -400,13 +420,23 @@ class Handler(BaseHTTPRequestHandler):
                 table = str(body.get("table") or "")
                 out = _delete(table, body.get("values") or {})
                 self._send(200, dict(out, ok=True))
+            elif parsed.path == "/api/kb-projection":
+                out = ke_analytics.upsert_kb_projection(
+                    str(body.get("object_type") or ""),
+                    str(body.get("object_id") or ""),
+                    body.get("kb_ids") or body.get("kb_id") or [],
+                    status=str(body.get("status") or "active"),
+                    source=str(body.get("source") or "manual"),
+                    dry_run=bool(body.get("dry_run", True)))
+                self._send(200, out)
             elif parsed.path == "/api/sync":
                 kb_id = str(body.get("kb_id") or "")
                 kind = str(body.get("kind") or "all")
                 ids = body.get("ids") or None
                 dry_run = bool(body.get("dry_run", True))
-                out = ke_analytics.sync_pages(kb_id, kind=kind, ids=ids,
-                                              dry_run=dry_run)
+                # 空 kb_id 走自动 fanout；显式 kb_id 仍兼容旧的单库同步。
+                fn = ke_analytics.sync_pages if kb_id else ke_analytics.sync_projection
+                out = fn(kb_id, kind=kind, ids=ids, dry_run=dry_run)
                 self._send(200, dict(out, ok=True))
             else:
                 self._error(404, "not found")

@@ -114,23 +114,29 @@ TOOL_SCHEMAS = [
         },
         {
             "name": "scenario_save",
-            "description": ("标准取数场景**最小保存契约**：按 name/intent/source_sql 与现有场景比对"
-                            "（SQL 指纹 + 名称/意图分数），返回 create/update/ambiguous；"
-                            "ambiguous 必须传 scenario_id 或让用户确认。写库前必须用场景绑定的"
-                            "只读 MCP 服务执行 `run_select` 校验 SQL，失败即停（fail closed）。"
-                            "缺事实/事实表/binding/scenario_fact 时自动补齐（只补最小依赖）；"
-                            "只同步 canonical 场景/事实/服务页，SQL 必须出现在场景页正文。"
+            "description": ("标准取数场景**最小保存契约**（本地校验，**不执行 SQL**）：按 name/intent/source_sql "
+                            "与现有场景比对（SQL 指纹 + 名称/意图分数），返回 create/update/ambiguous；"
+                            "ambiguous 必须传 scenario_id 或让用户确认。只做 SQL 语法与本地配置校验，"
+                            "回执 sql_syntax_ok / sql_executed=false / requires_run_select=true / sql_hash；"
+                            "**不调用外部 run_select**，不依赖 platform_service_id/name/service_url，"
+                            "也不需要外部 service_id；SQL 可执行性由 agent 用场景绑定服务的 run_select 实际执行，"
+                            "失败即停。可选 sql_execution 只作执行回执审计并按 sql_hash 匹配（不执行、不据此放行）。"
+                            "缺事实/事实表/binding/scenario_fact 时自动补齐（只补最小依赖；未给服务则跳过 "
+                            "binding/服务页并给 warning）；只同步 canonical 场景/事实/服务页，SQL 必须出现在场景页正文。"
                             "旧页不删除，只在 cleanup.legacy_slugs 回报，硬删用 audit_purge(slugs=...)。"
                             "dry_run 默认 true；写库要 dry_run=false + confirm=true。"),
             "inputSchema": {"type": "object", "properties": {
                 "kb_id": {"type": "string", "description": "目标知识库 UUID"},
                 "name": {"type": "string", "description": "场景名称（update 时用于相似度）"},
                 "intent": {"type": "string", "description": "场景目的/意图（可为空）"},
-                "source_sql": {"type": "string", "description": "单条只读 SELECT/WITH"},
+                "source_sql": {"type": "string",
+                               "description": "单条只读 SELECT/WITH（只做本地语法校验，不执行）"},
                 "service_name": {"type": "string",
-                                 "description": "analytics.mcp_service.service_name（与平台服务同名）"},
+                                 "description": ("可选：analytics.mcp_service.service_name；不传则跳过 "
+                                                 "binding/服务页（不要求平台服务）")},
                 "service_id": {"type": "string",
-                               "description": "analytics.mcp_service.service_id（二选一）"},
+                               "description": ("可选：analytics.mcp_service.service_id（二选一）；"
+                                               "不是 run_select 的外部服务 ID")},
                 "fact_table": {"type": ["string", "object", "array"],
                                "description": ("可选事实表：'schema.table' 或 "
                                                "{schema,table,table_id,role,grain_keys}（可列表）；"
@@ -141,13 +147,16 @@ TOOL_SCHEMAS = [
                 "scenario_id": {"type": "string",
                                 "description": "可选：显式目标场景 ID（ambiguous 时必须）"},
                 "description": {"type": "string", "description": "可选：场景说明"},
+                "sql_execution": {"type": "object",
+                                  "description": ("可选：agent 已执行的 run_select 回执 "
+                                                  "{ok,sql_hash,service_id,row_count,columns,truncated,...}；"
+                                                  "只审计并按 sql_hash 与 source_sql 匹配，本工具不执行；"
+                                                  "hash 不一致按未执行处理，不阻断保存")},
                 "dry_run": {"type": "boolean",
-                            "description": "默认 true：只校验 + 预览，不写库"},
+                            "description": "默认 true：只做本地校验 + 预览，不写库"},
                 "confirm": {"type": "boolean",
                             "description": "写库必须 true：用户已确认预览"},
-                "max_rows": {"type": "integer", "description": "run_select 校验行数上限，默认 20"},
                 "session_no": {"type": "string", "description": "可选：会话编号（库范围校验用）"},
-                "timeout": {"type": "number", "description": "run_select 超时秒数，默认 30"},
             }, "required": ["kb_id", "name", "source_sql"],
                "additionalProperties": False},
         },
@@ -155,8 +164,8 @@ TOOL_SCHEMAS = [
             "name": "scenario_semantic_validate",
             "description": ("标准取数场景 → 语义层的**只读前置校验**：场景 active、绑定的 MCP 服务 active、"
                             "SQL 可解析。**不执行 SQL**（返回 sql_executed=false/requires_run_select=true）；"
-                            "必须再用绑定的只读 MCP 服务 run_select 实际执行（service_id 用场景绑定值），"
-                            "失败即停。"
+                            "必须由 agent 用 WeKnora 注册的 MCP 工具名实际调用 run_select(sql=...)，"
+                            "不传 analytics service_id；失败即停。"
                             "缺失 binding 不再阻断：返回 `binding_actions[].action=create`，"
                             "由 plan/apply 补齐。`scenario_id` 单场景与 `scenario_ids` 批量二选一；"
                             "`fact_table` / `dimension_tables` 可覆盖表角色。"),
@@ -189,6 +198,10 @@ TOOL_SCHEMAS = [
                             "合并分析、只出一个 plan_id、一次 apply。返回 plan_decisions/plan_supplements/"
                             "plan_inputs、decisions_digest/supplements_digest；plan_id 是有效写计划指纹，"
                             "不是输入哈希。旧场景 sql_semantics.answers 不再读取。"
+                            "field_scope=fact_table 时 described_tables 必填（describe_table 原始结果），"
+                            "无 comment 字段只生成非阻断 field_comment question；"
+                            "SELECT 中 sum/avg/min/max 的参数列（含派生表达式聚合）首次判定 measure；"
+                            "已有 descriptive 字段需 fact_field_role decisions 确认；"
                             "本工具不写库、不执行 SQL。"),
             "inputSchema": {"type": "object", "properties": {
                 "scenario_id": {"type": "string", "description": "标准取数场景 ID（单场景）"},
@@ -208,8 +221,14 @@ TOOL_SCHEMAS = [
                                               "只能选 questions[].options；不接受 actions。")},
                 "supplements": {"type": "object",
                                 "description": ("可选语义补充（不是 question 回答）："
-                                                "labels/enums/metrics/fields/by_scenario；"
+                                                "labels/enums/metrics/fields/by_scenario/aliases；"
+                                                "labels 只放主名称字符串；已有对象同义词用 aliases/synonyms；"
                                                 "优先 field_comments/metadata，缺中文名/枚举不阻断。")},
+                "source_sql": {"type": "string",
+                                "description": ("无场景直接提取模式：用户已成功执行的单条 SELECT；"
+                                                "与 scenario_id/scenario_ids 二选一；不写场景/场景页。")},
+                "service_name": {"type": "string",
+                                  "description": "source_sql 模式可选：WeKnora 注册的 MCP 服务名（仅用于本地映射，不是外部工具参数）"},
                 "mapping_service_id": {"type": "string",
                                        "description": "可选：必须与场景绑定服务一致"},
                 "fact_table": {
@@ -221,7 +240,19 @@ TOOL_SCHEMAS = [
                     "type": ["string", "array", "object"],
                     "description": ("维度表角色覆盖：schema.table 或 [{schema,table,role}]；"
                                     "不传则按 SQL JOIN 与已登记表推断")},
-            }, "anyOf": [{"required": ["scenario_id"]}, {"required": ["scenario_ids"]}],
+                "field_scope": {
+                    "type": "string", "enum": ["sql", "fact_table"],
+                    "description": ("字段范围。sql=仅场景 SQL 使用字段（默认）；"
+                                    "fact_table=用场景绑定 MCP 的 describe_table 返回列扩展事实字段，"
+                                    "仅补有 comment 的列，且不自动增删改已有 fact_field。")},
+                "described_tables": {
+                    "type": "array",
+                    "description": ("field_scope=fact_table 时必填：场景绑定 MCP 的 describe_table 结果；"
+                                    "每项 {schema,table,columns:[{name,data_type,comment,is_nullable}]}。"
+                                    "comment 为空且用户未提供 field_comments 时不新增 fact_field。"),
+                    "items": {"type": "object"}},
+            }, "anyOf": [{"required": ["scenario_id"]}, {"required": ["scenario_ids"]},
+                         {"required": ["source_sql"]}],
                "additionalProperties": False},
         },
         {
@@ -233,7 +264,7 @@ TOOL_SCHEMAS = [
                             "可用 SQL alias/物理值兜底，不拒绝写入。"
                             "`dry_run=true` 只预览、不需要 confirm；真正写库才要求 confirm=true,dry_run=false。"
                             "`scenario_ids` 批量时一次事务写全部动作、用同一个 plan_id。"
-                            "decisions/supplements 应与 plan 相同（可直接回传 plan_decisions/plan_supplements）；"
+                            "decisions/supplements/field_scope/described_tables 应与 plan 相同；"
                             "不接受 agent 提供的 actions。"
                             "事实字段只映射 fact_table 登记的事实表；维表交给 Dimension；"
                             "写入后返回 mapping_lookup 与 scenario_lookup 的复核结果。"),
@@ -242,7 +273,10 @@ TOOL_SCHEMAS = [
                 "scenario_ids": {
                     "type": "array", "items": {"type": "string"},
                     "description": "批量场景 ID；与 scenario_id 二选一，批量时一次 plan/apply"},
-                "kb_id": {"type": "string", "description": "同步知识页的目标库 UUID"},
+                "kb_id": {"type": "string",
+                          "description": ("可选：本次提取绑定/登记的知识库 UUID；省略时按 "
+                                          "analytics.kb_projection 自动 fanout 到已关联 KB；"
+                                          "scenario 只同步显式 kb_id，不进入多 KB 自动投影")},
                 "fact_id": {"type": "string", "description": "可选：目标事实 ID"},
                 "answers": {"type": "object",
                             "description": "兼容入口（deprecated，等价 supplements）；不要传 tables"},
@@ -269,8 +303,26 @@ TOOL_SCHEMAS = [
                     "type": ["string", "array", "object"],
                     "description": ("维度表角色覆盖：schema.table 或 [{schema,table,role}]；"
                                     "不传则按 SQL JOIN 与已登记表推断")},
+                "field_scope": {
+                    "type": "string", "enum": ["sql", "fact_table"],
+                    "description": "与 plan 相同；apply 会按同一字段范围重算，保证 plan_id 一致"},
+                "described_tables": {
+                    "type": "array",
+                    "description": "与 plan 相同的 describe_table 结果；不改则计划指纹会变化",
+                    "items": {"type": "object"}},
+                "source_sql": {"type": "string",
+                                "description": "与 plan 相同的无场景直接提取 SQL；不写 scenario/scenario_fact"},
+                "service_name": {"type": "string",
+                                  "description": "与 plan 相同的本地 MCP 服务名（不是外部工具参数）"},
+                "save_scenario": {"type": "boolean",
+                                  "description": "source_sql 模式可选：语义写入后同时保存场景；需要 kb_id"},
+                "scenario_name": {"type": "string",
+                                  "description": "source_sql 同时保存场景时的场景名称"},
+                "scenario_intent": {"type": "string",
+                                     "description": "source_sql 同时保存场景时的意图说明"},
             }, "required": ["plan_id"],
-               "anyOf": [{"required": ["scenario_id"]}, {"required": ["scenario_ids"]}],
+               "anyOf": [{"required": ["scenario_id"]}, {"required": ["scenario_ids"]},
+                         {"required": ["source_sql"]}],
                "additionalProperties": False},
         },
         {

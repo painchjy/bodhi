@@ -11,6 +11,15 @@
 * **清理**只回报 `cleanup.legacy_slugs`；硬删交给既有 `audit_purge(slugs=...)`，
   本模块不新增清理工具。
 
+SQL 校验边界（2026-12-08 决策）
+-------------------------------
+本模块**只做 SQL 语法与本地配置校验**：不调用、也不要求外部只读 MCP 的 `run_select`，
+不解析 `platform_service_id` / `platform_service_name` / `service_url`，不需要外部
+`service_id`。SQL 是否可执行由 **agent** 用场景绑定 MCP 的 `run_select` 实际执行；
+本模块只回执 `sql_syntax_ok` / `sql_executed=false` / `requires_run_select=true` /
+`sql_hash`。调用方可选传 `sql_execution`（agent 的执行回执），**仅用于审计与
+`sql_hash` 匹配**，本模块既不回放也不据此放松校验。
+
 `fact_table` 主表口径
 ----------------------
 历史库用 `is_primary boolean`，新库用 `role text`（primary/secondary/detail）。
@@ -32,7 +41,6 @@ if HERE not in sys.path:
 
 import ke_analytics  # noqa: E402
 import ke_db  # noqa: E402
-import ke_ext_client  # noqa: E402
 
 SCENARIO_PAGE_PREFIX = "analytics/scenario/"
 SCENARIO_PAGE_TYPE = "analytics:StandardQueryScenario"
@@ -220,7 +228,7 @@ def _fact_table_upsert_sql(data: dict, columns: dict | None = None) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 服务解析 / SQL 校验
+# 本地配置校验：服务解析（不调用任何外部 MCP）
 # ---------------------------------------------------------------------------
 def _analytics_service_rows(name: str = "", service_id: str = "") -> list[dict]:
     where = ("service_id=%s" % _q(service_id)) if service_id \
@@ -230,21 +238,39 @@ def _analytics_service_rows(name: str = "", service_id: str = "") -> list[dict]:
         " WHERE %s AND status='active' ORDER BY service_id LIMIT 3" % where)
 
 
-def resolve_service(service_name: str = "", service_id: str = "") -> dict:
-    """解析 analytics 服务 + 平台 MCP 服务；找不到/多个/停用 ⇒ fail closed。
+def resolve_service(service_name: str = "", service_id: str = "", *,
+                    allow_missing: bool = False, with_platform: bool = True) -> dict:
+    """解析 analytics 本地服务；平台 MCP 服务只是可选只读信息，**不再阻断保存**。
 
-    `service_name` 可匹配 `analytics.mcp_service.service_name`，也可匹配平台
-    `mcp_services.name`（再反查同名 analytics 服务）；`service_id` 只认 analytics 主键。
+    - `service_name` 可匹配 `analytics.mcp_service.service_name`，也可匹配平台
+      `mcp_services.name`（再反查同名 analytics 服务）；`service_id` 只认 analytics 主键；
+    - `allow_missing=True` 时"没给服务"不算错误（场景仍可保存，只是跳过 binding/服务页）；
+      显式给了但本地配置查不到仍 fail closed（配置错误不该静默写库）；
+    - `with_platform=False` 完全不读平台 `mcp_services`（scenario_save 用这个口径：
+      不依赖 platform_service_id / platform_service_name / service_url）。
     """
     name, sid = _s(service_name).strip(), _s(service_id).strip()
     if not name and not sid:
-        return {"ok": False, "error": "service_required",
-                "hint": "service_name 或 service_id 必须给一个（analytics.mcp_service）"}
+        if not allow_missing:
+            return {"ok": False, "error": "service_required",
+                    "hint": "service_name 或 service_id 必须给一个（analytics.mcp_service）"}
+        return {"ok": True, "service": {}, "platform": {}, "optional": True,
+                "warnings": ["service_not_provided: 未提供 service_name/service_id，"
+                             "跳过 binding 与服务页；场景仍可保存"]}
     rows = _analytics_service_rows(service_id=sid) if sid else _analytics_service_rows(name=name)
+    if not rows and name:
+        # WeKnora display names may normalize underscores (`dsdf_mcp` ↔
+        # `dsdfmcp`). Only normalized exact matching is allowed here.
+        normalized = re.sub(r"[^a-z0-9]", "", name.lower())
+        rows = ke_db.psql_csv(
+            "SELECT service_id, service_name, database_type, status "
+            "  FROM analytics.mcp_service "
+            " WHERE status='active' AND lower(replace(service_name, '_', ''))=%s "
+            " ORDER BY service_id LIMIT 3" % _q(normalized))
     if not rows:
         return {"ok": False, "error": "service_not_found",
                 "service_name": name, "service_id": sid,
-                "hint": "analytics.mcp_service 没有匹配的 active 服务；先登记服务再保存场景"}
+                "hint": "analytics.mcp_service 没有匹配的 active 服务；先登记服务或省略服务参数"}
     if len(rows) > 1:
         return {"ok": False, "error": "service_ambiguous",
                 "service_name": name, "service_id": sid,
@@ -252,49 +278,221 @@ def resolve_service(service_name: str = "", service_id: str = "") -> dict:
                                 "service_name": r.get("service_name")} for r in rows],
                 "hint": "同名服务多个；请改用 service_id"}
     svc = dict(rows[0])
-    platform = ke_db.psql_csv(
-        "SELECT id, name, url, enabled FROM mcp_services "
-        " WHERE deleted_at IS NULL AND name=%s ORDER BY created_at DESC LIMIT 1"
-        % _q(svc.get("service_name")))
-    if not platform:
-        return {"ok": False, "error": "platform_service_not_found", "service": svc,
-                "hint": ("平台 mcp_services 没有与 analytics 服务同名的行："
-                         "无法调用 run_select；请先登记平台 MCP 服务")}
-    row = dict(platform[0])
-    if not _as_bool(row.get("enabled"), True):
-        return {"ok": False, "error": "platform_service_disabled",
-                "service": svc, "platform": {"id": row.get("id"), "name": row.get("name")},
-                "hint": "平台 MCP 服务未启用；不会跳过 SQL 校验"}
-    svc["platform_service_id"] = _s(row.get("id"))
-    svc["platform_service_name"] = _s(row.get("name"))
-    return {"ok": True, "service": svc, "platform": row}
+    warnings: list[str] = []
+    platform: dict = {}
+    if with_platform:
+        try:
+            rows = ke_db.psql_csv(
+                "SELECT id, name, url, enabled FROM mcp_services "
+                " WHERE deleted_at IS NULL AND name=%s ORDER BY created_at DESC LIMIT 1"
+                % _q(svc.get("service_name")))
+        except Exception as exc:  # noqa: BLE001  离线/平台库不可用：只记 warning
+            rows = []
+            warnings.append("platform_service_lookup_failed: %s" % str(exc)[:200])
+        if rows:
+            row = dict(rows[0])
+            platform = {"id": _s(row.get("id")), "name": _s(row.get("name")),
+                        "url": _s(row.get("url")),
+                        "enabled": _as_bool(row.get("enabled"), True)}
+            svc["platform_service_id"] = platform["id"]
+            svc["platform_service_name"] = platform["name"]
+            if not platform["enabled"]:
+                warnings.append("platform_service_disabled: 平台 MCP 服务未启用；"
+                                "本工具不执行 SQL，不阻断保存")
+        else:
+            warnings.append("platform_service_not_found: 平台 mcp_services 没有同名行；"
+                            "本工具不执行 SQL，不阻断保存")
+    return {"ok": True, "service": svc, "platform": platform,
+            "optional": False, "warnings": warnings}
 
 
-def verify_sql(service: dict, source_sql: str, max_rows: int = 20,
-               timeout: float = 30.0) -> dict:
-    """调外部只读 `run_select`，只回执不回数据；失败也返回 receipt（调用方 fail closed）。"""
-    svc = dict(service or {})
-    data = ke_ext_client.call(
-        "run_select",
-        {"sql": _s(source_sql), "max_rows": max(1, min(int(max_rows or 20), 200)),
-         "service_id": _s(svc.get("service_id"))},
-        service=_s(svc.get("platform_service_name") or svc.get("service_name")),
-        timeout=timeout)
-    receipt = {
-        "ok": bool(data.get("ok")), "tool": "run_select",
-        "service_name": svc.get("service_name"),
-        "service_id": svc.get("service_id"),
-        "platform_service_name": svc.get("platform_service_name"),
-        "service_url": data.get("_service_url") or "",
-        "row_count": data.get("row_count"),
-        "columns": data.get("columns") or [],
-        "truncated": data.get("truncated"),
-        "error": data.get("error") or "",
-        "hint": data.get("hint") or "",
+# ---------------------------------------------------------------------------
+# SQL 语法（本地静态）：不连库、不执行；执行交给 agent
+# ---------------------------------------------------------------------------
+SQL_READONLY_PREFIXES = ("select", "with")
+SQL_FORBIDDEN_PREFIXES = (
+    "insert", "update", "delete", "merge", "create", "alter", "drop", "truncate",
+    "grant", "revoke", "copy", "call", "execute", "vacuum", "analyze", "set",
+    "begin", "commit", "rollback", "savepoint", "lock", "do", "refresh", "comment")
+_DML_DDL_PATTERN = re.compile(
+    r"\b(?:insert\s+into|update\s+\S+\s+set|delete\s+from|merge\s+into"
+    r"|create\s+(?:table|view|index|schema|function)|drop\s+(?:table|view|index|schema)"
+    r"|alter\s+table|truncate\s+table|grant\s+\S+\s+on|revoke\s+\S+\s+on"
+    r"|for\s+update)\b", re.I)
+
+
+def mask_sql(sql: Any) -> tuple[str, list[str]]:
+    """把字符串字面量/注释替换成等长空格（保留换行），顺带报告未闭合错误。
+
+    语法检查只看 mask 后的文本：字面量里出现 `;`、`delete from` 不算语法错误。
+    """
+    text = _s(sql)
+    out: list[str] = []
+    errors: list[str] = []
+    i, quote = 0, ""
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            out.append("\n" if ch == "\n" else " ")
+            if ch == quote:
+                if i + 1 < len(text) and text[i + 1] == quote:   # SQL 双写转义
+                    out.append(" ")
+                    i += 2
+                    continue
+                quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(" ")
+            i += 1
+            continue
+        if text.startswith("--", i):
+            j = text.find("\n", i)
+            j = len(text) if j < 0 else j
+            out.append(" " * (j - i))
+            i = j
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            if j < 0:
+                errors.append("unterminated_comment")
+                out.append(" " * (len(text) - i))
+                i = len(text)
+                continue
+            out.append(" " * (j + 2 - i))
+            i = j + 2
+            continue
+        out.append(ch)
+        i += 1
+    if quote:
+        errors.append("unterminated_string")
+    return "".join(out), errors
+
+
+def validate_sql_syntax(source_sql: Any) -> dict:
+    """单条只读 SELECT/WITH 的**本地静态**语法检查（不连库、不执行）。"""
+    text = _s(source_sql).strip()
+    if not text:
+        return {"ok": False, "sql_syntax_ok": False, "sql_executed": False,
+                "requires_run_select": True, "sql_hash": sql_fingerprint(""),
+                "statement": "", "errors": ["empty_sql"], "warnings": [],
+                "tables": [], "tables_resolved": 0}
+    body = re.sub(r"(?:\s*;)+\s*$", "", text).strip()
+    masked, mask_errors = mask_sql(body)
+    errors: list[str] = list(mask_errors)
+    warnings: list[str] = []
+    semi = masked.find(";")
+    if semi >= 0:
+        if masked[semi + 1:].strip():
+            errors.append("multiple_statements")
+        else:
+            masked = masked[:semi]          # 单条语句末尾的 `;`（后面只剩注释空白）
+    stripped = masked.strip()
+    head = re.match(r"[a-z_]+", stripped, re.I)
+    keyword = head.group(0).lower() if head else ""
+    if not keyword:
+        errors.append("empty_statement")
+    elif keyword in SQL_FORBIDDEN_PREFIXES:
+        errors.append("statement_not_allowed:%s" % keyword)
+    elif keyword not in SQL_READONLY_PREFIXES:
+        errors.append("unsupported_statement:%s" % keyword)
+    elif keyword == "with" and not re.search(r"\bselect\b", stripped, re.I):
+        errors.append("missing_select")
+    if _DML_DDL_PATTERN.search(masked):
+        errors.append("dml_ddl_not_allowed")
+    depth = 0
+    for ch in masked:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                break
+    if depth != 0:
+        errors.append("unbalanced_parentheses")
+    tables: list[dict] = []
+    try:
+        import ke_semantic_sql  # noqa: PLC0415
+        parsed = ke_semantic_sql.parse_sql(body)
+    except Exception as exc:  # noqa: BLE001  扫描器失败不阻断语法回执
+        parsed = {}
+        warnings.append("sql_parse_failed: %s" % str(exc)[:200])
+    else:
+        tables = [{"source_schema": _s(t.get("schema")),
+                   "source_table": _s(t.get("table")),
+                   "keyword": _s(t.get("keyword"))}
+                  for t in parsed.get("tables") or []]
+        if not parsed.get("ok"):
+            warnings.append("sql_parse_unsupported: %s"
+                            % ",".join(_s(x) for x in parsed.get("unsupported") or []))
+    result = {
+        "ok": not errors, "sql_syntax_ok": not errors,
+        "sql_hash": sql_fingerprint(body),
+        "sql_executed": False, "requires_run_select": True,
+        "statement": keyword, "errors": errors, "warnings": warnings,
+        "tables": tables,
+        "tables_resolved": len([t for t in tables if t.get("source_table")]),
     }
-    if not receipt["ok"]:
-        receipt["detail"] = data.get("detail") or data.get("tried") or ""
-    return receipt
+    if errors:
+        result["hint"] = ("scenario_save 只做本地语法/配置校验：先修正 SQL 再保存；"
+                          "可执行性由 agent 用场景绑定服务的只读查询工具实际执行确认")
+    return result
+
+
+def sql_execution_receipt(value: Any, sql_hash: str = "") -> dict:
+    """归一 agent 提供的执行回执：**只审计 + 比对 sql_hash**，本模块不执行。
+
+    入参可为 dict 或 JSON 字符串；无法识别时返回 `{"invalid": True}`。
+    `hash_match`：`None`=回执没给 sql_hash（无法对齐），`False`=与当前 SQL 不一致。
+    """
+    raw: Any = value
+    if isinstance(raw, str) and raw.strip():
+        try:
+            raw = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            return {"invalid": True, "raw": _s(value)[:200]}
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    hash_value = _s(raw.get("sql_hash") or raw.get("sqlHash") or raw.get("hash")).strip()
+    match = None if not hash_value else (hash_value == _s(sql_hash))
+    return {
+        "source": _s(raw.get("source") or "agent"),
+        "tool": _s(raw.get("tool") or "run_select"),
+        "ok": _as_bool(raw.get("ok"), False),
+        "sql_hash": hash_value or _s(sql_hash),
+        "hash_match": match,
+        "service_name": _s(raw.get("service_name") or raw.get("service")),
+        "service_id": _s(raw.get("service_id")),
+        "row_count": raw.get("row_count"),
+        "columns": raw.get("columns") or [],
+        "truncated": raw.get("truncated"),
+        "executed_at": _s(raw.get("executed_at") or raw.get("at")),
+        "error": _s(raw.get("error")),
+        "verified_by_tool": False,
+    }
+
+
+def _sql_execution_state(value: Any, sql_hash: str) -> tuple[dict, bool, bool, list[str]]:
+    """→ `(receipt, sql_executed, requires_run_select, warnings)`；只读回执，不做执行。"""
+    receipt = sql_execution_receipt(value, sql_hash)
+    warnings: list[str] = []
+    if not receipt:
+        return {}, False, True, warnings
+    if receipt.get("invalid"):
+        warnings.append("sql_execution_invalid: sql_execution 不是对象/JSON，忽略（仅审计）")
+        return {}, False, True, warnings
+    executed = bool(receipt.get("ok"))
+    if executed and receipt.get("hash_match") is False:
+        executed = False
+        warnings.append("sql_execution_hash_mismatch: 回执 sql_hash 与当前 source_sql 不一致，"
+                        "按未执行处理（回执仅留审计）")
+    elif executed and receipt.get("hash_match") is None:
+        warnings.append("sql_execution_hash_missing: 回执没有 sql_hash，无法与 source_sql 对齐"
+                        "（仅审计）")
+    elif not executed:
+        warnings.append("sql_execution_not_ok: 回执 ok=false，按未执行处理")
+    return receipt, executed, not executed, warnings
 
 
 # ---------------------------------------------------------------------------
@@ -616,6 +814,7 @@ def ensure_scenario_fact(scenario_id: str, fact_id: str, apply: bool = False,
 def upsert_scenario(scenario_id: str, name: str, description: str = "",
                     service_id: str = "", source_locator: str = "",
                     source_sql: str = "", apply: bool = False) -> dict:
+    """写 scenario 配置行；`service_id` 为空时写 NULL（不要求外部/平台服务）。"""
     sid = _s(scenario_id).strip()
     if not sid or not _s(name).strip():
         return {"ok": False, "error": "scenario_required", "hint": "scenario_id/name 必填"}
@@ -626,16 +825,18 @@ def upsert_scenario(scenario_id: str, name: str, description: str = "",
     if old and _s(old.get("source_sql")) and \
             sql_fingerprint(old.get("source_sql")) != sql_fingerprint(source_sql):
         warnings.append("source_sql_changed: sql_semantics 未自动清空，需重新 plan/apply 校验")
+    service_value = _q(service_id) if _s(service_id).strip() else "NULL"
     if apply:
         ke_db.psql(
             "INSERT INTO analytics.scenario "
             "(scenario_id, name, description, service_id, source_locator, source_sql, status) "
             "VALUES (%s, %s, %s, %s, %s, %s, 'active') "
             "ON CONFLICT (scenario_id) DO UPDATE SET name=EXCLUDED.name, "
-            "description=EXCLUDED.description, service_id=EXCLUDED.service_id, "
+            "description=EXCLUDED.description, "
+            "service_id=COALESCE(EXCLUDED.service_id, analytics.scenario.service_id), "
             "source_locator=EXCLUDED.source_locator, source_sql=EXCLUDED.source_sql, "
             "status='active', updated_at=now();"
-            % (_q(sid), _q(name), _q(description), _q(service_id),
+            % (_q(sid), _q(name), _q(description), service_value,
                _q(source_locator), _q(source_sql)), stdin=True)
     return {"ok": True, "scenario_id": sid, "action": action, "warnings": warnings}
 
@@ -714,13 +915,32 @@ def _cleanup_payload(kb_id: str, legacy_slugs: list[str]) -> dict:
 
 
 def _verification_lines(receipt: dict, decision: str) -> list[str]:
-    ok = "通过" if receipt.get("ok") else "失败"
-    lines = ["- SQL 校验：%s（服务 `%s`，mapping_service_id=`%s`）"
-             % (ok, _s(receipt.get("service_name")), _s(receipt.get("service_id"))),
-             "- 校验回执：`run_select` row_count=%s，truncated=%s"
-             % (_s(receipt.get("row_count")), _s(receipt.get("truncated"))),
-             "- 场景决策：`%s`" % _s(decision)]
-    if receipt.get("error"):
+    """场景页“校验”段落：本地语法 + 执行状态（本工具不执行 SQL）。"""
+    receipt = receipt or {}
+    syntax_ok = receipt.get("sql_syntax_ok")
+    if syntax_ok is None:
+        syntax_ok = receipt.get("ok")
+    sql_hash = _s(receipt.get("sql_hash"))
+    executed = bool(receipt.get("sql_executed"))
+    requires = receipt.get("requires_run_select")
+    if requires is None:
+        requires = not executed
+    lines = [
+        "- SQL 语法（本地静态）：%s%s"
+        % ("通过" if syntax_ok else "失败",
+           "（sql_hash=`%s`）" % sql_hash[:16] if sql_hash else ""),
+        "- SQL 执行：%s（scenario_save 不调用外部查询工具；executed=%s，requires_run_select=%s）"
+        % ("agent 已执行" if executed else "未执行", executed, requires),
+        "- 场景决策：`%s`" % _s(decision),
+    ]
+    execution = receipt.get("sql_execution") or {}
+    if execution:
+        lines.append("- 执行回执（仅审计）：tool=`%s` service=`%s` row_count=%s hash_match=%s"
+                     % (_s(execution.get("tool")), _s(execution.get("service_name")),
+                        _s(execution.get("row_count")), _s(execution.get("hash_match"))))
+    if receipt.get("errors"):
+        lines.append("- 语法错误：`%s`" % "`, `".join(_s(x) for x in receipt["errors"]))
+    if receipt.get("error") and not syntax_ok:
         lines.append("- 校验错误：`%s`" % _s(receipt.get("error")))
     return lines
 
@@ -806,13 +1026,15 @@ def _apply_canonical_pages(kb_id: str, page: dict, fact_id: str,
 
     场景页必须先存在，`sync_pages_affected` 重建边时才能解析
     `scenarioBasedOnFact` / `scenarioUsesMcpService` 的目标节点；否则会报 missing_page。
+    `service_id` 为空（保存时未给服务）只同步场景/事实页，不造服务边。
     """
     base = {}
+    targets = {"scenario": [scenario_id], "fact": [fact_id]}
+    if _s(service_id).strip():
+        targets["service"] = [service_id]
     try:
         base = ke_analytics.sync_pages_affected(
-            kb_id, {"scenario": [scenario_id], "fact": [fact_id],
-                    "service": [service_id]},
-            dry_run=False, sync_folders=True)
+            kb_id, targets, dry_run=False, sync_folders=True)
     except Exception as exc:  # noqa: BLE001  单类页失败不阻断场景页
         base = {"ok": False, "error": str(exc)[:400]}
     import ke_pages  # noqa: PLC0415
@@ -842,39 +1064,66 @@ def scenario_save(kb_id: str = "", name: str = "", intent: str = "",
                   fact_table: Any = None, fact_id: str = "", grain: str = "",
                   fact_name: str = "", scenario_id: str = "", description: str = "",
                   dry_run: Any = True, confirm: Any = False, max_rows: int = 20,
-                  session_no: str = "", timeout: float = 30.0) -> dict:
-    """保存标准取数场景（最小契约）：校验 SQL → 决策 create/update/ambiguous → 写配置 → 同步 canonical 页。
+                  session_no: str = "", timeout: float = 30.0,
+                  sql_execution: Any = None) -> dict:
+    """保存标准取数场景（最小契约）：本地语法/配置校验 → 决策 → 写配置 → 同步 canonical 页。
 
-    入参：`kb_id`、`name`、`intent`、`source_sql`、`service_name|service_id`；
+    **本工具不执行 SQL**：只做 SQL 语法（单条只读 SELECT/WITH、禁 DML/DDL、括号/字面量
+    闭合）与本地配置（fact / fact_table / binding / scenario_fact）校验；SQL 是否可执行
+    由 agent 用场景绑定 MCP 的只读查询工具实际执行。返回 `sql_syntax_ok` /
+    `sql_executed` / `requires_run_select` / `sql_hash`；可选 `sql_execution` 是 agent 的
+    执行回执，**只用于审计与 `sql_hash` 匹配**（hash 不一致按未执行处理），不回放、不重试。
+
+    入参：`kb_id`、`name`、`source_sql` 必填；`service_name|service_id` **可选**
+    （不传则跳过 binding/服务页并给 warning；显式传了但本地配置查不到仍 fail closed）；
     可选 `fact_table` / `fact_id` / `grain` / `fact_name` / `scenario_id` / `description`；
     `dry_run` 默认 **true**（只校验 + 预览），写库必须 `dry_run=false` + `confirm=true`。
+    `max_rows` / `timeout` 仅为旧调用兼容保留，本工具已不执行 SQL。
     """
     raw_kb = _s(kb_id).strip()
     name, sql = _s(name).strip(), _s(source_sql).strip()
     apply = not _as_bool(dry_run, True)
     confirmed = _as_bool(confirm, False)
+    syntax = validate_sql_syntax(sql)
+    sql_hash = _s(syntax.get("sql_hash"))
+    execution, sql_executed, requires_run_select, exec_warnings = _sql_execution_state(
+        sql_execution, sql_hash)
+    sql_receipt = {"sql_hash": sql_hash,
+                   "sql_syntax_ok": bool(syntax.get("ok")),
+                   "sql_executed": sql_executed,
+                   "requires_run_select": requires_run_select,
+                   "sql_execution": execution,
+                   "syntax": syntax}
     if not raw_kb or not name or not sql:
-        return {"ok": False, "error": "invalid_argument", "decision": "blocked",
-                "hint": "kb_id / name / source_sql 必填"}
+        return dict({"ok": False, "error": "invalid_argument", "decision": "blocked",
+                     "hint": "kb_id / name / source_sql 必填"}, **sql_receipt)
+    if not syntax.get("ok"):
+        return dict({"ok": False, "error": "sql_syntax_error", "decision": "blocked",
+                     "errors": syntax.get("errors") or [],
+                     "hint": ("本地语法校验失败（本工具不执行 SQL）：先修正 SQL 再保存；"
+                              "可执行性仍由 agent 用场景绑定服务的只读查询工具确认")},
+                    **sql_receipt)
     if apply and not _write_enabled():
-        return {"ok": False, "error": "analytics_write_disabled", "decision": "blocked",
-                "hint": "设置 BODHI_ANALYTICS_WRITE=1 后才允许写 analytics 配置"}
+        return dict({"ok": False, "error": "analytics_write_disabled",
+                     "decision": "blocked",
+                     "hint": "设置 BODHI_ANALYTICS_WRITE=1 后才允许写 analytics 配置"},
+                    **sql_receipt)
     try:
         kb, kb_name, _note = ke_db.resolve_kb_id(raw_kb)
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": "kb_not_found", "kb_id": raw_kb,
-                "decision": "blocked", "detail": str(exc)[:300]}
-    resolved = resolve_service(service_name, service_id)
+        return dict({"ok": False, "error": "kb_not_found", "kb_id": raw_kb,
+                     "decision": "blocked", "detail": str(exc)[:300]}, **sql_receipt)
+    resolved = resolve_service(service_name, service_id,
+                               allow_missing=True, with_platform=False)
     if not resolved.get("ok"):
-        return dict(resolved, kb_id=kb, kb_name=kb_name, decision="blocked")
-    service = resolved["service"]
+        return dict(resolved, kb_id=kb, kb_name=kb_name, decision="blocked", **sql_receipt)
+    service = dict(resolved.get("service") or {})
     svc_id = _s(service.get("service_id"))
-    verification = verify_sql(service, sql, max_rows=max_rows, timeout=timeout)
-    if not verification.get("ok"):
-        return {"ok": False, "error": "sql_verification_failed", "kb_id": kb,
-                "kb_name": kb_name, "decision": "blocked",
-                "service": service, "verification": verification,
-                "hint": "run_select 失败：先修正 SQL 或检查服务；fail closed，不写配置"}
+    svc_name = _s(service.get("service_name"))
+    verification = dict(syntax)
+    verification.update({"sql_execution": execution, "sql_executed": sql_executed,
+                         "requires_run_select": requires_run_select,
+                         "service_name": svc_name, "service_id": svc_id})
 
     comparison = compare_scenarios(
         _active_scenarios(), name=name, intent=_s(intent), source_sql=sql,
@@ -894,12 +1143,18 @@ def scenario_save(kb_id: str = "", name: str = "", intent: str = "",
                         grain=grain, source_sql=sql, apply=False)
     if not fact.get("ok"):
         return dict(fact, kb_id=kb, kb_name=kb_name, decision=decision,
-                    verification=verification, candidates=comparison.get("candidates") or [])
+                    verification=verification,
+                    candidates=comparison.get("candidates") or [], **sql_receipt)
     tables = ensure_fact_table(_s(fact.get("fact_id")), fact.get("fact_tables") or [],
                                grain=_s(fact.get("grain")), apply=False)
     if not tables.get("ok"):
-        return dict(tables, kb_id=kb, decision=decision, verification=verification)
-    binding = ensure_binding(_s(fact.get("fact_id")), svc_id, apply=False)
+        return dict(tables, kb_id=kb, decision=decision,
+                    verification=verification, **sql_receipt)
+    if svc_id:
+        binding = ensure_binding(_s(fact.get("fact_id")), svc_id, apply=False)
+    else:
+        binding = {"ok": True, "binding_id": "", "action": "skip",
+                   "skipped": True, "error": "service_not_provided"}
     old_locator = _s(target.get("source_locator"))
     legacy = legacy_slug_candidates(kb, sid, name, sql, old_locator)
     cleanup = _cleanup_payload(kb, legacy)
@@ -911,7 +1166,7 @@ def scenario_save(kb_id: str = "", name: str = "", intent: str = "",
             existing_spec = {}
     page, pages = _page_infos(
         kb, sid, name, sql, desc, existing_spec.get("sql_semantics") or {},
-        _s(fact.get("fact_id")), _s(fact.get("code")), _s(service.get("service_name")),
+        _s(fact.get("fact_id")), _s(fact.get("code")), svc_name,
         verification, decision, cleanup)
     actions = [{"kind": "fact", "id": _s(fact.get("fact_id")),
                 "action": _s(fact.get("action"))}]
@@ -922,7 +1177,11 @@ def scenario_save(kb_id: str = "", name: str = "", intent: str = "",
                     "action": "create" if decision == "create" else "update"})
     actions.append({"kind": "scenario_fact", "id": sid,
                     "fact_id": _s(fact.get("fact_id"))})
-    warnings = list(fact.get("warnings") or []) + list(tables.get("warnings") or [])
+    warnings = (list(syntax.get("warnings") or [])
+                + list(resolved.get("warnings") or [])
+                + list(exec_warnings)
+                + list(fact.get("warnings") or [])
+                + list(tables.get("warnings") or []))
     page_info = dict(pages["scenario"])
     page_info["exists"] = bool(target)
     result = {
@@ -936,8 +1195,13 @@ def scenario_save(kb_id: str = "", name: str = "", intent: str = "",
                      "service_id": svc_id, "source_locator": locator,
                      "canonical_slug": canonical_slug(sid)},
         "service": {k: service.get(k) for k in
-                    ("service_id", "service_name", "database_type",
-                     "platform_service_id", "platform_service_name")},
+                    ("service_id", "service_name", "database_type")},
+        # SQL 回执：本工具只做语法/本地配置校验，执行交给 agent。
+        "sql_hash": sql_hash,
+        "sql_syntax_ok": bool(syntax.get("ok")),
+        "sql_executed": sql_executed,
+        "requires_run_select": requires_run_select,
+        "sql_execution": execution,
         "verification": verification,
         "fact": {"fact_id": _s(fact.get("fact_id")), "code": _s(fact.get("code")),
                  "name": _s(fact.get("name")), "grain": _s(fact.get("grain")),
@@ -958,7 +1222,7 @@ def scenario_save(kb_id: str = "", name: str = "", intent: str = "",
                     error="confirm_required",
                     hint="写库需要 confirm=true；先核对 actions/page，再同一载荷重试")
     if not apply:
-        return dict(result, hint=("未写库（dry_run）：核对 decision/verification/page 后"
+        return dict(result, hint=("未写库（dry_run）：核对 decision/sql_syntax_ok/page 后"
                                   "用 dry_run=false, confirm=true 重试"))
     # ---- apply ----
     fact_apply = _ensure_fact(fact_id=_s(fact.get("fact_id")), fact_name=fact_name,
@@ -969,7 +1233,8 @@ def scenario_save(kb_id: str = "", name: str = "", intent: str = "",
     tables_apply = ensure_fact_table(_s(fact_apply.get("fact_id")),
                                      fact_apply.get("fact_tables") or [],
                                      grain=_s(fact_apply.get("grain")), apply=True)
-    binding_apply = ensure_binding(_s(fact_apply.get("fact_id")), svc_id, apply=True)
+    binding_apply = (ensure_binding(_s(fact_apply.get("fact_id")), svc_id, apply=True)
+                     if svc_id else dict(binding, action="skip"))
     scen_apply = upsert_scenario(sid, name, desc, svc_id, locator, sql, apply=True)
     sf_apply = ensure_scenario_fact(sid, _s(fact_apply.get("fact_id")), apply=True,
                                     note="scenario_save")

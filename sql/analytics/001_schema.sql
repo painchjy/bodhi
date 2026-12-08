@@ -382,6 +382,33 @@ CREATE TABLE IF NOT EXISTS analytics.scenario_fact (
 
 COMMENT ON TABLE analytics.scenario_fact IS '场景来源事实：只表达 Scenario 基于哪个 Fact，不表达使用/补充；物理 join/filter 仍在 scenario_join/scenario_filter。';
 
+-- ============================================================
+-- 7. KB 投影：fact / dimension ↔ 知识库（多对多）
+-- ============================================================
+-- 2026-12-08 用户口径：
+--   * 一个 fact / dimension 可以投影到多个知识库，关系真源就是这张表；
+--   * scenario 不进入多 KB 自动投影，只写调用方显式指定的目标 KB ——
+--     所以 object_type 只允许 fact / dimension，不给 scenario 留位；
+--   * source 记录关系来源：manual=管理台/接口登记，backfill=021 从 wiki_pages 回填，
+--     sync=页面同步时顺带登记。
+CREATE TABLE IF NOT EXISTS analytics.kb_projection (
+    kb_id       text NOT NULL,
+    object_type text NOT NULL
+                CHECK (object_type IN ('fact', 'dimension')),
+    object_id   text NOT NULL,
+    status      text NOT NULL DEFAULT 'active'
+                CHECK (status IN ('active', 'inactive')),
+    source      text NOT NULL DEFAULT 'manual'
+                CHECK (source IN ('manual', 'backfill', 'sync')),
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    updated_at  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (kb_id, object_type, object_id)
+);
+
+COMMENT ON TABLE analytics.kb_projection IS '事实/维度与知识库的多对多投影关系（kb_id=WeKnora knowledge_bases.id）；scenario 不入本表，只写显式目标 KB。';
+COMMENT ON COLUMN analytics.kb_projection.object_id IS 'fact.fact_id 或 dimension.dimension_id（按 object_type 解释，不建跨表 FK）。';
+COMMENT ON COLUMN analytics.kb_projection.source IS '关系来源：manual=接口登记，backfill=021 从 wiki_pages 回填，sync=页面同步时自动登记。';
+
 -- ---------- 索引 ----------
 CREATE INDEX IF NOT EXISTS ix_dimension_level_dim ON analytics.dimension_level(dimension_id);
 CREATE INDEX IF NOT EXISTS ix_dimension_attr_dim ON analytics.dimension_attribute(dimension_id);
@@ -400,6 +427,8 @@ CREATE INDEX IF NOT EXISTS ix_enum_mapping_binding ON analytics.enum_mapping(bin
 CREATE INDEX IF NOT EXISTS ix_scenario_service ON analytics.scenario(service_id);
 CREATE INDEX IF NOT EXISTS ix_scenario_fact_fact ON analytics.scenario_fact(fact_id);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_mcp_service_name ON analytics.mcp_service(service_name);
+CREATE INDEX IF NOT EXISTS ix_kb_projection_object
+    ON analytics.kb_projection(object_type, object_id);
 
 -- ---------- updated_at 触发器 ----------
 DROP TRIGGER IF EXISTS trg_dimension_table_updated ON analytics.dimension_table;
@@ -442,8 +471,12 @@ DROP TRIGGER IF EXISTS trg_scenario_updated ON analytics.scenario;
 CREATE TRIGGER trg_scenario_updated BEFORE UPDATE ON analytics.scenario
 FOR EACH ROW EXECUTE FUNCTION analytics.touch_updated_at();
 
+DROP TRIGGER IF EXISTS trg_kb_projection_updated ON analytics.kb_projection;
+CREATE TRIGGER trg_kb_projection_updated BEFORE UPDATE ON analytics.kb_projection
+FOR EACH ROW EXECUTE FUNCTION analytics.touch_updated_at();
+
 -- ============================================================
--- 7. 只读视图（页面投影 / 管理界面 / 路径验证）
+-- 8. 只读视图（页面投影 / 管理界面 / 路径验证）
 -- ============================================================
 
 -- 事实→维度实例通路：一个事实可能返回多行（本种子中工具分类返回 2 行）

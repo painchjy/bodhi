@@ -21,6 +21,8 @@ KE_CORE = os.path.join(H.REPO, "tools", "ke-core")
 if KE_CORE not in sys.path:
     sys.path.insert(0, KE_CORE)
 
+import ke_analytics  # noqa: E402
+import ke_db  # noqa: E402
 import ke_semantic  # noqa: E402
 import ke_semantic_sql  # noqa: E402
 
@@ -266,6 +268,9 @@ def main() -> int:
         for p in payloads)
     checks.update(_stage2_checks())
     checks.update(_task0010_checks())
+    checks.update(_measure_checks())
+    checks.update(_field_scope_checks())
+    checks.update(_task0019_checks())
     return H.report(checks, "语义层提取（扫描/匹配）")
 
 
@@ -287,8 +292,10 @@ def _stage2_checks() -> dict:
     for name in ("scenario_semantic_validate", "scenario_semantic_plan",
                  "scenario_semantic_apply"):
         params = inspect.signature(getattr(ke_semantic, name)).parameters
-        checks["%s 参数契约" % name] = all(
-            key in params for key in ("scenario_ids", "fact_table", "dimension_tables"))
+        expected = ["scenario_ids", "fact_table", "dimension_tables"]
+        if name != "scenario_semantic_validate":
+            expected += ["field_scope", "described_tables"]
+        checks["%s 参数契约" % name] = all(key in params for key in expected)
     # 1) 中文别名 → bm_/dm_ 稳定 code；列顺序变化不影响
     sql_a = ('SELECT f.tool_success AS "执行结果（true=成功，false=失败）", '
              'count(*) AS "调用次数", sum(f.result_chars) AS "返回字符数", '
@@ -668,19 +675,22 @@ def _stub_semantic_db(scenario, scenario_facts, catalog, fact_catalog,
 
 
 def _probe_scenario(sql, name="探针场景", semantics=None,
-                    sid="e2e_sc_probe") -> dict:
+                    sid="e2e_sc_probe", service_name="") -> dict:
     return {"scenario_id": sid, "name": name, "status": "active",
             "service_id": "svc_e2e_probe", "service_status": "active",
-            "database_type": "postgresql", "source_sql": sql,
-            "sql_semantics": semantics or {}}
+            "service_name": service_name, "database_type": "postgresql",
+            "source_sql": sql, "sql_semantics": semantics or {}}
 
 
 def _probe_plan(sql, answers=None, name="探针场景", semantics=None,
                 with_fact=True, fact_catalog=None,
                 fact_table=None, dimension_tables=None,
-                decisions=None, supplements=None) -> dict:
+                decisions=None, supplements=None,
+                field_scope="sql", described_tables=None,
+                service_name="") -> dict:
     """不连库跑 _plan_core；场景语义/事实目录全部来自入参。"""
-    scenario = _probe_scenario(sql, name, semantics)
+    scenario = _probe_scenario(sql, name, semantics,
+                               service_name=service_name)
     restore = _stub_semantic_db(
         scenario, [dict(_PROBE_FACT)] if with_fact else [],
         _probe_catalog(with_fact), fact_catalog or _empty_fact_catalog())
@@ -688,7 +698,8 @@ def _probe_plan(sql, answers=None, name="探针场景", semantics=None,
         return ke_semantic._plan_core(
             scenario_id=scenario["scenario_id"], answers=answers,
             fact_table=fact_table, dimension_tables=dimension_tables,
-            decisions=decisions, supplements=supplements)
+            decisions=decisions, supplements=supplements,
+            field_scope=field_scope, described_tables=described_tables)
     finally:
         restore()
 
@@ -1052,6 +1063,609 @@ def _task0010_checks() -> dict:
         plan_amb_select.get("target_fact", {}).get("fact_id") == "fact_e2e_a"
         and plan_amb_select.get("target_source") == "decision"
         and plan_amb_select.get("decisions_applied"))
+
+    return checks
+
+
+def _measure_checks() -> dict:
+    """SELECT 公式中的度量列必须在首次提取时标为 measure。"""
+    checks = {}
+    sql = ('SELECT sum(f.success_count) / NULLIF(sum(f.call_count), 0) '
+           'AS "成功率", avg(f.latency_ms) AS "平均耗时" '
+           'FROM diag.probe_fact f')
+    plan = _probe_plan(sql)
+    roles = {f.get("code"): f.get("semantic_role")
+             for f in _actions(plan, "fact_field")}
+    checks["SELECT 派生公式识别两个度量列"] = (
+        roles.get("success_count") == "measure"
+        and roles.get("call_count") == "measure")
+    checks["SELECT 基础聚合识别度量列"] = (
+        roles.get("latency_ms") == "measure")
+    count_plan = _probe_plan(
+        "SELECT count(f.tool_call_id) AS calls FROM diag.probe_fact f")
+    count_roles = {f.get("code") for f in _actions(count_plan, "fact_field")}
+    checks["count 行键不误判 measure"] = "tool_call_id" not in count_roles
+
+    described = [{
+        "schema": "diag", "table": "probe_fact",
+        "columns": [
+            {"name": "success_count", "data_type": "numeric",
+             "comment": "成功数"},
+            {"name": "call_count", "data_type": "numeric",
+             "comment": "调用数"},
+            {"name": "extra_count", "data_type": "numeric",
+             "comment": "额外计数"},
+        ],
+    }]
+    scoped = _probe_plan(
+        sql, field_scope="fact_table", described_tables=described,
+        service_name="probe_service")
+    scoped_roles = {f.get("code"): f.get("semantic_role")
+                    for f in _actions(scoped, "fact_field")}
+    checks["describe 补充字段继承 SELECT 的 measure 角色"] = (
+        scoped_roles.get("success_count") == "measure"
+        and scoped_roles.get("call_count") == "measure")
+    checks["describe 普通列仍为 descriptive"] = (
+        scoped_roles.get("extra_count") == "descriptive")
+
+    existing = {
+        "base_metrics": [], "derived_metrics": [],
+        "fact_fields": [
+            {"field_id": "ff_success", "code": "success_count",
+             "name": "成功数", "description": "成功数",
+             "data_type": "numeric", "role": "display",
+             "semantic_role": "descriptive"},
+            {"field_id": "ff_call", "code": "call_count",
+             "name": "调用数", "description": "调用数",
+             "data_type": "numeric", "role": "display",
+             "semantic_role": "descriptive"},
+        ],
+        "mappings": [
+            {"semantic_kind": "non_metric_field", "semantic_id": "ff_success",
+             "source_schema": "diag", "source_table": "probe_fact",
+             "source_column": "success_count"},
+            {"semantic_kind": "non_metric_field", "semantic_id": "ff_call",
+             "source_schema": "diag", "source_table": "probe_fact",
+             "source_column": "call_count"},
+        ],
+        "fact_dimensions": [], "by_semantic": {},
+    }
+    role_plan = _probe_plan(sql, fact_catalog=existing)
+    role_q = next((q for q in role_plan.get("questions") or []
+                   if q.get("kind") == "fact_field_role"), {})
+    checks["已有 descriptive 字段产生角色确认"] = (
+        bool(role_q)
+        and role_q.get("proposed") == "measure"
+        and "apply_role" in [o.get("id") for o in role_q.get("options") or []])
+    resolved = _probe_plan(
+        sql, fact_catalog=existing,
+        decisions={role_q["id"]: {"option": "apply_role"}})
+    checks["确认后才把已有字段改为 measure"] = any(
+        a.get("kind") == "fact_field"
+        and a.get("data", {}).get("semantic_role") == "measure"
+        for a in resolved.get("actions") or [])
+
+    # 已有派生指标公式也应参与 measure 判定，即使当前场景 SQL 没有用该字段。
+    catalog_derived = {
+        "base_metrics": [], "derived_metrics": [{
+            "metric_id": "dm_tokens", "code": "avg_tokens",
+            "name": "轮次平均 Token", "expression_language": "pseudo",
+            "expression": "avg(prompt_tokens + completion_tokens)",
+        }],
+        "fact_fields": [
+            {"field_id": "ff_prompt", "code": "prompt_tokens",
+             "name": "输入 Token", "description": "输入 Token",
+             "data_type": "numeric", "role": "display",
+             "semantic_role": "descriptive"},
+            {"field_id": "ff_completion", "code": "completion_tokens",
+             "name": "输出 Token", "description": "输出 Token",
+             "data_type": "numeric", "role": "display",
+             "semantic_role": "descriptive"},
+        ],
+        "mappings": [
+            {"semantic_kind": "non_metric_field", "semantic_id": "ff_prompt",
+             "source_schema": "diag", "source_table": "probe_fact",
+             "source_column": "prompt_tokens"},
+            {"semantic_kind": "non_metric_field", "semantic_id": "ff_completion",
+             "source_schema": "diag", "source_table": "probe_fact",
+             "source_column": "completion_tokens"},
+        ],
+        "fact_dimensions": [], "by_semantic": {},
+    }
+    catalog_plan = _probe_plan(
+        "SELECT count(*) AS calls FROM diag.probe_fact", fact_catalog=catalog_derived)
+    catalog_cols = {q.get("column") for q in catalog_plan.get("questions") or []
+                    if q.get("kind") == "fact_field_role"}
+    checks["已有派生指标公式参与 measure 判定"] = (
+        {"prompt_tokens", "completion_tokens"} <= catalog_cols)
+    return checks
+
+
+def _field_scope_checks() -> dict:
+    """field_scope=fact_table: comment 门禁、差集/变更人工确认。"""
+    checks = {}
+    sql = ('SELECT f.agent_name AS "Agent 名称", f.no_comment, '
+           'count(*) AS "调用次数" FROM diag.probe_fact f '
+           'GROUP BY f.agent_name, f.no_comment')
+    fact_catalog = {
+        "base_metrics": [], "derived_metrics": [],
+        "fact_fields": [
+            {"field_id": "ff_agent", "code": "agent_name", "name": "Agent 名称",
+             "description": "Agent 名称", "data_type": "text", "role": "dimension"},
+            {"field_id": "ff_legacy", "code": "legacy_col", "name": "旧字段",
+             "description": "旧字段", "data_type": "text", "role": "dimension"},
+        ],
+        "mappings": [
+            {"semantic_kind": "non_metric_field", "semantic_id": "ff_agent",
+             "source_schema": "diag", "source_table": "probe_fact",
+             "source_column": "agent_name"},
+            {"semantic_kind": "non_metric_field", "semantic_id": "ff_legacy",
+             "source_schema": "diag", "source_table": "probe_fact",
+             "source_column": "legacy_col"},
+        ],
+        "fact_dimensions": [], "by_semantic": {},
+    }
+    described = [{
+        "schema": "diag", "table": "probe_fact",
+        "columns": [
+            {"name": "agent_name", "data_type": "text", "comment": "代理名称"},
+            {"name": "extra_col", "data_type": "text", "comment": "额外字段说明"},
+            {"name": "no_comment", "data_type": "text", "comment": ""},
+        ],
+    }]
+    plan = _probe_plan(sql, fact_catalog=fact_catalog, field_scope="fact_table",
+                       described_tables=described, service_name="probe_service")
+    extra = [f for f in _actions(plan, "fact_field") if f.get("code") == "extra_col"]
+    checks["fact_table 模式只补有 comment 的新字段"] = (
+        len(extra) == 1 and extra[0].get("description") == "额外字段说明"
+        and not any(f.get("code") == "no_comment" for f in _actions(plan, "fact_field")))
+    comment_q = next((q for q in plan.get("questions") or []
+                      if q.get("kind") == "field_comment"
+                      and q.get("column") == "no_comment"), {})
+    checks["无 comment 字段进入非阻断 question"] = (
+        bool(comment_q) and comment_q.get("blocking") is False
+        and "ignore" in [o.get("id") for o in comment_q.get("options") or []]
+        and plan.get("ready_to_apply") is False)  # update/remove still blocking
+    checks["comment question 计入 optional"] = (
+        (plan.get("question_counts") or {}).get("optional", 0) >= 1
+        and any(q.get("id") == comment_q.get("id")
+                for q in plan.get("questions") or []))
+    update_q = next((q for q in plan.get("questions") or []
+                     if q.get("kind") == "fact_field_update"), {})
+    remove_q = next((q for q in plan.get("questions") or []
+                     if q.get("kind") == "fact_field_remove"), {})
+    checks["comment 变化需人工确认"] = (
+        update_q.get("proposed") == "代理名称"
+        and "apply_description" in [o.get("id") for o in update_q.get("options") or []])
+    checks["describe 缺字段需人工确认停用"] = (
+        remove_q.get("column") == "legacy_col"
+        and "deactivate" in [o.get("id") for o in remove_q.get("options") or []])
+    no_describe = _probe_plan(sql, fact_catalog=fact_catalog,
+                              field_scope="fact_table")
+    checks["未提供 describe 时 fail closed"] = (
+        no_describe.get("ready_to_apply") is False
+        and any(b.get("kind") == "described_table_required"
+                for b in no_describe.get("blocking") or []))
+    wrong_service = _probe_plan(
+        sql, fact_catalog=fact_catalog, field_scope="fact_table",
+        described_tables=[dict(described[0], service={"service_name": "other_mcp"})],
+        service_name="probe_service")
+    checks["跨服务 describe 结果 fail closed"] = (
+        wrong_service.get("ready_to_apply") is False
+        and any(b.get("kind") == "described_service_mismatch"
+                for b in wrong_service.get("blocking") or []))
+    resolved = _probe_plan(
+        sql, fact_catalog=fact_catalog, field_scope="fact_table",
+        described_tables=described,
+        decisions={update_q["id"]: {"option": "apply_description"},
+                   remove_q["id"]: {"option": "deactivate"}})
+    kinds = [a.get("kind") for a in resolved.get("actions") or []]
+    checks["确认后才写 comment/停用动作"] = (
+        "fact_field_disable" in kinds and "field_mapping_disable" in kinds
+        and any(a.get("kind") == "fact_field"
+                and a.get("data", {}).get("field_id") == "ff_agent"
+                and a.get("data", {}).get("name") == "代理名称"
+                and a.get("data", {}).get("description") == "代理名称"
+                for a in resolved.get("actions") or [])
+        and not any(q.get("kind") in ("fact_field_update", "fact_field_remove")
+                    for q in resolved.get("questions") or []))
+    checks["field_comment 非阻断不影响 apply"] = (
+        resolved.get("ready_to_apply") is True
+        and any(q.get("kind") == "field_comment"
+                for q in resolved.get("questions") or []))
+    user_plan = _probe_plan(
+        sql, fact_catalog=fact_catalog, field_scope="fact_table",
+        described_tables=described,
+        supplements={"field_comments": {"no_comment": "用户补充字段说明"}})
+    no_comment_fields = [f for f in _actions(user_plan, "fact_field")
+                         if f.get("code") == "no_comment"]
+    checks["用户 field_comment 优先补 SQL 字段"] = (
+        len(no_comment_fields) == 1
+        and no_comment_fields[0].get("description") == "用户补充字段说明")
+    return checks
+
+
+# ---------------------------------------------------------------------------
+# task_0019：source_sql 直接提取 / 显式 semantic_role / aliases·synonyms
+# ---------------------------------------------------------------------------
+_SOURCE_STUB_NAMES = ("_load_catalog", "_load_fact_catalog", "_one", "_rows",
+                      "_service_bindings", "_active_binding",
+                      "_binding_id_exists", "_write_enabled", "_source_service",
+                      "_load_scenario", "_scenario_facts")
+
+
+def _stub_source_db(catalog=None, fact_catalog=None, service=True,
+                    write_enabled=False):
+    """source_sql 模式的内存 stub：不连库、不写 KB、不读场景表。"""
+    originals = {name: getattr(ke_semantic, name) for name in _SOURCE_STUB_NAMES}
+    ke_semantic._load_catalog = lambda: catalog if catalog is not None \
+        else _empty_catalog()
+    ke_semantic._load_fact_catalog = lambda _fid: (
+        fact_catalog if fact_catalog is not None else _empty_fact_catalog())
+    ke_semantic._one = lambda *a, **k: {}
+    ke_semantic._rows = lambda *a, **k: []
+    ke_semantic._service_bindings = lambda *a, **k: []
+    ke_semantic._active_binding = lambda *a, **k: {
+        "binding_id": "bind_probe", "binding_type": "self_service"}
+    ke_semantic._binding_id_exists = lambda *a, **k: False
+    ke_semantic._write_enabled = lambda: write_enabled
+
+    def _no_scenario(*_a, **_k):
+        raise AssertionError("source_sql 模式不得读取场景表")
+
+    ke_semantic._load_scenario = _no_scenario
+    ke_semantic._scenario_facts = _no_scenario
+    if service:
+        ke_semantic._source_service = lambda name="": (
+            {"service_id": "svc_probe", "service_name": name or "probe_service",
+             "database_type": "postgresql", "status": "active"}, [])
+    else:
+        ke_semantic._source_service = lambda name="": (
+            {}, ["service_name_not_provided: 未提供 service_name"])
+
+    def restore():
+        for name, value in originals.items():
+            setattr(ke_semantic, name, value)
+    return restore
+
+
+def _source_roundtrip(sql, *, supplements=None, decisions=None, fact_id="",
+                      fact_table=None, catalog=None, fact_catalog=None,
+                      service=True, confirm=True, dry_run=False,
+                      field_scope="sql", described_tables=None):
+    """source_sql plan → apply 同一 plan_id；返回 (plan, apply, calls)。"""
+    calls = {"scripts": [], "affected": [], "scenario_lookup": 0}
+    originals = {
+        "psql": ke_db.psql,
+        "sync": ke_analytics.sync_pages_affected,
+        "mapping": ke_analytics.mapping_lookup,
+        "scenario": ke_analytics.scenario_lookup,
+    }
+    ke_db.psql = lambda script, **k: calls["scripts"].append(script)
+
+    def _sync(kb_id, objects, **k):
+        calls["affected"].append((kb_id, objects))
+        return {"count": 1, "written": 1, "results": []}
+
+    def _lookup(**k):
+        calls["scenario_lookup"] += 1
+        return {"ok": True, "count": 0}
+
+    ke_analytics.sync_pages_affected = _sync
+    ke_analytics.mapping_lookup = lambda *a, **k: {"ok": True}
+    ke_analytics.scenario_lookup = _lookup
+    restore = _stub_source_db(catalog, fact_catalog, service,
+                              write_enabled=True)
+    try:
+        plan = ke_semantic.scenario_semantic_plan(
+            scenario_id="", fact_id=fact_id, supplements=supplements,
+            decisions=decisions, fact_table=fact_table,
+            field_scope=field_scope, described_tables=described_tables,
+            source_sql=sql, service_name="probe_service")
+        out = ke_semantic.scenario_semantic_apply(
+            scenario_id="", kb_id="kb_probe", fact_id=fact_id,
+            supplements=supplements, decisions=decisions, fact_table=fact_table,
+            plan_id=plan.get("plan_id") or "", confirm=confirm,
+            dry_run=dry_run, field_scope=field_scope,
+            described_tables=described_tables,
+            source_sql=sql, service_name="probe_service")
+        return plan, out, calls
+    finally:
+        ke_db.psql = originals["psql"]
+        ke_analytics.sync_pages_affected = originals["sync"]
+        ke_analytics.mapping_lookup = originals["mapping"]
+        ke_analytics.scenario_lookup = originals["scenario"]
+        restore()
+
+
+def _synonym_catalog() -> dict:
+    """已有 base_metric/derived_metric/fact_field，用于 aliases 写回。"""
+    return {
+        "base_metrics": [{
+            "metric_id": "bm_result_chars", "fact_id": "fact_e2e_probe",
+            "code": "result_chars", "name": "返回字符数",
+            "description": "返回字符数", "aggregation": "sum",
+            "synonyms": ["字符数"], "filter_expression": "",
+        }],
+        "derived_metrics": [{
+            "metric_id": "dm_avg_chars", "fact_id": "fact_e2e_probe",
+            "code": "avg_chars", "name": "平均字符数",
+            "description": "平均字符数", "expression": "avg(result_chars)",
+            "synonyms": [],
+        }],
+        "fact_fields": [{
+            "field_id": "ff_result_chars", "fact_id": "fact_e2e_probe",
+            "code": "result_chars", "name": "返回字符数",
+            "description": "返回字符数", "data_type": "numeric",
+            "role": "display", "semantic_role": "measure", "synonyms": [],
+        }, {
+            "field_id": "ff_success", "fact_id": "fact_e2e_probe",
+            "code": "success_count", "name": "成功数",
+            "description": "成功数", "data_type": "numeric",
+            "role": "display", "semantic_role": "descriptive", "synonyms": [],
+        }],
+        "mappings": [
+            {"semantic_kind": "non_metric_field", "semantic_id": "ff_result_chars",
+             "source_schema": "diag", "source_table": "probe_fact",
+             "source_column": "result_chars"},
+            {"semantic_kind": "non_metric_field", "semantic_id": "ff_success",
+             "source_schema": "diag", "source_table": "probe_fact",
+             "source_column": "success_count"},
+        ],
+        "fact_dimensions": [], "by_semantic": {},
+    }
+
+
+def _task0019_checks() -> dict:
+    checks = {}
+    import inspect
+    for name in ("scenario_semantic_plan", "scenario_semantic_apply"):
+        params = inspect.signature(getattr(ke_semantic, name)).parameters
+        checks["%s 接收 source_sql/service_name" % name] = (
+            {"source_sql", "service_name"} <= set(params))
+
+    # 1) source_sql（无 scenario_id）直接提取：事实/字段/指标/映射动作，无场景动作
+    sql = ('SELECT f.agent_name AS "Agent 名称", count(*) AS "调用次数", '
+           'sum(f.result_chars) AS "返回字符数" FROM diag.probe_fact f '
+           'GROUP BY f.agent_name')
+    plan, out, calls = _source_roundtrip(sql)
+    kinds = [a.get("kind") for a in plan.get("actions") or []]
+    checks["source_sql 无 scenario_id 可 plan"] = (
+        plan.get("ok") is True and plan.get("mode") == "source_sql"
+        and plan.get("scenario_id") == "" and plan.get("scenario_ids") == []
+        and plan.get("ready_to_apply") is True)
+    checks["source_sql 生成事实/字段/指标/映射动作"] = {
+        "fact_create", "fact_table", "binding", "base_metric", "fact_field",
+        "field_mapping"} <= set(kinds)
+    checks["source_sql 不生成场景关联动作"] = (
+        "scenario_fact" not in kinds
+        and all(not a.get("data", {}).get("scenario_id") for a in plan["actions"]))
+    checks["source_sql preflight 不伪造场景"] = (
+        (plan.get("preflight") or {}).get("mode") == "source_sql"
+        and (plan.get("preflight") or {}).get("scenario_exists") is False)
+    checks["source_sql 回传 scenario_save 入参但不自动调用"] = (
+        (plan.get("scenario_save_args") or {}).get("source_sql") == sql
+        and plan["scenario_save_args"].get("service_name") == "probe_service"
+        and plan["scenario_save_args"].get("fact_id")
+        and not (out.get("scenario_save") or {}))
+    checks["source_sql apply 只同步 fact、不查场景页"] = (
+        out.get("ok") is True and out.get("applied") is True
+        and out.get("mode") == "source_sql"
+        and calls["scenario_lookup"] == 0
+        and calls["affected"]
+        and calls["affected"][0][1].get("scenario") == []
+        and "fact" in calls["affected"][0][1]
+        and (out.get("validation", {}).get("scenario") or {}).get("skipped") is True)
+    checks["source_sql 写库脚本不含 scenario/scenario_fact"] = (
+        calls["scripts"] and "INSERT INTO analytics.fact " in calls["scripts"][0]
+        and "analytics.scenario" not in calls["scripts"][0])
+
+    # 未提供服务：不伪造 binding/mapping，但事实/字段/指标仍可 apply
+    no_service, _out, _calls = _source_roundtrip(
+        sql, service=False, dry_run=True)
+    no_service_kinds = {a.get("kind") for a in no_service.get("actions") or []}
+    checks["source_sql 无服务不阻断但跳过 mapping"] = (
+        no_service.get("ok") is True
+        and no_service.get("ready_to_apply") is True
+        and no_service.get("service", {}).get("resolved") is False
+        and not ({"binding", "field_mapping", "enum_mapping"} & no_service_kinds)
+        and any(q.get("kind") == "mapping_skipped_no_binding"
+                for q in no_service.get("suggestions") or []))
+
+    # service_name → analytics.mcp_service（不要求外部 service_id）
+    original_rows = ke_semantic._rows
+    try:
+        ke_semantic._rows = lambda _sql: [{
+            "service_id": "svc_1", "service_name": "probe_service",
+            "database_type": "postgresql", "status": "active"}]
+        found, found_warnings = ke_semantic._source_service("probe_service")
+        ke_semantic._rows = lambda _sql: []
+        missing_service, missing_warnings = ke_semantic._source_service(
+            "probe_service")
+    finally:
+        ke_semantic._rows = original_rows
+    checks["service_name 唯一匹配 analytics 服务"] = (
+        found.get("service_id") == "svc_1" and not found_warnings)
+    checks["service_name 查不到只告警不阻断"] = (
+        missing_service == {} and missing_warnings
+        and missing_warnings[0].startswith("service_not_found"))
+
+    # 2) 显式 semantic_role 高于 SQL 公式推断
+    role_sql = 'SELECT sum(f.latency_ms) AS "平均耗时" FROM diag.probe_fact f'
+    role_plan, _role_out, _role_calls = _source_roundtrip(
+        role_sql, supplements={"fields": {"latency_ms": {
+            "semantic_role": "descriptive"}}}, dry_run=True)
+    role_fields = {f.get("code"): f.get("semantic_role")
+                   for f in _actions(role_plan, "fact_field")}
+    checks["新字段显式 descriptive 覆盖 SQL measure 推断"] = (
+        role_fields.get("latency_ms") == "descriptive")
+    checks["显式角色不产生 fact_field_role 二次确认"] = not any(
+        q.get("kind") == "fact_field_role"
+        for q in role_plan.get("questions") or [])
+
+    existing = _synonym_catalog()
+    explicit_sql = ('SELECT sum(f.success_count) AS "成功数" '
+                    'FROM diag.probe_fact f')
+    explicit_plan, _eout, _ecalls = _source_roundtrip(
+        explicit_sql, catalog=_probe_catalog(), fact_catalog=existing,
+        supplements={"fields": {"success_count": {"semantic_role": "measure"}}},
+        dry_run=True)
+    explicit_actions = [
+        a for a in explicit_plan.get("actions") or []
+        if a.get("kind") == "fact_field"
+        and a.get("data", {}).get("field_id") == "ff_success"]
+    checks["已有 descriptive 字段显式 measure 直接生成更新动作"] = (
+        len(explicit_actions) == 1
+        and explicit_actions[0]["data"].get("semantic_role") == "measure"
+        and not any(q.get("kind") == "fact_field_role"
+                    for q in explicit_plan.get("questions") or [])
+        and explicit_plan.get("explicit_field_roles"))
+    same_plan, _sout, _scalls = _source_roundtrip(
+        explicit_sql, catalog=_probe_catalog(), fact_catalog=existing,
+        supplements={"fields": {"success_count": {
+            "semantic_role": "descriptive"}}}, dry_run=True)
+    checks["显式 descriptive 压过 SQL 推断且不提问"] = (
+        not any(q.get("kind") == "fact_field_role"
+                for q in same_plan.get("questions") or [])
+        and not any(a.get("kind") == "fact_field"
+                    and a.get("data", {}).get("field_id") == "ff_success"
+                    and a.get("data", {}).get("semantic_role") == "measure"
+                    for a in same_plan.get("actions") or []))
+
+    # 3) aliases/synonyms：扫描已有对象 → synonyms 更新动作 + apply 同步 fact 页
+    alias_supp = {"aliases": {
+        "result_chars": ["返回字符总量"],
+        "avg_chars": "平均字符",
+        "success_count": ["执行成功数"],
+        "字符数": ["返回长度"],
+        "not_an_object": ["不存在"],
+    }}
+    alias_plan, alias_out, _alias_calls = _source_roundtrip(
+        "SELECT count(*) AS calls FROM diag.probe_fact",
+        catalog=_probe_catalog(), fact_catalog=existing,
+        supplements=alias_supp, dry_run=True)
+    by_kind = {}
+    for action in alias_plan.get("actions") or []:
+        by_kind.setdefault(action.get("kind"), []).append(action.get("data") or {})
+    checks["aliases 生成 base_metric synonyms 更新"] = bool(
+        by_kind.get("base_metric_synonyms")
+        and by_kind["base_metric_synonyms"][0].get("id") == "bm_result_chars"
+        and "返回字符总量" in by_kind["base_metric_synonyms"][0].get("synonyms", [])
+        and "字符数" in by_kind["base_metric_synonyms"][0].get("synonyms", []))
+    checks["aliases 生成 derived_metric synonyms 更新"] = bool(
+        by_kind.get("derived_metric_synonyms")
+        and by_kind["derived_metric_synonyms"][0].get("id") == "dm_avg_chars"
+        and by_kind["derived_metric_synonyms"][0].get("synonyms") == ["平均字符"])
+    checks["aliases 生成 fact_field synonyms 更新"] = bool(
+        by_kind.get("fact_field_synonyms")
+        and by_kind["fact_field_synonyms"][0].get("id") == "ff_success"
+        and by_kind["fact_field_synonyms"][0].get("synonyms") == ["执行成功数"])
+    checks["aliases 同一对象多 key 合并为一条更新"] = (
+        len(by_kind.get("base_metric_synonyms") or []) == 1
+        and "返回长度" in by_kind["base_metric_synonyms"][0].get("synonyms", [])
+        and "返回字符总量" in by_kind["base_metric_synonyms"][0].get("synonyms", []))
+    checks["aliases 汇报 applied/unresolved"] = (
+        {item.get("target") for item in alias_plan.get("aliases_applied") or []}
+        >= {"result_chars", "avg_chars", "success_count"}
+        and [item.get("target")
+             for item in alias_plan.get("aliases_unresolved") or []]
+        == ["not_an_object"]
+        and any(q.get("kind") == "alias_unresolved"
+                for q in alias_plan.get("suggestions") or []))
+    checks["synonyms 动作 SQL 只更新 synonyms"] = any(
+        "UPDATE analytics.base_metric SET synonyms=" in ke_semantic._action_sql(a)
+        for a in alias_plan.get("actions") or []
+        if a.get("kind") == "base_metric_synonyms")
+    checks["synonyms dry_run 计入 summary 与补充报告"] = (
+        alias_out.get("summary", {}).get("base_metric_synonyms") == 1
+        and alias_out.get("summary", {}).get("fact_field_synonyms") == 1
+        and alias_out.get("supplement_report", {}).get("aliases_unresolved"))
+
+    _, alias_write, alias_write_calls = _source_roundtrip(
+        "SELECT count(*) AS calls FROM diag.probe_fact",
+        catalog=_probe_catalog(), fact_catalog=existing, supplements=alias_supp,
+        confirm=True, dry_run=False)
+    checks["aliases apply 写 synonyms 并同步 fact 页"] = (
+        alias_write.get("ok") is True and alias_write.get("applied") is True
+        and any("UPDATE analytics.fact_field SET synonyms=" in script
+                for script in alias_write_calls["scripts"])
+        and alias_write_calls["affected"]
+        and "fact" in alias_write_calls["affected"][0][1]
+        and alias_write_calls["affected"][0][1].get("scenario") == [])
+
+    # 4) labels 只接受主名称字符串；未写入必须明示，不能 applied:false 误导
+    clean, ignored = ke_semantic._clean_answers({"labels": {
+        "ok_name": "有效名称", "dict_name": {"x": "y"}, "list_name": ["a"]}})
+    checks["labels 只接受主名称字符串"] = (
+        clean.get("labels") == {"ok_name": "有效名称"}
+        and "labels.dict_name" in ignored and "labels.list_name" in ignored)
+    _clean_bad, bad_ignored = ke_semantic._clean_answers(
+        {"labels": ["x"], "aliases": "y"})
+    checks["labels/aliases 非对象类型被拒绝并回报"] = (
+        "labels" not in _clean_bad and "aliases" not in _clean_bad
+        and "labels" in bad_ignored and "aliases" in bad_ignored)
+
+    # 覆盖全部对象：没有写动作时 labels 不能假装已写入
+    covered_sql = ('SELECT f.agent_name, count(*) AS "调用次数" '
+                   'FROM diag.probe_fact f GROUP BY f.agent_name')
+    covered_catalog = dict(existing)
+    covered_catalog["base_metrics"] = [{
+        "metric_id": "bm_calls", "fact_id": "fact_e2e_probe", "code": "calls",
+        "name": "调用次数", "description": "调用次数", "aggregation": "count",
+        "synonyms": [], "filter_expression": ""}]
+    covered_catalog["fact_fields"] = list(existing["fact_fields"]) + [{
+        "field_id": "ff_agent", "fact_id": "fact_e2e_probe",
+        "code": "agent_name", "name": "Agent 名称", "description": "Agent 名称",
+        "data_type": "text", "role": "display", "semantic_role": "descriptive",
+        "synonyms": []}]
+    covered_catalog["mappings"] = list(existing["mappings"]) + [{
+        "semantic_kind": "non_metric_field", "semantic_id": "ff_agent",
+        "source_schema": "diag", "source_table": "probe_fact",
+        "source_column": "agent_name"}]
+    covered_plan, covered_out, covered_calls = _source_roundtrip(
+        covered_sql, catalog=_probe_catalog(), fact_catalog=covered_catalog,
+        supplements={"labels": {"调用次数": "新的调用次数"}},
+        dry_run=False, confirm=True)
+    checks["已有对象 labels 未写入会被明示"] = bool(
+        covered_plan.get("labels_unapplied")
+        and covered_plan["labels_unapplied"][0].get("reason")
+        in ("sql_alias_preferred", "existing_object_unchanged")
+        and any(q.get("kind") == "label_ignored"
+                for q in covered_plan.get("suggestions") or []))
+    checks["无动作时 applied:false 附带 labels 未写入说明"] = (
+        covered_out.get("ok") is True and covered_out.get("applied") is False
+        and covered_out.get("labels_unapplied")
+        and "labels 未写入" in str(covered_out.get("hint") or "")
+        and not covered_calls["scripts"] and not covered_calls["affected"])
+
+    # 5) 新对象 aliases 直接进创建动作，不再重复生成 synonyms 更新
+    new_alias_plan, _nout, _ncalls = _source_roundtrip(
+        'SELECT count(*) AS "调用次数" FROM diag.probe_fact',
+        supplements={"aliases": {"调用次数": ["调用总量"]}}, dry_run=True)
+    new_metric = next((m for m in _actions(new_alias_plan, "base_metric")
+                       if m.get("name") == "调用次数"), {})
+    checks["新对象 aliases 合并进 synonyms"] = bool(
+        "调用总量" in (new_metric.get("synonyms") or [])
+        and not any(a.get("kind") == "base_metric_synonyms"
+                    and a.get("data", {}).get("id") == new_metric.get("metric_id")
+                    for a in new_alias_plan.get("actions") or []))
+    new_field_plan, _nfout, _nfcalls = _source_roundtrip(
+        'SELECT f.agent_name AS "Agent 名称", count(*) AS calls '
+        'FROM diag.probe_fact f GROUP BY f.agent_name',
+        supplements={"aliases": {"Agent 名称": ["Agent 代号"]}}, dry_run=True)
+    new_field = next((f for f in _actions(new_field_plan, "fact_field")
+                      if f.get("code") == "agent_name"), {})
+    checks["新字段 aliases 可按 SQL 别名合并进 synonyms"] = bool(
+        "Agent 代号" in (new_field.get("synonyms") or []))
+    scenario_alias_plan = _probe_plan(
+        "SELECT count(*) AS calls FROM diag.probe_fact",
+        fact_catalog=_synonym_catalog(),
+        supplements={"aliases": {"result_chars": ["返回总量"]}})
+    checks["scenario 模式同样生成 synonyms 更新"] = any(
+        a.get("kind") == "base_metric_synonyms"
+        and a.get("data", {}).get("id") == "bm_result_chars"
+        for a in scenario_alias_plan.get("actions") or [])
+
 
     return checks
 

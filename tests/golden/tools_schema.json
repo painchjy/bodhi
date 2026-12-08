@@ -1346,7 +1346,7 @@
     "type": "string"
    },
    "dry_run": {
-    "description": "默认 true：只校验 + 预览，不写库",
+    "description": "默认 true：只做本地校验 + 预览，不写库",
     "type": "boolean"
    },
    "fact_id": {
@@ -1377,10 +1377,6 @@
     "description": "目标知识库 UUID",
     "type": "string"
    },
-   "max_rows": {
-    "description": "run_select 校验行数上限，默认 20",
-    "type": "integer"
-   },
    "name": {
     "description": "场景名称（update 时用于相似度）",
     "type": "string"
@@ -1390,11 +1386,11 @@
     "type": "string"
    },
    "service_id": {
-    "description": "analytics.mcp_service.service_id（二选一）",
+    "description": "可选：analytics.mcp_service.service_id（二选一）；不是 run_select 的外部服务 ID",
     "type": "string"
    },
    "service_name": {
-    "description": "analytics.mcp_service.service_name（与平台服务同名）",
+    "description": "可选：analytics.mcp_service.service_name；不传则跳过 binding/服务页（不要求平台服务）",
     "type": "string"
    },
    "session_no": {
@@ -1402,12 +1398,12 @@
     "type": "string"
    },
    "source_sql": {
-    "description": "单条只读 SELECT/WITH",
+    "description": "单条只读 SELECT/WITH（只做本地语法校验，不执行）",
     "type": "string"
    },
-   "timeout": {
-    "description": "run_select 超时秒数，默认 30",
-    "type": "number"
+   "sql_execution": {
+    "description": "可选：agent 已执行的 run_select 回执 {ok,sql_hash,service_id,row_count,columns,truncated,...}；只审计并按 sql_hash 与 source_sql 匹配，本工具不执行；hash 不一致按未执行处理，不阻断保存",
+    "type": "object"
    }
   },
   "required": [
@@ -1429,6 +1425,11 @@
     "required": [
      "scenario_ids"
     ]
+   },
+   {
+    "required": [
+     "source_sql"
+    ]
    }
   ],
   "properties": {
@@ -1443,6 +1444,13 @@
    "decisions": {
     "description": "与 plan 相同的 decisions（可直接回传 plan_decisions）；只选 option，不接受 actions",
     "type": "object"
+   },
+   "described_tables": {
+    "description": "与 plan 相同的 describe_table 结果；不改则计划指纹会变化",
+    "items": {
+     "type": "object"
+    },
+    "type": "array"
    },
    "dimension_tables": {
     "description": "维度表角色覆盖：schema.table 或 [{schema,table,role}]；不传则按 SQL JOIN 与已登记表推断",
@@ -1468,8 +1476,16 @@
      "object"
     ]
    },
+   "field_scope": {
+    "description": "与 plan 相同；apply 会按同一字段范围重算，保证 plan_id 一致",
+    "enum": [
+     "sql",
+     "fact_table"
+    ],
+    "type": "string"
+   },
    "kb_id": {
-    "description": "同步知识页的目标库 UUID",
+    "description": "可选：本次提取绑定/登记的知识库 UUID；省略时按 analytics.kb_projection 自动 fanout 到已关联 KB；scenario 只同步显式 kb_id，不进入多 KB 自动投影",
     "type": "string"
    },
    "mapping_service_id": {
@@ -1479,6 +1495,10 @@
    "plan_id": {
     "description": "同一次 scenario_semantic_plan 返回的有效写计划指纹；SQL/事实/动作变化会失效",
     "type": "string"
+   },
+   "save_scenario": {
+    "description": "source_sql 模式可选：语义写入后同时保存场景；需要 kb_id",
+    "type": "boolean"
    },
    "scenario_id": {
     "description": "标准取数场景 ID（单场景）",
@@ -1491,8 +1511,24 @@
     },
     "type": "array"
    },
+   "scenario_intent": {
+    "description": "source_sql 同时保存场景时的意图说明",
+    "type": "string"
+   },
+   "scenario_name": {
+    "description": "source_sql 同时保存场景时的场景名称",
+    "type": "string"
+   },
+   "service_name": {
+    "description": "与 plan 相同的本地 MCP 服务名（不是外部工具参数）",
+    "type": "string"
+   },
    "session_no": {
     "description": "可选：会话编号（库范围校验用）",
+    "type": "string"
+   },
+   "source_sql": {
+    "description": "与 plan 相同的无场景直接提取 SQL；不写 scenario/scenario_fact",
     "type": "string"
    },
    "supplements": {
@@ -1517,6 +1553,11 @@
     "required": [
      "scenario_ids"
     ]
+   },
+   {
+    "required": [
+     "source_sql"
+    ]
    }
   ],
   "properties": {
@@ -1527,6 +1568,13 @@
    "decisions": {
     "description": "按 question.id 回答确定性分支：{qid:{option:'select:<fact_id>'|'create'|'reject'|'keep_existing'|'ignore', reason?}}；只能选 questions[].options；不接受 actions。",
     "type": "object"
+   },
+   "described_tables": {
+    "description": "field_scope=fact_table 时必填：场景绑定 MCP 的 describe_table 结果；每项 {schema,table,columns:[{name,data_type,comment,is_nullable}]}。comment 为空且用户未提供 field_comments 时不新增 fact_field。",
+    "items": {
+     "type": "object"
+    },
+    "type": "array"
    },
    "dimension_tables": {
     "description": "维度表角色覆盖：schema.table 或 [{schema,table,role}]；不传则按 SQL JOIN 与已登记表推断",
@@ -1548,6 +1596,14 @@
      "object"
     ]
    },
+   "field_scope": {
+    "description": "字段范围。sql=仅场景 SQL 使用字段（默认）；fact_table=用场景绑定 MCP 的 describe_table 返回列扩展事实字段，仅补有 comment 的列，且不自动增删改已有 fact_field。",
+    "enum": [
+     "sql",
+     "fact_table"
+    ],
+    "type": "string"
+   },
    "mapping_service_id": {
     "description": "可选：必须与场景绑定服务一致",
     "type": "string"
@@ -1563,8 +1619,16 @@
     },
     "type": "array"
    },
+   "service_name": {
+    "description": "source_sql 模式可选：WeKnora 注册的 MCP 服务名（仅用于本地映射，不是外部工具参数）",
+    "type": "string"
+   },
+   "source_sql": {
+    "description": "无场景直接提取模式：用户已成功执行的单条 SELECT；与 scenario_id/scenario_ids 二选一；不写场景/场景页。",
+    "type": "string"
+   },
    "supplements": {
-    "description": "可选语义补充（不是 question 回答）：labels/enums/metrics/fields/by_scenario；优先 field_comments/metadata，缺中文名/枚举不阻断。",
+    "description": "可选语义补充（不是 question 回答）：labels/enums/metrics/fields/by_scenario/aliases；labels 只放主名称字符串；已有对象同义词用 aliases/synonyms；优先 field_comments/metadata，缺中文名/枚举不阻断。",
     "type": "object"
    }
   },

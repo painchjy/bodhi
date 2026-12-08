@@ -33,7 +33,7 @@ analytics:StandardQueryScenario  标准取数场景页（溯源/建模起点）
 
 `databaseType` 不新增 `SelfServiceMCPService` 子类；`agent:MCPService` 页 + 该属性即可。
 
-## 2. 配置表（21 张 + 10 个视图）
+## 2. 配置表（22 张 + 10 个视图）
 
 > Schema v1.5（`016_analytics_v15.sql`）：`fact_table.role`（primary/secondary/detail，每事实最多一张 active primary）；
 > `mcp_service.service_name` 唯一；删除死字段 `base_metric.format`、`derived_metric.format/dependencies`、
@@ -67,6 +67,8 @@ analytics:StandardQueryScenario  标准取数场景页（溯源/建模起点）
 Dimension 的 binding/field_mapping 表达，事实字段不得映射到维表。
 
 **场景**：`scenario`（`source_sql` + `sql_semantics`）/ `scenario_join` / `scenario_filter` / `scenario_fact`（来源事实，不设 role）
+
+**KB 投影（v1.8）**：`kb_projection`（`kb_id` + `object_type=fact|dimension` + `object_id`）表达 fact/dimension 与知识库的多对多关系；页面同步按该表自动 fanout。scenario 不进入多 KB 自动投影，只写显式目标 KB，场景同步由场景任务单独处理。
 
 `scenario.sql_semantics` 固定为 `{version, field_comments, definitions?}`：
 `field_comments` 是字段名→中文注释（Excel 两列可直接粘贴），
@@ -431,8 +433,8 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA diag
 必须用 nginx/VPN/ACL 限制来源。Windows 开发机可直接
 `python tools/analytics-admin/server.py --host 127.0.0.1 --port 8781`。
 
-- 左表浏览 21 张配置表；点行编辑 JSON；保存/新建/删除按主键 upsert；
-- 右侧「同步 wiki 页面」填 KB ID + kind + dry_run；
+- 左表浏览 22 张配置表（含 `kb_projection`）；点行编辑 JSON；保存/新建/删除按主键 upsert；
+- 右侧「同步 wiki 页面」填 KB ID + kind + dry_run；KB ID 留空时走 `sync_projection`，按 `kb_projection` 自动 fanout（scenario 仍需显式 KB）；
 - 映射、枚举、join、filter 只在此配置，不进知识库检索。
 
 ## 7. 旧固定工具映射统一
@@ -588,26 +590,44 @@ golden 无调用方 supplements 重建见 `test_analytics_semantic_roundtrip.py`
 - 新建事实的 ID 查询按事实一次预读，避免每个指标/字段单独查 PG；
 - E2E 的 `snapshot_fact` 合并为一条 JSON 查询，恢复后只做一次受影响页面同步。
 
-### 11.2 场景最小保存契约（`scenario_save`，2026-12-03）
+### 11.2 场景最小保存契约（`scenario_save`，2026-12-08 修订）
 
-- 入参：`kb_id` / `name` / `intent` / `source_sql` / `service_name|service_id`；
-  可选 `fact_table` / `fact_id` / `grain` / `fact_name` / `scenario_id` / `description`；
+- **定位**：场景保存是**独立任务**。只有用户明确要求新建/更新标准取数场景时才调用；
+  已有 `scenario_id`（或 `scenario_lookup` 命中）直接进入语义提取，不重复保存；
+  save 失败（`sql_syntax_error` 除外）且场景已存在时只记 warning 继续，不中断。
+- 入参：`kb_id` / `name` / `source_sql` 必填；可选 `intent` / `service_name`
+  （WeKnora 注册名，可省略；不再要求外部 `service_id`）/ `fact_table` / `fact_id` /
+  `grain` / `fact_name` / `scenario_id` / `description` / `sql_execution`；
   `dry_run` 默认 **true**，写库必须 `dry_run=false` + `confirm=true`。
-- 解析服务：`analytics.mcp_service.service_name`（平台 `mcp_services.name` 同名）或 `service_id`；
-  找不到/停用/不可达 **fail closed**。
-- 校验：用场景服务的只读 `run_select` 执行 `source_sql`，失败即停，回执
-  `verification{ok,row_count,columns,truncated,service_url,...}`。
+- **不执行 SQL**：本工具**不调用外部 run_select**，只做 SQL 语法校验（单条只读
+  SELECT/WITH、括号/字面量闭合、禁 DML/DDL）与本地配置校验（fact / fact_table /
+  binding / scenario_fact）。回执 `sql_syntax_ok` / `sql_executed=false` /
+  `requires_run_select=true` / `sql_hash`（`normalize_sql` 的 sha256）；语法错误返回
+  `sql_syntax_error`（fail closed，不写配置）。SQL 可执行性由 agent 用场景绑定服务的
+  `run_select` 实际执行（失败即停），不由本工具代跑。
+- **不依赖平台服务**：`service_name|service_id` 只解析 `analytics.mcp_service`（本地配置），
+  不读、也不要求平台 `mcp_services` 的 `platform_service_id` / `platform_service_name` /
+  `service_url`，不需要外部 `run_select` 的 `service_id`。不传服务仍可保存（跳过
+  binding/服务页并给 `service_not_provided` warning，scenario 行 `service_id` 写 NULL）；
+  显式传了但本地配置查不到仍 fail closed（`service_not_found`/`service_ambiguous`）。
+- **可选执行回执**：`sql_execution`（dict 或 JSON 字符串）是 agent 的 `run_select` 回执
+  （`{ok,sql_hash,service_id,row_count,columns,truncated,...}`），**只用于审计与
+  `sql_hash` 匹配**：hash 一致才记 `sql_executed=true`；hash 不一致按未执行处理并记
+  `sql_execution_hash_mismatch` warning；缺 hash 记 `sql_execution_hash_missing`；
+  回执 `ok=false` 按未执行处理。任何情况下都不回放、不重试、不据此放松保存校验。
 - 决策：只比较 active scenario 配置行 —— SQL 指纹精确命中 ⇒ update；
   名称/意图分数 ≥ 0.82 且领先 ≥ 0.08 且同服务 ⇒ update；≥ 0.55 ⇒ ambiguous
   （必须传 `scenario_id` 或让用户确认）；否则 create。**不用页面相似度建/并页**。
 - 返回：顶层 `scenario_id` 始终给出（`dry_run` 的 create 预览同样给），
   与 `page.slug` 的 `analytics/scenario/<scenario_id>` 尾段、`scenario.scenario_id` 同值；
-  调用方不用从 slug 反解 ID。
+  调用方不用从 slug 反解 ID。顶层同时回 `sql_hash` / `sql_syntax_ok` / `sql_executed` /
+  `requires_run_select` / `sql_execution`，`verification` 保留为同一份校验回执别名。
 - 缺依赖时自动补齐 fact / fact_table / binding / scenario_fact；`fact_table` 主表列
   兼容旧库 `is_primary` 与新库 `role`（`information_schema` 探测，可同时写）。
+  未给服务时只补 fact / fact_table / scenario_fact，binding 标 `action=skip`。
 - 页面：只同步 canonical `analytics/scenario/<scenario_id>`、`analytics/fact/<fact.code>`、
-  `agent/mcpservice/<service_name>`；场景页 entity 的 `analytics:sqlStatement` 必须进正文
-  （校验/清理说明走 `extra_sections`）。
+  `agent/mcpservice/<service_name>`（未给服务则不写服务页/服务边）；场景页 entity 的
+  `analytics:sqlStatement` 必须进正文（语法/执行状态与清理说明走 `extra_sections`）。
 - 旧页：只在 `cleanup.legacy_slugs` 回报（source_locator 指向的旧页、同标题、同 SQL 指纹），
   **不新增清理工具**；硬删交接：
   `audit_purge(kb_id=<kb>, slugs=<cleanup.legacy_slugs>, dry_run=true)` 念清单，
@@ -615,13 +635,20 @@ golden 无调用方 supplements 重建见 `test_analytics_semantic_roundtrip.py`
 
 ### 11.3 语义层 plan / apply 契约（task_0010）
 
+**直接 SQL 模式**：`scenario_semantic_plan/apply` 在无 `scenario_id` 时可传 `source_sql`（可选
+`service_name` / `fact_id` / `fact_table`），构造内存 synthetic scenario；只写 fact/field/metric/mapping，
+不写 `scenario` / `scenario_fact`、不生成场景页。`kb_id` 可省略：fact/dimension 按 `kb_projection`
+自动 fanout；scenario 仍只认显式 kb_id。需要同时保存场景时 apply 传
+`save_scenario=true, scenario_name, scenario_intent, kb_id`，或单独走场景保存任务。
+
 - **SQL 优先**：指标/字段名先取 SQL 中文别名；聚合、`FILTER` 口径、派生表达式、
   `measure_expression` 都先取 SQL 解析值；`supplements` 只补 SQL 没有的语义
   （SQL alias 为空/非中文时才用 `supplements.labels`）。`FILTER` 写入前归一，
   例如 `FILTER (WHERE NOT f.tool_success)` → `tool_success=false`。
 - **questions/suggestions 分离**：`label` / `enum` / `fact_label` / `fact_bootstrap`
-  属 suggestions，SQL alias/列名/物理原值兜底；`ready_to_apply` 只看 open questions
-  （事实选择/建事实/口径冲突/粒度不兼容/preflight）。
+  属 suggestions，SQL alias/列名/物理原值兜底；`ready_to_apply` 只看 blocking questions
+  （事实选择/建事实/口径冲突/粒度不兼容/preflight）；`field_scope=fact_table` 的
+  `field_comment` 是非阻断 question，提示补 comment，但不会阻止 apply。
 - **decisions**：`{qid:{option,reason?}}` 只能选 question.options；
   `reject` 进入 rejected_questions 并阻断 apply；`ignore` 仅用于 suggestion。
 - **plan_id 不复用**：`plan_id` = 有效写计划
@@ -633,9 +660,23 @@ golden 无调用方 supplements 重建见 `test_analytics_semantic_roundtrip.py`
   的 canonical JSON sha256[:32]；`_digest` 对空值返回 `""`。
 - **field_comments 持久**：场景 `sql_semantics.field_comments`（字段名→中文注释）会被
   plan 合并成 labels + fields.description；supplements 本身不写回场景。
+- **field_scope**：默认 `sql`，只提取场景 SQL 使用字段。显式 `fact_table` 时，调用方必须用
+  场景绑定 MCP 的 `describe_table` 取得事实表列并传 `described_tables`（保留 `service`，
+  服务不一致 fail closed）；只有 user/describe
+  有 comment 的列才新增 `fact_field`，无 comment 只生成非阻断 `field_comment` question。已存在字段的 comment
+  变化 → `fact_field_update` question；describe 缺少已映射列 → `fact_field_remove` question；
+  二者必须 `decisions` 确认后才生成写动作（keep/apply_description/deactivate/reject）。
+  `field_scope=fact_table` 缺少 `described_tables` 时 fail closed。
+- **measure 角色**：首次提取就检查 SELECT 子句里的聚合公式。`sum/avg/min/max` 的参数列
+  （包括派生表达式中的每个聚合，例如 `sum(success_count)/NULLIF(sum(call_count),0)`）
+  标为 `semantic_role=measure`；`count/count_distinct` 的行键不误判为 measure。已有
+  `descriptive` 字段被公式证明为 measure 时，返回 blocking `fact_field_role` question；
+  `apply_role` 确认后才更新，不能由候选字段静默改角色。
 - **value_domain / enum_mapping 分工**：`fact_field.value_domain` 是值域说明（人/LLM 阅读，
   只来自 `supplements.fields.value_domain`，空值不伪造）；枚举物理值→标签仍由
   `enum_mapping` 负责，只写已给标签的行。
 - **静态测试**：`python tests/test_analytics_semantic.py` 覆盖空补充、最小 supplements、
   decisions/options/reject、plan_id 稳定/变化、digest、questions/suggestions、
-  SQL 优先、`plan_stale` / `needs_confirmation` 边界。
+  SQL 优先、`plan_stale` / `needs_confirmation` 边界；`field_scope=fact_table`
+  的 comment 门禁、describe 服务不一致、comment 更新/字段停用人工确认；
+  SELECT 聚合公式（含派生表达式）首次 measure 判定、`fact_field_role` 确认。
